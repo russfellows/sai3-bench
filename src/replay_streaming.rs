@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 // Use s3dlio-oplog types instead of our own
 pub use s3dlio_oplog::{OpLogEntry, OpLogStreamReader, OpType};
 
+use crate::object_order::ObjectOrderTracker;
 use crate::precise_timer::PreciseTimer;
 use crate::remap::{RemapConfig, RemapEngine};
 use crate::workload::{
@@ -370,7 +371,77 @@ async fn abort_and_drain(tasks: &mut FuturesUnordered<tokio::task::JoinHandle<Re
 /// # }
 /// ```
 pub async fn replay_workload_streaming(config: ReplayRunConfig) -> Result<ReplayStats> {
+    replay_workload_streaming_with(config, ReplayOptions::default()).await
+}
+
+/// Options of the streaming replay that are not part of [`ReplayRunConfig`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplayOptions {
+    /// Keep the order of operations on one object: a read waits for the last earlier write
+    /// or delete of the same object to finish, and a write or delete waits for all earlier
+    /// operations on it (reads may overlap; a failed operation counts as finished). Off by
+    /// default: without it every operation runs at its recorded time whatever else is
+    /// running on the same object.
+    pub object_order: bool,
+}
+
+/// Completion signal of one operation: set when the operation ends, however it ends
+/// (success, failure, panic, abort), because the guard is dropped with the task.
+struct DoneGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// What an operation must wait for before it runs, and the signal it gives when it is done.
+struct OrderGate {
+    waits: Vec<tokio::sync::watch::Receiver<bool>>,
+    done: DoneGuard,
+}
+
+/// Per-object ordering state of one replay (only when `ReplayOptions::object_order`).
+struct OrderState {
+    tracker: ObjectOrderTracker<String, tokio::sync::watch::Receiver<bool>>,
+    registered: usize,
+}
+
+/// How many registrations pass between two prunings of finished objects.
+const ORDER_PRUNE_INTERVAL: usize = 100_000;
+
+impl OrderState {
+    fn new() -> Self {
+        Self {
+            tracker: ObjectOrderTracker::new(),
+            registered: 0,
+        }
+    }
+
+    /// Register `entry` (entries are registered in recorded order) and return its gate.
+    fn gate(&mut self, entry: &OpLogEntry) -> OrderGate {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let is_write = matches!(entry.op, OpType::PUT | OpType::DELETE);
+        let key = format!("{}{}", entry.endpoint, entry.file);
+        let waits = self.tracker.register(key, is_write, rx, |h| !*h.borrow());
+        self.registered += 1;
+        if self.registered % ORDER_PRUNE_INTERVAL == 0 {
+            self.tracker.prune(|h| !*h.borrow());
+        }
+        OrderGate {
+            waits,
+            done: DoneGuard(tx),
+        }
+    }
+}
+
+/// [`replay_workload_streaming`] with options; see [`ReplayOptions`].
+pub async fn replay_workload_streaming_with(
+    config: ReplayRunConfig,
+    options: ReplayOptions,
+) -> Result<ReplayStats> {
     info!("Starting streaming replay with config: {:?}", config);
+    let mut order = options.object_order.then(OrderState::new);
 
     // Create streaming reader (constant memory)
     let stream = OpLogStreamReader::from_file(&config.op_log_path)
@@ -428,6 +499,7 @@ pub async fn replay_workload_streaming(config: ReplayRunConfig) -> Result<Replay
 
     // Process first entry
     stats.total_operations += 1;
+    let gate = order.as_mut().map(|o| o.gate(&first_entry));
     let task = spawn_operation(
         first_entry,
         replay_epoch,
@@ -435,6 +507,7 @@ pub async fn replay_workload_streaming(config: ReplayRunConfig) -> Result<Replay
         backpressure.mode(),
         config.clone(),
         store_cache.clone(),
+        gate,
     );
     tasks.push(task);
 
@@ -544,6 +617,7 @@ pub async fn replay_workload_streaming(config: ReplayRunConfig) -> Result<Replay
         }
 
         // Spawn operation with current mode
+        let gate = order.as_mut().map(|o| o.gate(&entry));
         let task = spawn_operation(
             entry,
             replay_epoch,
@@ -551,6 +625,7 @@ pub async fn replay_workload_streaming(config: ReplayRunConfig) -> Result<Replay
             backpressure.mode(),
             config.clone(),
             store_cache.clone(),
+            gate,
         );
         tasks.push(task);
 
@@ -627,6 +702,7 @@ fn spawn_operation(
     mode: ReplayMode,
     config: ReplayRunConfig,
     store_cache: StoreCache,
+    gate: Option<OrderGate>,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
         // Only apply timing in Normal mode
@@ -643,6 +719,20 @@ fn spawn_operation(
             }
         }
         // In BestEffort mode, skip timing and execute immediately
+
+        // Order per object (only with ReplayOptions::object_order): wait for the operations
+        // this one must follow. A sender that is gone counts as finished, so a failed or
+        // aborted operation never holds up the ones behind it. `_done` is dropped (and
+        // signals) when this task ends.
+        let _done = match gate {
+            Some(gate) => {
+                for mut wait in gate.waits {
+                    let _ = wait.wait_for(|finished| *finished).await;
+                }
+                Some(gate.done)
+            }
+            None => None,
+        };
 
         // Apply URI transformation (priority: remap > simple retargeting)
         let uri = if let Some(ref remap_config) = config.remap_config {
@@ -971,6 +1061,99 @@ mod tests {
             "the operation due after 300 ms did not run within 10 s"
         );
         assert!(!data_dir.join("far-0.bin").exists());
+    }
+
+    /// Rows of a made-up trace: (offset in microseconds, op, object name, bytes).
+    fn write_trace(
+        path: &std::path::Path,
+        data_dir: &std::path::Path,
+        rows: &[(i64, &str, String, u64)],
+    ) {
+        let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+        let mut text = String::from(
+            "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+        );
+        for (idx, (offset_us, op, name, bytes)) in rows.iter().enumerate() {
+            let start = base + chrono::Duration::microseconds(*offset_us);
+            text.push_str(&format!(
+                "{idx}\t0\t{op}\tc\t1\t{bytes}\tfile://\t{}/{name}\t\t{}\t\t\t1000\n",
+                data_dir.display(),
+                start.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            ));
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Run a replay on its own runtime.
+    fn run_replay(log: std::path::PathBuf, options: ReplayOptions) -> Result<ReplayStats> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = ReplayRunConfig {
+            op_log_path: log,
+            ..ReplayRunConfig::default()
+        };
+        rt.block_on(replay_workload_streaming_with(config, options))
+    }
+
+    /// Each object is written, read 1 us later and deleted 2 us later. In recorded timing the
+    /// three overlap; with the object order the read waits for the write and the delete waits
+    /// for both, so a strict replay (the first failed operation is an error) succeeds.
+    #[test]
+    fn object_order_makes_a_read_wait_for_the_write_and_a_delete_for_both() {
+        let dir = scratch_dir();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut rows = Vec::new();
+        for i in 0..60i64 {
+            let name = format!("obj-{i}");
+            rows.push((i * 1000, "PUT", name.clone(), 4096));
+            rows.push((i * 1000 + 1, "GET", name.clone(), 4096));
+            rows.push((i * 1000 + 2, "DELETE", name, 0));
+        }
+        let log = dir.path().join("trace.tsv");
+        write_trace(&log, &data_dir, &rows);
+        let stats = run_replay(log, ReplayOptions { object_order: true })
+            .expect("a strict replay with the object order must not fail");
+        assert_eq!(stats.completed_operations, 180);
+        assert_eq!(stats.failed_operations, 0);
+        // all deleted at the end
+        assert_eq!(std::fs::read_dir(&data_dir).unwrap().count(), 0);
+    }
+
+    /// A failed write does not hold up the operations behind it (it counts as finished).
+    #[test]
+    fn object_order_treats_a_failed_operation_as_finished() {
+        let dir = scratch_dir();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // Deleting an object that does not exist fails; the write after it must still run.
+        let rows = vec![
+            (0, "DELETE", "never-written".to_string(), 0),
+            (10, "PUT", "never-written".to_string(), 128),
+        ];
+        let log = dir.path().join("trace.tsv");
+        write_trace(&log, &data_dir, &rows);
+        let stats = run_replay_continue(log, ReplayOptions { object_order: true });
+        assert_eq!(stats.failed_operations + stats.completed_operations, 2);
+        assert!(data_dir.join("never-written").exists());
+    }
+
+    fn run_replay_continue(log: std::path::PathBuf, options: ReplayOptions) -> ReplayStats {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = ReplayRunConfig {
+            op_log_path: log,
+            continue_on_error: true,
+            ..ReplayRunConfig::default()
+        };
+        rt.block_on(replay_workload_streaming_with(config, options))
+            .unwrap()
     }
 
     #[test]

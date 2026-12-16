@@ -270,6 +270,12 @@ enum Commands {
         /// Parse and validate op-log, check sort order, then exit (no execution)
         #[arg(long)]
         dry_run: bool,
+
+        /// Keep the order of operations on one object: a read waits for the last earlier
+        /// write or delete of the same object to finish, a write or delete waits for all
+        /// earlier operations on it; reads may overlap, a failed operation counts as finished
+        #[arg(long)]
+        object_order: bool,
     },
     /// Internal: Child worker process (multi-process mode)
     ///
@@ -694,6 +700,7 @@ fn main() -> Result<()> {
             speed,
             continue_on_error,
             dry_run,
+            object_order,
         } => replay_cmd(
             op_log,
             target,
@@ -702,6 +709,7 @@ fn main() -> Result<()> {
             speed,
             continue_on_error,
             dry_run,
+            object_order,
         )?,
         Commands::InternalWorker { worker_id, op_log } => {
             // This is a child worker process - read config from stdin, run workload, output to stdout
@@ -3430,11 +3438,14 @@ fn replay_cmd(
     speed: f64,
     continue_on_error: bool,
     dry_run: bool,
+    object_order: bool,
 ) -> Result<()> {
     use sai3_bench::config::ReplayConfig;
     use sai3_bench::oplog_merge;
     use sai3_bench::remap::RemapConfig;
-    use sai3_bench::replay_streaming::{replay_workload_streaming, ReplayRunConfig};
+    use sai3_bench::replay_streaming::{
+        replay_workload_streaming_with, ReplayOptions, ReplayRunConfig,
+    };
 
     // Dry-run mode: validate op-log file and check sort order
     if dry_run {
@@ -3614,7 +3625,10 @@ fn replay_cmd(
     };
 
     let rt = RtBuilder::new_multi_thread().enable_all().build()?;
-    let stats = rt.block_on(replay_workload_streaming(config))?;
+    let stats = rt.block_on(replay_workload_streaming_with(
+        config,
+        ReplayOptions { object_order },
+    ))?;
 
     // Print summary statistics
     println!("\nReplay Summary:");
