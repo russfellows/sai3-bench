@@ -16,6 +16,7 @@
 pub mod buffers;
 pub mod cli;
 pub mod core;
+pub mod prefill;
 pub mod real_driver;
 pub mod report;
 pub mod start;

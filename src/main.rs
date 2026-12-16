@@ -281,6 +281,12 @@ enum Commands {
         #[command(flatten)]
         engine: sai3_bench::engine_replay::cli::EngineReplayArgs,
     },
+    /// Create the objects that exist when each engine of an engine replay starts
+    ///
+    /// Reads a present list (columns minute, file, bytes) and writes, for each engine, the objects
+    /// present at its starting minute into <target>/engine-NNNN/. See "Engine replay" in
+    /// docs/USAGE.md.
+    ReplayPrefill(sai3_bench::engine_replay::prefill::PrefillArgs),
     /// Internal: Child worker process (multi-process mode)
     ///
     /// This command is used internally by multi-process mode to spawn child worker processes.
@@ -717,6 +723,7 @@ fn main() -> Result<()> {
             object_order,
             engine,
         })?,
+        Commands::ReplayPrefill(args) => sai3_bench::engine_replay::prefill::run_cli(args)?,
         Commands::InternalWorker { worker_id, op_log } => {
             // This is a child worker process - read config from stdin, run workload, output to stdout
             use std::io::{self, Read, Write};

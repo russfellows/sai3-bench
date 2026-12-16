@@ -339,6 +339,9 @@ async fn abort_and_drain(tasks: &mut FuturesUnordered<tokio::task::JoinHandle<Re
 /// 1. First operation becomes time=0 (epoch)
 /// 2. Each subsequent operation scheduled at: epoch + (op.start - first.start) / speed
 /// 3. Tasks spawned as we stream, with max_concurrent limit to prevent unbounded growth
+/// 4. Each task waits for its time on one shared precise timer (`crate::precise_timer`), not
+///    on a thread of its own; with `ReplayOptions::object_order` it then also waits for the
+///    earlier operations on its object (`crate::object_order`)
 ///
 /// # Backpressure (v0.8.9+)
 ///

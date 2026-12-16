@@ -376,7 +376,7 @@ pub fn parse_trace<R: BufRead>(reader: R, options: TraceOptions) -> Result<Trace
 }
 
 /// An object name is one plain name; it must not leave the folder of its engine.
-fn check_object_name(name: &str) -> Result<()> {
+pub(crate) fn check_object_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("empty object name");
     }

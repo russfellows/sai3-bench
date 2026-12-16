@@ -433,6 +433,12 @@ pub const DEFAULT_REPORT_BACKLOG_SAMPLE_SECS: u64 = 10;
 /// of minutes in the range (the golden ratio conjugate), moved to the nearest coprime number
 pub const ENGINE_START_STEP_FRACTION: f64 = 0.618_033_988_749_894_9;
 
+/// replay-prefill: writes in flight at once
+pub const PREFILL_WRITES_AT_ONCE: usize = 8;
+
+/// replay-prefill: free space that must remain after the objects are written
+pub const PREFILL_FREE_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
 // =============================================================================
 // Sleep Durations (polling, monitoring, rate limiting)
 // =============================================================================

@@ -120,6 +120,25 @@ pub fn start_range(from: Option<Duration>, to: Option<Duration>) -> Result<Start
     }
 }
 
+/// The engines and their starting points, from `--engines`, `--start-from` and `--start-to`.
+/// Replay and prefill both use this function, so that they cannot disagree.
+pub fn engine_setups(
+    engines: u32,
+    from: Option<Duration>,
+    to: Option<Duration>,
+) -> Result<Vec<EngineSetup>> {
+    if engines == 0 {
+        bail!("--engines must be at least 1");
+    }
+    let range = start_range(from, to)?;
+    Ok((1..=engines)
+        .map(|n| EngineSetup {
+            number: n,
+            start_point_ns: range.start_ns_of(u64::from(n - 1)),
+        })
+        .collect())
+}
+
 /// Run an engine replay from the command line: print the report, write the files.
 pub fn run(
     op_log: PathBuf,
@@ -139,7 +158,6 @@ pub fn run(
         TimingArg::Paced => Timing::Paced,
         TimingArg::Recorded => Timing::Recorded,
     };
-    let range = start_range(args.start_from, args.start_to)?;
     let sim: Option<SimMode> = args.simulate.as_deref().map(str::parse).transpose()?;
     if sim.is_none() && target.is_none() && !dry_run {
         bail!("engine replay needs --target (or --simulate)");
@@ -154,12 +172,7 @@ pub fn run(
             require_load_numbers: timing == Timing::Paced,
         },
     )?);
-    let setups: Vec<EngineSetup> = (1..=n_engines)
-        .map(|n| EngineSetup {
-            number: n,
-            start_point_ns: range.start_ns_of(u64::from(n - 1)),
-        })
-        .collect();
+    let setups = engine_setups(n_engines, args.start_from, args.start_to)?;
     println!(
         "Engine replay: {} rows, {} objects, {} engines, {} reads and {} writes at once per engine, timing {:?}",
         trace.rows.len(),
