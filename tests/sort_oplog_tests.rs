@@ -50,7 +50,7 @@ fn a_thirteen_column_tsv_is_copied_as_it_is_and_the_command_says_so() {
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     assert!(stdout.contains("2 rows copied as they are"), "{stdout}");
     assert!(!stdout.contains("REDUCED COPY"), "{stdout}");
-    let lines = read_zst(&dir.path().join("in.sorted.zst"));
+    let lines = read_zst(&dir.path().join("in.sorted.tsv.zst"));
     assert_eq!(lines[0], HEADER);
     // sorted by start; every column as read except idx
     assert_eq!(
@@ -82,4 +82,73 @@ fn another_input_gives_a_reduced_copy_and_the_command_says_so() {
         "{stdout}"
     );
     assert!(!stdout.contains("copied as they are"), "{stdout}");
+}
+
+/// Whatever the input is called, the program can read what it wrote.
+#[test]
+fn a_sorted_file_can_be_read_again() {
+    let row = |i: u32, s: u32| {
+        format!("{i}\t1\tGET\t\t1\t9\tfile://\t/x{i}\t\t2030-05-05T10:00:0{s}Z\t\t\t5\n")
+    };
+    let text = format!("{HEADER}\n{}{}", row(0, 2), row(1, 1));
+    let replay = |file: &std::path::Path| {
+        let out = Command::cargo_bin("sai3-bench")
+            .unwrap()
+            .args(["replay", "--dry-run", "--op-log"])
+            .arg(file)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (name, sorted) in [
+        ("a.tsv", "a.sorted.tsv.zst"),
+        ("b.tsv.zst", "b.sorted.tsv.zst"),
+    ] {
+        let dir = scratch();
+        let input = dir.path().join(name);
+        let bytes = if name.ends_with("zst") {
+            zstd::encode_all(text.as_bytes(), 1).unwrap()
+        } else {
+            text.clone().into_bytes()
+        };
+        std::fs::write(&input, bytes).unwrap();
+        assert!(replay(&input).contains("NOT sorted"), "{name}");
+        let (code, stdout, stderr) = sort(&input);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        let out = replay(&dir.path().join(sorted));
+        assert!(
+            out.contains("is sorted") && out.contains("Total operations: 2"),
+            "{out}"
+        );
+        // and in place, also a file that is not compressed
+        let done = Command::cargo_bin("sai3-bench")
+            .unwrap()
+            .args(["sort", "--in-place", "--files"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        let out = replay(&input);
+        assert!(
+            out.contains("is sorted") && out.contains("Total operations: 2"),
+            "{name}: {out}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_is_no_tsv_is_not_replaced_by_one() {
+    let dir = scratch();
+    let input = dir.path().join("in.jsonl");
+    let text = "{\"op\":\"GET\",\"bytes\":1,\"endpoint\":\"file://\",\"file\":\"/x\",\"start\":\"2030-01-01T00:00:00Z\"}\n";
+    std::fs::write(&input, text).unwrap();
+    let out = Command::cargo_bin("sai3-bench")
+        .unwrap()
+        .args(["sort", "--in-place", "--files"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("without --in-place"));
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), text);
 }

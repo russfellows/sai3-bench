@@ -512,11 +512,15 @@ pub fn sort_oplog_file(
         .with_context(|| format!("Failed to open input file: {}", input_path.display()))?;
     let reduced = stream.reduced_reason().map(str::to_owned);
 
-    // Create output file with zstd compression
+    // Create output file, compressed if its name ends in .zst
     let output_file = File::create(output_path)
         .with_context(|| format!("Failed to create output file: {}", output_path.display()))?;
     let buf_writer = BufWriter::new(output_file);
-    let mut encoder = zstd::stream::write::Encoder::new(buf_writer, 1)?.auto_finish();
+    let mut encoder: Box<dyn Write> = if output_path.extension().is_some_and(|e| e == "zst") {
+        Box::new(zstd::stream::write::Encoder::new(buf_writer, 1)?.auto_finish())
+    } else {
+        Box::new(buf_writer)
+    };
 
     // Write header
     writeln!(encoder, "{}", OPLOG_HEADER)?;
@@ -547,7 +551,8 @@ pub fn sort_oplog_file(
         output_count += 1;
     }
 
-    drop(encoder); // Finish zstd stream
+    encoder.flush()?;
+    drop(encoder); // Finish the zstd stream
 
     info!(
         "Sorted {} entries to {}",

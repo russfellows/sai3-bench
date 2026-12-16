@@ -1619,7 +1619,19 @@ fn sort_oplog_files(
         // Determine output path
         let output_path = if in_place {
             // Create temp file, then rename
-            let temp_path = file_path.with_extension("tmp.zst");
+            // The output is a TSV, compressed or not as the name of the original says. Any other name would no longer
+            // match what is in the file.
+            let name = file_path.to_string_lossy();
+            let temp_path = if name.ends_with(".tsv.zst") {
+                file_path.with_extension("tmp.zst")
+            } else if name.ends_with(".tsv") {
+                file_path.with_extension("tmp")
+            } else {
+                bail!(
+                    "{} cannot be sorted in place: the sorted file is a TSV. Sort it without --in-place",
+                    file_path.display()
+                );
+            };
             let report = oplog_merge::sort_oplog_file(file_path, &temp_path, window_size)
                 .with_context(|| format!("Failed to sort file: {}", file_path.display()))?;
 
@@ -1651,7 +1663,8 @@ fn sort_oplog_files(
                     .unwrap_or(file_stem);
                 format!("{}.sorted.tsv.zst", base_stem)
             } else {
-                format!("{}.sorted.zst", file_stem)
+                // With .tsv, or no reader of this program accepts the file.
+                format!("{}.sorted.tsv.zst", file_stem)
             };
 
             file_path.with_file_name(sorted_name)
