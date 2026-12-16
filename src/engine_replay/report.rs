@@ -201,10 +201,16 @@ fn engine_report(
     let nominal_end = settings.nominal_end();
     let in_window = |t: i64| t >= ws && t < nominal_end;
 
-    // The measured window of the engines taken together: from the end of the warm-up to the
-    // configured end, or to the end of the last engine if the trace ended first.
+    // The measured window ends at the configured end, also when the last operation before it ended
+    // earlier. Only if every engine came to the end of the trace before that does it end there.
     let last_end = runs.iter().map(|r| r.end_ns).max().unwrap_or(0);
-    let we = nominal_end.min(last_end).max(ws);
+    let trace_ended = runs.iter().all(|r| r.ops.len() as u64 == r.planned_ops);
+    let we = if trace_ended || settings.duration_ns.is_none() {
+        nominal_end.min(last_end)
+    } else {
+        nominal_end
+    }
+    .max(ws);
     let measured = we - ws;
 
     // Loads
@@ -673,6 +679,28 @@ mod tests {
             (d.count, d.p50_ns, d.max_ns, d.mean_ns),
             (3, Some(20), Some(30), Some(20.0))
         );
+    }
+
+    #[test]
+    fn the_window_ends_at_its_set_end_unless_the_trace_ended_before() {
+        let mut st = settings();
+        st.duration_ns = Some(10 * S);
+        let run = |planned_ops| EngineRun {
+            engine: 1,
+            ops: vec![op(OpKind::Read, 0, S, 4 * S, 1)],
+            planned_ops,
+            end_ns: 4 * S,
+            ..Default::default()
+        };
+        // Idle until 10 s, with more to come after it: the idle time was measured too.
+        let r = build_report(&[run(2)], &st, 0);
+        assert_eq!(r.overall.measured_ns, 10 * S);
+        // Nothing more to come: there was nothing to measure after 4 s.
+        let r = build_report(&[run(1)], &st, 0);
+        assert_eq!(r.overall.measured_ns, 4 * S);
+        // One engine goes on, so the window of both together goes on.
+        let r = build_report(&[run(1), run(2)], &st, 0);
+        assert_eq!(r.overall.measured_ns, 10 * S);
     }
 
     #[test]
