@@ -429,3 +429,26 @@ fn single_stage_job_with_barrier_sync_completes_on_a_fresh_agent() {
 // ---------------------------------------------------------------------------------------
 // A fake agent that misbehaves in one chosen way
 // ---------------------------------------------------------------------------------------
+
+/// Two jobs back to back on one agent: the second must not be refused because the agent is
+/// still finishing the first (#107).
+#[test]
+fn second_job_right_after_the_first_is_accepted() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 1));
+    assert_job_ok(&run_job(&cfg, "b1", &[&agent]), &[&agent]);
+    let t0 = Instant::now();
+    let out = run_job(&cfg, "b2", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    assert!(
+        !agent.agent_log().contains("Agent is busy"),
+        "second job refused:\n{}",
+        agent.agent_log()
+    );
+    assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
+}

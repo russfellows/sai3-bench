@@ -826,6 +826,8 @@ distributed:
 
 A job may have any number of stages, including a single one (for example only an `execute` stage on data that already exists); the controller reports it as soon as that stage is done.
 
+Jobs can follow each other on one agent without a pause: an agent that has finished (or failed) a job accepts the next one at once. A job sent to an agent that is still running another job is refused with a message saying so.
+
 For complete stage orchestration documentation including hybrid stages, custom commands, and default stage behavior, see **[CONFIG_SYNTAX.md § YAML-Driven Stage Orchestration](CONFIG_SYNTAX.md#yaml-driven-stage-orchestration)**.
 
 ## Barrier Synchronization (v0.8.25+)

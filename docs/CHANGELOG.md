@@ -79,6 +79,8 @@ All notable changes to sai3-bench are documented in this file.
   sent when the config is accepted, not when the first stage ends, so a long first stage no longer runs into
   the controller's startup timeout. A job whose last stage is not an execute stage (prepare only, cleanup only)
   is reported as completed.
+- **#107: a second job right after the first is accepted.** A finished or failed job no longer keeps the
+  agent from accepting the next START for the few seconds it takes to flush its last messages.
 
 ## [0.9.0] - 2026-10-20
 

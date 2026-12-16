@@ -2263,7 +2263,10 @@ impl Agent for AgentSvc {
                                     )).await;
 
                                     // Transition to Idle
-                                    let _ = agent_state.transition_to(WorkloadState::Idle, "workload completed").await;
+                                    // Only if no newer job has taken the agent over meanwhile.
+                                    if agent_state.get_state().await == WorkloadState::Completed {
+                                        let _ = agent_state.transition_to(WorkloadState::Idle, "workload completed").await;
+                                    }
 
                                     break;
                                 }
@@ -2322,7 +2325,9 @@ impl Agent for AgentSvc {
                                     // Transition to Failed then Idle
                                     let _ = agent_state.set_error(e.to_string()).await;
                                     let _ = agent_state.transition_to(WorkloadState::Failed, &e).await;
-                                    let _ = agent_state.transition_to(WorkloadState::Idle, "error sent").await;
+                                    if agent_state.get_state().await == WorkloadState::Failed {
+                                        let _ = agent_state.transition_to(WorkloadState::Idle, "error sent").await;
+                                    }
 
                                     break;
                                 }
@@ -2593,7 +2598,16 @@ impl Agent for AgentSvc {
                                             }
                                     Ok(Command::Start) => {
                                         // Determine if this is initial START (validation phase)
-                                        let current_state = agent_state_reader.get_state().await;
+                                        let mut current_state = agent_state_reader.get_state().await;
+
+                                        // A finished (Completed) or failed job leaves the agent in that state
+                                        // for a few seconds while its last messages are flushed. That must not
+                                        // keep the next job out: the finished job needs nothing more from the state.
+                                        if matches!(current_state, WorkloadState::Completed | WorkloadState::Failed)
+                                            && agent_state_reader.transition_to(WorkloadState::Idle, "previous job finished, new job starting").await.is_ok()
+                                        {
+                                            current_state = WorkloadState::Idle;
+                                        }
 
                                         if current_state == WorkloadState::Idle {
                                             // First START: Validate config and send READY
