@@ -1612,6 +1612,9 @@ replay:
 | `max_concurrent` | 1000 | Operations whose I/O may be in progress at the same time. An operation that only waits (for its scheduled time, or for the operations it follows) does not count |
 | `max_pending` | 10000 | How many operations the reader may have submitted that have not finished (waiting or running). It bounds memory and is not a concurrency limit; raised to `max_concurrent` if smaller |
 
+The data of a write is generated up to a second before the write is scheduled, so that the time this takes is not part of the write. Up to
+1 GiB is kept for it. A write that does not fit generates its data when it is its turn; the write then starts later, and that shows as lag.
+
 ## Behavior
 
 1. **Lag Detection**: Each operation measures its lag when its I/O actually starts: the actual

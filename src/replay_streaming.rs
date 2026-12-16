@@ -13,6 +13,7 @@
 //! (flapping) is detected, the status stays best-effort for the rest of the log.
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use std::collections::HashMap;
@@ -584,10 +585,15 @@ impl OrderState {
 /// Executes one operation against a store. The replay uses [`StoreExecutor`]; tests use a
 /// store of their own with delays.
 trait OperationExecutor: Send + Sync + 'static {
+    /// The data to write, for a PUT. This can take long for a large object, so it is done before
+    /// the operation starts and never counts as the store's time.
+    fn data_for(&self, entry: &OpLogEntry) -> Option<Bytes>;
+
     fn execute<'a>(
         &'a self,
         entry: &'a OpLogEntry,
         uri: &'a str,
+        data: Option<Bytes>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 }
 
@@ -597,12 +603,19 @@ struct StoreExecutor {
 }
 
 impl OperationExecutor for StoreExecutor {
+    fn data_for(&self, entry: &OpLogEntry) -> Option<Bytes> {
+        // Random data (dedup 1, compress 1), handed to the store without a copy
+        (entry.op == OpType::PUT)
+            .then(|| crate::data_gen_pool::generate_data_optimized(entry.bytes as usize, 1, 1))
+    }
+
     fn execute<'a>(
         &'a self,
         entry: &'a OpLogEntry,
         uri: &'a str,
+        data: Option<Bytes>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(execute_operation(entry, uri, &self.cache))
+        Box::pin(execute_operation(entry, uri, data, &self.cache))
     }
 }
 
@@ -632,6 +645,9 @@ pub async fn replay_workload_streaming_with(
 ) -> Result<ReplayStats> {
     // v0.8.9: one shared store cache avoids a store creation per operation
     let store_cache: StoreCache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    // The data generator starts its threads when it is first used. Do that before the clock starts, or the first write
+    // would be late by that time.
+    drop(crate::data_gen_pool::generate_data_optimized(1, 1, 1));
     replay_engine(
         config,
         options,
@@ -649,6 +665,8 @@ struct Shared {
     /// operation takes it only when it is about to start its I/O, after it has waited for its
     /// time and for the operations it follows, so a waiting operation never holds a place.
     permits: tokio::sync::Semaphore,
+    /// Memory for write data generated ahead of time, in MiB.
+    data_ahead: Arc<tokio::sync::Semaphore>,
 }
 
 struct SharedInner {
@@ -679,6 +697,9 @@ impl Shared {
             }),
             stop_tx,
             permits: tokio::sync::Semaphore::new(max_concurrent),
+            data_ahead: Arc::new(tokio::sync::Semaphore::new(
+                crate::constants::REPLAY_DATA_AHEAD_MIB,
+            )),
         }
     }
 
@@ -821,7 +842,11 @@ async fn replay_engine(
     executor: Arc<dyn OperationExecutor>,
 ) -> Result<ReplayStats> {
     info!("Starting streaming replay with config: {:?}", config);
-    let remap_engine = config.remap_config.clone().map(RemapEngine::new);
+    let remap_engine = config
+        .remap_config
+        .clone()
+        .map(RemapEngine::try_new)
+        .transpose()?;
     let mut order = options.object_order.then(OrderState::new);
 
     // Create streaming reader (constant memory)
@@ -1077,6 +1102,24 @@ async fn unless_stopped<F: std::future::Future>(
     }
 }
 
+/// The data of a write (None for other operations). Large data is generated on a blocking thread, because it takes long;
+/// small data is a slice of a buffer that each thread keeps, so it is taken here.
+async fn generate(
+    executor: &Arc<dyn OperationExecutor>,
+    entry: &OpLogEntry,
+) -> Result<Option<Bytes>> {
+    if entry.op != OpType::PUT {
+        return Ok(None);
+    }
+    if entry.bytes <= crate::constants::REPLAY_SMALL_WRITE_BYTES {
+        return Ok(executor.data_for(entry));
+    }
+    let (executor, entry) = (Arc::clone(executor), entry.clone());
+    tokio::task::spawn_blocking(move || executor.data_for(&entry))
+        .await
+        .context("generating the data of a write crashed")
+}
+
 /// Spawn a single operation: it waits for its scheduled time, for the operations it follows
 /// and for a free place, then runs. It never starts before its scheduled time. See [`replay_engine`]. If the replay ends early before
 /// its I/O has started, it gives up ([`Outcome::NotStarted`]).
@@ -1101,6 +1144,28 @@ fn spawn_operation(
             Some(gate) => (gate.waits, Some(gate.done)),
             None => (Vec::new(), None),
         };
+
+        // The data of a write, generated a little before it is scheduled if there is memory for it. It is only tried, never
+        // waited for: an operation that waits for another one must not hold what that one needs.
+        let mut data: Option<(Bytes, tokio::sync::OwnedSemaphorePermit)> = None;
+        if entry.op == OpType::PUT {
+            let begin = target_time
+                .checked_sub(crate::constants::REPLAY_DATA_LEAD)
+                .unwrap_or(target_time);
+            if begin > Instant::now()
+                && unless_stopped(&mut stop, PreciseTimer::global().sleep_until(begin))
+                    .await
+                    .is_none()
+            {
+                return Ok(Outcome::NotStarted);
+            }
+            let mib = u32::try_from(entry.bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
+            if let Ok(memory) = Arc::clone(&shared.data_ahead).try_acquire_many_owned(mib) {
+                if let Some(bytes) = generate(&executor, &entry).await? {
+                    data = Some((bytes, memory));
+                }
+            }
+        }
 
         // Wait for the scheduled time on the shared precise timer (one thread serves all
         // waiting operations, so they use no blocking-pool threads). This is the same in
@@ -1133,12 +1198,18 @@ fn spawn_operation(
         };
         let _place = place.ok();
 
+        // No memory for it before: generate the data now. The operation starts later for it, and that shows as lag.
+        let (data, _memory) = match data {
+            Some((bytes, memory)) => (Some(bytes), Some(memory)),
+            None => (generate(&executor, &entry).await?, None),
+        };
+
         // The lag of this operation: when its I/O starts against when it was scheduled,
         // including all the waiting above
         shared.record_start(Instant::now().saturating_duration_since(target_time));
 
         debug!("Executing {:?} on {}", entry.op, uri);
-        executor.execute(&entry, &uri).await?;
+        executor.execute(&entry, &uri, data).await?;
         Ok(Outcome::Done)
     })
 }
@@ -1180,16 +1251,18 @@ fn handle_task_result(
 }
 
 /// Execute a single operation using cached store (v0.8.9: efficient store reuse)
-async fn execute_operation(entry: &OpLogEntry, uri: &str, cache: &StoreCache) -> Result<()> {
+async fn execute_operation(
+    entry: &OpLogEntry,
+    uri: &str,
+    data: Option<Bytes>,
+    cache: &StoreCache,
+) -> Result<()> {
     match entry.op {
         OpType::GET => {
             get_object_cached_simple(uri, cache).await?;
         }
         OpType::PUT => {
-            // Generate data with s3dlio (dedup=1, compress=1 for random)
-            // OPTIMIZED v0.8.20+: Use cached generator pool for 50+ GB/s
-            // Returns Bytes directly - zero-copy
-            let data = crate::data_gen_pool::generate_data_optimized(entry.bytes as usize, 1, 1);
+            let data = data.context("a write without data")?;
             put_object_cached_simple(uri, data, cache).await?; // Bytes passed directly
         }
         OpType::DELETE => {
@@ -1614,6 +1687,8 @@ mod tests {
         read_delay: Duration,
         /// Writes use this one after the other (a store that is limited by its bandwidth)
         write_lock: Option<tokio::sync::Mutex<()>>,
+        /// How long the data of one write takes to generate
+        data_delay: Duration,
     }
 
     impl FakeStore {
@@ -1623,6 +1698,7 @@ mod tests {
                 seen: Default::default(),
                 read_delay: Duration::from_millis(read_delay_ms),
                 write_lock: None,
+                data_delay: Duration::ZERO,
             })
         }
 
@@ -1633,6 +1709,7 @@ mod tests {
                 seen: Default::default(),
                 read_delay: Duration::from_millis(read_delay_ms),
                 write_lock: Some(tokio::sync::Mutex::new(())),
+                data_delay: Duration::ZERO,
             })
         }
 
@@ -1659,10 +1736,16 @@ mod tests {
     }
 
     impl OperationExecutor for FakeStore {
+        fn data_for(&self, _: &OpLogEntry) -> Option<Bytes> {
+            std::thread::sleep(self.data_delay);
+            Some(Bytes::new())
+        }
+
         fn execute<'a>(
             &'a self,
             entry: &'a OpLogEntry,
             uri: &'a str,
+            _data: Option<Bytes>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 let started = Instant::now();
@@ -1963,6 +2046,121 @@ mod tests {
             read.started < write.ended,
             "an unrelated object was waited for"
         );
+    }
+
+    fn slow_data(data_ms: u64) -> Arc<FakeStore> {
+        Arc::new(FakeStore {
+            objects: Default::default(),
+            seen: Default::default(),
+            read_delay: Duration::ZERO,
+            write_lock: None,
+            data_delay: Duration::from_millis(data_ms),
+        })
+    }
+
+    /// The data of a write takes 200 ms to generate. It is ready when the write is scheduled, so the write starts on time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn write_data_is_generated_before_the_write_is_scheduled() {
+        let store = slow_data(200);
+        let rows: Vec<Row> = std::iter::once(row(0.0, "LIST", "l", 0, Some(1.0)))
+            .chain((0..4).map(|i| row(500.0 + i as f64, "PUT", &format!("w{i}"), 1, Some(1.0))))
+            .collect();
+        let stats = replay_on(&store, &rows, true, |_| {}).await.unwrap();
+        assert_eq!(stats.completed_operations, 5);
+        assert!(
+            stats.peak_lag < Duration::from_millis(100),
+            "the data was generated when the write was due: {:?}",
+            stats.peak_lag
+        );
+    }
+
+    /// A write that is larger than the memory for data ahead of time generates its data when it is its turn. That is the
+    /// client's time: it must show as lag and not as a slow write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn data_that_is_generated_late_shows_as_lag() {
+        let store = slow_data(200);
+        // The fake store takes `bytes` as milliseconds, so this write fails to end in time; only its start counts.
+        let huge = (crate::constants::REPLAY_DATA_AHEAD_MIB as u64 + 1) << 20;
+        let entry = |at_ms: f64| row(at_ms, "PUT", "huge", huge, Some(1.0));
+        let rows = [row(0.0, "LIST", "l", 0, Some(1.0)), entry(300.0)];
+        let dir = scratch_dir();
+        let log = dir.path().join("trace.tsv");
+        write_log(&log, &rows);
+        let shared = Arc::new(Shared::new(
+            BackpressureController::default_controller(),
+            4,
+            1,
+        ));
+        let epoch = Instant::now();
+        let written = OpLogStreamReader::from_file(&log)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .nth(1)
+            .unwrap();
+        let executor: Arc<dyn OperationExecutor> = store.clone();
+        let task = spawn_operation(
+            written,
+            Ok("mem://t/huge".to_string()),
+            epoch,
+            Duration::from_millis(300),
+            shared.clone(),
+            executor,
+            None,
+        );
+        while shared.lock().started == 0 {
+            assert!(
+                epoch.elapsed() < Duration::from_secs(20),
+                "it never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task.abort();
+        let lag = shared.lock().peak_lag;
+        assert!(lag >= Duration::from_millis(190), "{lag:?}");
+    }
+
+    /// Six writes to two targets in turn, in the order of the log (#100): the engine that counts is the same for all of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round_robin_uses_every_target_in_the_order_of_the_log() {
+        let store = FakeStore::new(1);
+        let rows: Vec<Row> = (0..6)
+            .map(|i| {
+                let mut r = row(10.0 * i as f64, "PUT", &format!("data/o{i}"), 1, Some(1.0));
+                r.endpoint = "s3://src";
+                r
+            })
+            .collect();
+        let rules = "rules:\n  - match: {bucket: src}\n    map_to_many:\n      targets: [{bucket: a}, {bucket: b}]\n      strategy: round_robin\n";
+        let stats = replay_on(&store, &rows, true, |c| {
+            c.target_uri = None;
+            c.remap_config = Some(serde_yaml::from_str(rules).unwrap());
+        })
+        .await
+        .unwrap();
+        assert_eq!(stats.completed_operations, 6);
+        let mut seen = store.seen();
+        seen.sort_by(|x, y| x.uri.rsplit('/').next().cmp(&y.uri.rsplit('/').next()));
+        let buckets: Vec<&str> = seen
+            .iter()
+            .map(|s| s.uri.split('/').nth(2).unwrap())
+            .collect();
+        assert_eq!(buckets, ["a", "b", "a", "b", "a", "b"]);
+    }
+
+    /// A rule that cannot work is an error before the first operation, not at the first one that meets it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_invalid_regex_rule_stops_the_replay_before_it_starts() {
+        let store = FakeStore::new(1);
+        let rows = [row(0.0, "PUT", "a", 1, Some(1.0))];
+        let rules = "rules:\n  - match: {bucket: t}\n    map_to: {bucket: t}\n  - regex: \"(\"\n    replace: x\n";
+        let error = replay_on(&store, &rows, true, |c| {
+            c.remap_config = Some(serde_yaml::from_str(rules).unwrap());
+            c.continue_on_error = true;
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("Invalid regex"), "{error:#}");
+        assert!(store.seen().is_empty(), "something was replayed");
     }
 
     /// Writes and reads of the same three objects that overlap and follow each other.

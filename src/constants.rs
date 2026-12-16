@@ -434,6 +434,17 @@ pub const DEFAULT_REPLAY_LAG_WINDOW: usize = 16;
 /// is smaller. User can override via config: replay.max_pending
 pub const DEFAULT_REPLAY_MAX_PENDING: usize = 10_000;
 
+/// Replay generates the data of a write this long before the write is scheduled, so that the
+/// time it takes is not part of the write
+pub const REPLAY_DATA_LEAD: Duration = Duration::from_secs(1);
+
+/// Writes up to this size take their data from a buffer that each thread keeps (the block of the data pool)
+pub const REPLAY_SMALL_WRITE_BYTES: u64 = 1024 * 1024;
+
+/// Memory for write data that is generated ahead of time (MiB). A write that does not fit
+/// generates its data when it is its turn, and that time counts as lag.
+pub const REPLAY_DATA_AHEAD_MIB: usize = 1024;
+
 /// Whether replay keeps the order of dependent operations on one object by default.
 /// `--no-object-order` turns it off, `--object-order` turns it on explicitly.
 pub const DEFAULT_REPLAY_OBJECT_ORDER: bool = true;
