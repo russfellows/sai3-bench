@@ -1310,6 +1310,8 @@ fn a_client_that_is_too_slow_has_its_own_exit_status() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(4), "{text}");
     assert!(text.contains("LIMITED BY THE CLIENT"), "{text}");
+    assert!(text.contains("write data: 1 buffers ("), "{text}");
+    assert!(text.contains(" GB/s per thread"), "{text}");
     assert!(
         text.contains("the bursts of this trace need about 64 writes ahead"),
         "{text}"

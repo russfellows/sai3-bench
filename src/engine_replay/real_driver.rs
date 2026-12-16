@@ -351,16 +351,24 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         })
         .collect();
     tokio::task::block_in_place(|| prep.wait_until_ready())?;
+    let took = began.elapsed();
     let filled = engines.iter().map(|e| e.3.prepared.len()).sum::<usize>();
     if filled > 0 {
-        let refill = refill_ns(began.elapsed(), filled, engines.len());
+        let bytes = engines
+            .iter()
+            .flat_map(|e| e.3.prepared.keys().map(|&p| e.1.row(p).bytes))
+            .sum::<u64>();
+        let threads = generator_threads();
+        let rate = bytes as f64 / took.as_secs_f64() / 1e9;
+        let refill = refill_ns(took, filled, engines.len());
         let writes = params.trace.rows.iter().filter(|r| r.kind == OpKind::Write);
         let needed = writes_needed_ahead(writes.map(|r| r.start), refill);
         println!(
-            "  write data: {filled} buffers filled in {:.3} s by {} threads for all engines; at half that rate the bursts of this trace need about {needed} writes ahead",
-            began.elapsed().as_secs_f64(),
-            generator_threads()
+            "  write data: {filled} buffers ({bytes} bytes) filled in {:.4} s by {threads} threads for all engines: {rate:.2} GB/s, {:.2} GB/s per thread",
+            took.as_secs_f64(),
+            rate / threads as f64
         );
+        println!("  at half that rate the bursts of this trace need about {needed} writes ahead");
         if needed > params.writes_ahead {
             println!(
                 "  warning: --writes-ahead {} may be too few, and writes would then wait for their data",
