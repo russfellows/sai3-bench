@@ -7,7 +7,7 @@
 //! for report or log work: finished operations are sent to a collector thread, which keeps them
 //! for the report and writes the replay log through a buffer.
 
-use super::buffers::{BufferPool, Prepared, WritePrep};
+use super::buffers::{BufferPool, Memory, Prepared, WritePrep};
 use super::core::{CoreConfig, EngineCore, EnginePlan, StartOp, Timing};
 use super::report::ReplayLog;
 use super::store::EngineStore;
@@ -39,12 +39,25 @@ pub struct RealParams {
     pub timing: Timing,
     pub reads: usize,
     pub writes: usize,
-    /// Issuing stops at this time after the start (warm-up plus duration)
+    /// Nothing becomes due from this time after the start on (warm-up plus duration)
     pub stop_issuing_at: Option<Duration>,
     /// Target URI; engine `n` uses `<target>/engine-NNNN/`
     pub target: String,
     pub continue_on_error: bool,
     pub log_path: Option<PathBuf>,
+}
+
+impl RealParams {
+    /// The buffers this run uses.
+    pub fn memory(&self) -> Memory {
+        Memory::new(
+            self.engines.len(),
+            self.reads,
+            self.writes,
+            self.trace.largest(OpKind::Read) as usize,
+            self.trace.largest(OpKind::Write) as usize,
+        )
+    }
 }
 
 /// What a real run produced.
@@ -164,6 +177,11 @@ pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result
         ));
     }
 
+    // So are the buffers: no read pays for fresh memory.
+    let memory = params.memory();
+    let read_pool = BufferPool::with_buffers(memory.read_buffers, memory.read_buffer_bytes);
+    let prep = WritePrep::for_memory(&memory);
+
     let (ctx, crx) = std::sync::mpsc::channel::<OpRecord>();
     let log_path = params.log_path.clone();
     let collector = std::thread::Builder::new()
@@ -194,8 +212,8 @@ pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result
 
     let shared = Arc::new(Shared {
         store,
-        read_pool: BufferPool::for_reads(),
-        prep: WritePrep::new(),
+        read_pool,
+        prep,
         t0: Instant::now(),
         abort: AtomicBool::new(false),
         abort_tx: watch::channel(false).0,
@@ -408,6 +426,7 @@ async fn run_one(
     uri: String,
     prep: Option<Prepared>,
 ) -> OpRecord {
+    let mut data_wait_ns = 0;
     let (start_ns, end_ns, result) = match row.kind {
         OpKind::Read => {
             let mut buf = shared.read_pool.acquire(row.bytes as usize);
@@ -416,6 +435,7 @@ async fn run_one(
             (start, shared.now_ns(), r)
         }
         OpKind::Write => {
+            let asked = shared.now_ns();
             let data = match prep {
                 Some(p) => p
                     .await
@@ -426,6 +446,7 @@ async fn run_one(
             match data {
                 Ok(data) => {
                     let start = shared.now_ns();
+                    data_wait_ns = start - asked;
                     let r = shared.store.write(&uri, data).await;
                     (start, shared.now_ns(), r)
                 }
@@ -452,6 +473,7 @@ async fn run_one(
         start_ns,
         end_ns,
         bytes: row.bytes,
+        data_wait_ns,
         error: result.err().map(|e| format!("{e:#}")),
     }
 }

@@ -8,13 +8,16 @@
 //!
 //! # Memory
 //!
-//! * Read buffers are taken when a read starts and given back when it ends, so at most
-//!   `engines x reads-per-engine` are in use, each as large as the largest object read (rounded up
-//!   to a power of two). Idle buffers are kept for reuse up to `ENGINE_READ_POOL_MAX_IDLE_BYTES`.
-//! * Write buffers (being filled, filled and waiting, or being written) are bounded by a byte
-//!   budget, `ENGINE_WRITE_BUFFER_BUDGET_BYTES`, for all engines; a request that does not fit
-//!   waits in a preparation thread (a single write larger than the budget is allowed alone). At
-//!   most `ENGINE_WRITE_PREP_AHEAD` writes per engine are prepared ahead.
+//! Both bounds grow with the number of engines, so that one engine never waits for a buffer that
+//! another one holds. [`Memory`] computes them.
+//!
+//! * Reads: `engines x reads-per-engine` buffers of the largest object read (rounded up to a power
+//!   of two). All are allocated, and every page touched, before the clock starts
+//!   ([`BufferPool::with_buffers`]), so no read pays for fresh memory.
+//! * Writes: a buffer is being filled, filled and waiting, or being written. At most
+//!   `engines x (ENGINE_WRITE_PREP_AHEAD + writes-per-engine)` buffers of the largest object written
+//!   exist at once. This is enforced as a byte budget: a request that does not fit waits in a
+//!   preparation thread (a single write larger than the budget is allowed alone).
 //!
 //! # Generated data
 //!
@@ -23,8 +26,8 @@
 //! dgen-rs issue 11). Different writes get different seeds, so different data.
 
 use crate::constants::{
-    ENGINE_BUFFER_ALIGN, ENGINE_READ_POOL_MAX_IDLE_BYTES, ENGINE_WRITE_BUFFER_BUDGET_BYTES,
-    ENGINE_WRITE_PREP_THREADS,
+    ENGINE_BUFFER_ALIGN, ENGINE_WRITE_PREP_AHEAD, ENGINE_WRITE_PREP_CPU_DIVISOR,
+    ENGINE_WRITE_PREP_THREADS_PER_ENGINE,
 };
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -33,6 +36,74 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Capacity of the buffer for an object of `len` bytes.
+fn size_class(len: usize) -> usize {
+    len.max(ENGINE_BUFFER_ALIGN).next_power_of_two()
+}
+
+/// `wanted` threads that fill write buffers, or as many as this machine has CPUs to give.
+fn prep_threads(wanted: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    wanted.min(cpus / ENGINE_WRITE_PREP_CPU_DIVISOR).max(1)
+}
+
+/// The buffers of a replay. See "Memory" in the module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub read_buffers: usize,
+    pub read_buffer_bytes: usize,
+    pub write_buffers: usize,
+    pub write_buffer_bytes: usize,
+    pub prep_threads: usize,
+}
+
+impl Memory {
+    /// For writing `writes` objects at once, the largest of `largest_write` bytes, and no reads.
+    pub fn for_writes(writes: usize, largest_write: usize) -> Self {
+        Self {
+            prep_threads: prep_threads(writes),
+            ..Self::new(1, 0, writes, 0, largest_write)
+        }
+    }
+
+    /// For `engines` engines with `reads` reads and `writes` writes at once, and the largest
+    /// objects read and written (0: none).
+    pub fn new(
+        engines: usize,
+        reads: usize,
+        writes: usize,
+        largest_read: usize,
+        largest_write: usize,
+    ) -> Self {
+        let class = |largest: usize| if largest == 0 { 0 } else { size_class(largest) };
+        Self {
+            read_buffers: if largest_read == 0 {
+                0
+            } else {
+                engines * reads
+            },
+            read_buffer_bytes: class(largest_read),
+            write_buffers: if largest_write == 0 {
+                0
+            } else {
+                engines * (ENGINE_WRITE_PREP_AHEAD + writes)
+            },
+            write_buffer_bytes: class(largest_write),
+            prep_threads: prep_threads(engines * ENGINE_WRITE_PREP_THREADS_PER_ENGINE),
+        }
+    }
+
+    /// Bytes of all read buffers.
+    pub fn read_bytes(&self) -> usize {
+        self.read_buffers * self.read_buffer_bytes
+    }
+
+    /// Largest number of bytes of write buffers at once.
+    pub fn write_bytes(&self) -> usize {
+        self.write_buffers * self.write_buffer_bytes
+    }
+}
 
 /// A page-aligned, zero-initialised allocation.
 pub struct AlignedBuf {
@@ -62,6 +133,14 @@ impl AlignedBuf {
     /// Address of the first byte.
     pub fn addr(&self) -> usize {
         self.ptr.as_ptr() as usize
+    }
+
+    /// Write to every page, so that the kernel provides the memory now and not during an operation.
+    fn touch(&mut self) {
+        for at in (0..self.cap).step_by(ENGINE_BUFFER_ALIGN) {
+            // SAFETY: `at` is inside the allocation. Volatile, so that the write is not removed.
+            unsafe { self.ptr.as_ptr().add(at).write_volatile(0) };
+        }
     }
 
     fn slice(&self, len: usize) -> &[u8] {
@@ -113,14 +192,32 @@ impl BufferPool {
         }
     }
 
-    /// The pool for reads.
-    pub fn for_reads() -> Self {
-        Self::new(ENGINE_READ_POOL_MAX_IDLE_BYTES)
+    /// A pool that holds `count` buffers of `bytes` bytes from the start, with every page touched, and
+    /// never keeps more than that.
+    pub fn with_buffers(count: usize, bytes: usize) -> Self {
+        let class = size_class(bytes);
+        let pool = Self::new(count * class);
+        for _ in 0..count {
+            let mut buf = AlignedBuf::new(class);
+            buf.touch();
+            pool.inner.allocated.fetch_add(1, Ordering::Relaxed);
+            *pool
+                .inner
+                .idle_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) += class;
+            pool.inner
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(buf);
+        }
+        pool
     }
 
     /// A buffer with `len` usable bytes: a reused one if a large enough one is idle.
     pub fn acquire(&self, len: usize) -> PooledBuf {
-        let class = len.max(ENGINE_BUFFER_ALIGN).next_power_of_two();
+        let class = size_class(len);
         let found = {
             let mut free = self.inner.free.lock().unwrap_or_else(|e| e.into_inner());
             let best = free
@@ -271,7 +368,8 @@ impl Budget {
 // ---------------------------------------------------------------------------------------
 
 /// Fill `buf` whole, from its first byte, with data from `seed` (the same seed gives the same
-/// data). Every byte is written.
+/// data). Every byte is written. One thread does it: the buffers are what is filled in parallel, and
+/// a generator with a thread for every CPU would take the CPUs from the operations under way.
 pub fn fill_buffer(buf: &mut [u8], seed: u64) -> Result<()> {
     if buf.is_empty() {
         return Ok(());
@@ -281,7 +379,7 @@ pub fn fill_buffer(buf: &mut [u8], seed: u64) -> Result<()> {
         dedup_factor: 1,
         compress_factor: 1,
         numa_mode: NumaMode::Disabled,
-        max_threads: None,
+        max_threads: Some(1),
         numa_node: None,
         block_size: None,
         seed: Some(seed),
@@ -315,12 +413,12 @@ pub struct WritePrep {
 pub type Prepared = tokio::sync::oneshot::Receiver<Result<Bytes>>;
 
 impl WritePrep {
-    /// Start the preparation threads with the default limits.
-    pub fn new() -> Arc<Self> {
+    /// Start the preparation threads for a replay with this memory.
+    pub fn for_memory(memory: &Memory) -> Arc<Self> {
         Self::with_limits(
-            ENGINE_WRITE_PREP_THREADS,
-            ENGINE_WRITE_BUFFER_BUDGET_BYTES,
-            ENGINE_WRITE_BUFFER_BUDGET_BYTES,
+            memory.prep_threads,
+            memory.write_bytes(),
+            memory.write_bytes(),
         )
     }
 
@@ -357,7 +455,7 @@ impl WritePrep {
                             Ok(j) => j,
                             Err(_) => return,
                         };
-                        let guard = budget.take(job.len);
+                        let guard = budget.take(size_class(job.len));
                         let mut buf = pool.acquire(job.len);
                         buf._budget = Some(guard);
                         let result = fill_buffer(buf.as_mut_slice(), job.seed)
@@ -498,6 +596,7 @@ mod tests {
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap()
     }
@@ -526,6 +625,49 @@ mod tests {
         assert_eq!(prep.pool().allocated(), 2);
         assert_eq!(prep.pool().reused(), 1);
         assert!(c.as_ptr() as usize == addr || prep.pool().reused() == 1);
+    }
+
+    /// All engines can hold all the buffers they may have, and no request waits for another engine.
+    #[test]
+    fn the_write_budget_holds_the_buffers_of_every_engine() {
+        for engines in [1, 9, 40] {
+            let m = Memory::new(engines, 4, 2, 5000, 5000);
+            assert_eq!(m.write_buffer_bytes, 8192);
+            assert_eq!(m.write_buffers, engines * (ENGINE_WRITE_PREP_AHEAD + 2));
+            let prep = WritePrep::for_memory(&m);
+            let rt = runtime();
+            let held: Vec<Bytes> = rt.block_on(async {
+                let mut v = Vec::new();
+                for _ in 0..m.write_buffers {
+                    v.push(prep.request(5000));
+                }
+                let mut held = Vec::new();
+                for r in v {
+                    let got = tokio::time::timeout(std::time::Duration::from_secs(20), r).await;
+                    held.push(got.expect("a request waited for memory").unwrap().unwrap());
+                }
+                held
+            });
+            assert_eq!(held.len(), m.write_buffers);
+        }
+    }
+
+    /// Read buffers exist before the first read, and using all of them at once again and again
+    /// allocates nothing more.
+    #[test]
+    fn read_buffers_are_allocated_before_and_never_again() {
+        let m = Memory::new(12, 4, 4, 5000, 0);
+        assert_eq!((m.read_buffers, m.read_bytes()), (48, 48 * 8192));
+        assert_eq!(m.write_bytes(), 0);
+        let pool = BufferPool::with_buffers(m.read_buffers, m.read_buffer_bytes);
+        assert_eq!(pool.allocated(), 48);
+        assert_eq!(pool.idle_bytes(), 48 * 8192);
+        for _ in 0..3 {
+            let all: Vec<PooledBuf> = (0..48).map(|_| pool.acquire(5000)).collect();
+            assert!(all.iter().all(|b| b.addr() % ENGINE_BUFFER_ALIGN == 0));
+        }
+        assert_eq!(pool.allocated(), 48);
+        assert_eq!(pool.reused(), 3 * 48);
     }
 
     /// With a budget of one buffer, a second request waits until the first is dropped.

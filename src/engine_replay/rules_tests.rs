@@ -401,6 +401,35 @@ fn issuing_stops_at_the_deadline_and_operations_in_flight_finish() {
     assert_eq!(r.end_ns, ms(120));
 }
 
+/// A load that is under way at the stop runs to its end, also the reads that had no slot yet, and so
+/// does a write that was due before it. Otherwise the slowest loads would be missing from the report.
+#[test]
+fn what_is_due_before_the_stop_runs_to_its_end_and_nothing_after_it_starts() {
+    let t = trace_of(&[
+        ("GET", 1, "a", 0, ms(1), 1),
+        ("GET", 1, "b", 0, ms(1), 1),
+        ("GET", 1, "c", ms(1), ms(2), 1),
+        ("PUT", 1, "v", ms(1), ms(2), 1),
+        ("PUT", 1, "w", ms(1), ms(2), 1),
+        ("PUT", 1, "x", ms(3), ms(4), 1), // after the load: due only once it has ended
+        ("GET", 2, "a", ms(5), ms(6), 1),
+    ]);
+    // One read and one write at once, 100 ms each; the stop is at 50 ms.
+    let c = CoreConfig {
+        stop_issuing_at: Some(ms(50)),
+        ..cfg(1, 1, Timing::Paced)
+    };
+    let r = run(t, c, SimMode::FixedMs(100.0));
+    assert_eq!(times(&r, 0), (0, ms(100)));
+    assert_eq!(times(&r, 1), (ms(100), ms(200)));
+    assert_eq!(times(&r, 2), (ms(200), ms(300)));
+    assert_eq!(times(&r, 3), (ms(1), ms(101)));
+    assert_eq!(times(&r, 4), (ms(101), ms(201)));
+    assert_eq!(r.ops.len(), 5, "neither x nor the second load starts");
+    assert_eq!(r.loads[0].end_ns, Some(ms(300)));
+    assert!(r.unstarted_writes.is_empty());
+}
+
 // ---------------------------------------------------------------------------------------
 // Property test against a second, simple implementation
 // ---------------------------------------------------------------------------------------

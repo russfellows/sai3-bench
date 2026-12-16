@@ -13,7 +13,7 @@
 //! | share loading | the union of the load intervals, over the measured time |
 //! | schedule slip | the actual load start minus the recorded start (relative to the starting point), at the last load of the window and the largest |
 //! | write backlog | bytes of writes that are due and not finished: largest, at the end of the window, and a sample series |
-//! | start delay | the actual start minus the moment the operation could start (the latest of due, object ready, slot free), by kind |
+//! | start delay | the actual start minus the moment the operation could start (the latest of due, object ready, slot free), by kind; also the part of the writes' delay spent waiting for their data to be generated |
 
 use super::trace::OpKind;
 use super::{EngineRun, OpRecord};
@@ -126,6 +126,8 @@ pub struct StartDelay {
     pub read: Dist,
     pub write: Dist,
     pub delete: Dist,
+    /// The part of the writes' delay spent waiting for their data to be generated
+    pub write_data: Dist,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -296,6 +298,7 @@ fn engine_report(
     // Operations that started in the window
     let mut counts = Counts::default();
     let (mut d_read, mut d_write, mut d_delete) = (Vec::new(), Vec::new(), Vec::new());
+    let mut d_data = Vec::new();
     for run in runs {
         for o in run.ops.iter().filter(|o| in_window(o.start_ns)) {
             let delay = o.start_ns - o.could_start_ns;
@@ -309,6 +312,7 @@ fn engine_report(
                     counts.writes += 1;
                     counts.write_bytes += o.bytes;
                     d_write.push(delay);
+                    d_data.push(o.data_wait_ns);
                 }
                 OpKind::Delete => {
                     counts.deletes += 1;
@@ -338,6 +342,7 @@ fn engine_report(
             read: Dist::of(d_read),
             write: Dist::of(d_write),
             delete: Dist::of(d_delete),
+            write_data: Dist::of(d_data),
         },
         counts,
     }
@@ -482,6 +487,7 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
         ("reads", &e.start_delay.read),
         ("writes", &e.start_delay.write),
         ("deletes", &e.start_delay.delete),
+        ("writes, waiting for data", &e.start_delay.write_data),
     ] {
         let _ = writeln!(
             out,
@@ -647,6 +653,7 @@ mod tests {
             start_ns: start,
             end_ns: end,
             bytes,
+            data_wait_ns: 0,
             error: None,
         }
     }
@@ -666,6 +673,25 @@ mod tests {
             (d.count, d.p50_ns, d.max_ns, d.mean_ns),
             (3, Some(20), Some(30), Some(20.0))
         );
+    }
+
+    #[test]
+    fn the_wait_for_write_data_is_reported_apart_and_for_writes_only() {
+        let waited = |ns: i64| OpRecord {
+            data_wait_ns: ns,
+            ..op(OpKind::Write, 0, 10, 20, 1)
+        };
+        let run = EngineRun {
+            engine: 1,
+            ops: vec![waited(7), waited(3), op(OpKind::Read, 0, 5, 20, 1)],
+            end_ns: 20,
+            ..Default::default()
+        };
+        let r = build_report(&[run], &settings(), 0);
+        let d = &r.overall.start_delay;
+        assert_eq!((d.write_data.count, d.write_data.max_ns), (2, Some(7)));
+        assert_eq!((d.write.count, d.write.max_ns), (2, Some(10)));
+        assert!(render_text(&r).contains("start delay writes, waiting for data: count 2"));
     }
 
     #[test]

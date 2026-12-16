@@ -18,7 +18,7 @@
 //! any folder does not qualify, nothing is deleted. At the end each folder is listed and checked
 //! against the list.
 
-use super::buffers::WritePrep;
+use super::buffers::{Memory, WritePrep};
 use super::cli::engine_setups;
 use super::real_driver::{engine_folder, EngineSetup};
 use super::store::{EngineStore, S3dlioStore};
@@ -404,7 +404,12 @@ pub async fn prefill(
     summary.entries_cleared += clear_entries(store.as_ref(), &args.target, &to_clear).await?;
 
     // 3. Write.
-    let prep = WritePrep::new();
+    let largest = wanted
+        .iter()
+        .flat_map(|(_, _, o)| o.iter().map(|x| x.1))
+        .max()
+        .unwrap_or(0);
+    let prep = WritePrep::for_memory(&Memory::for_writes(args.writes_at_once, largest as usize));
     let mut tasks: tokio::task::JoinSet<Result<u64>> = tokio::task::JoinSet::new();
     let mut failure: Option<anyhow::Error> = None;
     'engines: for (s, _, objects) in &wanted {

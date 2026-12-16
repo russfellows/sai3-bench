@@ -403,19 +403,14 @@ pub const DEFAULT_ENGINE_WRITES: usize = 4;
 /// Alignment of the data buffers of engine replay (one page; also what O_DIRECT wants)
 pub const ENGINE_BUFFER_ALIGN: usize = 4096;
 
-/// Read buffers kept for reuse are bounded to this many bytes in total; a buffer that
-/// would take the pool above it is freed instead.
-pub const ENGINE_READ_POOL_MAX_IDLE_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Bytes of write buffers that exist at once (being prepared, prepared, or being written),
-/// for all engines together. A single write larger than this is still allowed, alone.
-pub const ENGINE_WRITE_BUFFER_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
-
 /// Writes per engine whose data is prepared ahead of the time they are due
-pub const ENGINE_WRITE_PREP_AHEAD: usize = 4;
+pub const ENGINE_WRITE_PREP_AHEAD: usize = 8;
 
-/// Background threads that fill write buffers
-pub const ENGINE_WRITE_PREP_THREADS: usize = 2;
+/// Background threads per engine that fill write buffers (each fills one buffer alone)
+pub const ENGINE_WRITE_PREP_THREADS_PER_ENGINE: usize = 4;
+
+/// At most one in this many CPUs fills write buffers, however many engines there are
+pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
 
 /// Buffer for the replay log (written off the hot path)
 pub const ENGINE_LOG_BUFFER_BYTES: usize = 1024 * 1024;

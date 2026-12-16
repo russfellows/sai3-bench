@@ -87,9 +87,14 @@ impl Trace {
         self.rows.last().map_or(0, |r| r.start)
     }
 
-    /// Bytes of the largest object read or written (for sizing buffers).
-    pub fn largest_transfer(&self) -> u64 {
-        self.rows.iter().map(|r| r.bytes).max().unwrap_or(0)
+    /// Bytes of the largest operation of one kind (for sizing buffers; 0 if there is none).
+    pub fn largest(&self, kind: OpKind) -> u64 {
+        self.rows
+            .iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| r.bytes)
+            .max()
+            .unwrap_or(0)
     }
 }
 

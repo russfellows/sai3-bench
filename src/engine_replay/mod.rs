@@ -43,6 +43,9 @@ pub struct OpRecord {
     pub start_ns: i64,
     pub end_ns: i64,
     pub bytes: u64,
+    /// A write: how long it waited for its data to be generated after it was told to start (part of
+    /// the start delay, and the fault of this client, not of the storage). 0 in a simulation.
+    pub data_wait_ns: i64,
     /// The error, if the operation failed
     pub error: Option<String>,
 }
@@ -62,7 +65,8 @@ pub struct LoadRecord {
     pub end_ns: Option<i64>,
 }
 
-/// A write that was due but never started (issuing stopped first).
+/// A write that was due but never started (the replay stopped at an error first, or an earlier
+/// operation on its object was due only after the stop).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnstartedWrite {
     pub engine: u32,

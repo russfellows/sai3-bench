@@ -58,7 +58,8 @@ pub struct EngineReplayArgs {
     #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
     pub warmup: Option<Duration>,
 
-    /// Engine replay: measured time after the warm-up; issuing stops at warmup + duration
+    /// Engine replay: measured time after the warm-up; what is due before warmup + duration still
+    /// runs to its end, nothing after that
     #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
     pub duration: Option<Duration>,
 
@@ -240,13 +241,26 @@ pub fn run(
         (runs, None)
     } else {
         let target = target.ok_or_else(|| anyhow!("engine replay needs --target"))?;
-        let largest = trace.largest_transfer() as usize;
+        let params = RealParams {
+            trace: Arc::clone(&trace),
+            engines: setups.clone(),
+            timing,
+            reads: args.reads_per_engine,
+            writes: args.writes_per_engine,
+            stop_issuing_at: stop,
+            target: target.clone(),
+            continue_on_error,
+            log_path: args.replay_log.clone(),
+        };
+        let m = params.memory();
         println!(
-            "  memory: read buffers at most {} x {} x {} bytes, write buffers at most {} bytes in all",
-            n_engines,
-            args.reads_per_engine,
-            largest.max(1).next_power_of_two(),
-            ENGINE_WRITE_BUFFER_BUDGET_BYTES
+            "  memory: {} read buffers of {} bytes, at most {} write buffers of {} bytes, {:.2} GiB in all; {} threads prepare write data",
+            m.read_buffers,
+            m.read_buffer_bytes,
+            m.write_buffers,
+            m.write_buffer_bytes,
+            (m.read_bytes() + m.write_bytes()) as f64 / (1u64 << 30) as f64,
+            m.prep_threads
         );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -255,17 +269,7 @@ pub fn run(
         let outcome = rt.block_on(async {
             verify_start_state(store.as_ref(), &trace, &target, &setups).await?;
             run_real(
-                RealParams {
-                    trace: Arc::clone(&trace),
-                    engines: setups.clone(),
-                    timing,
-                    reads: args.reads_per_engine,
-                    writes: args.writes_per_engine,
-                    stop_issuing_at: stop,
-                    target,
-                    continue_on_error,
-                    log_path: args.replay_log.clone(),
-                },
+                params,
                 Arc::clone(&store) as Arc<dyn super::store::EngineStore>,
             )
             .await

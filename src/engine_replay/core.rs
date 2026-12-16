@@ -542,9 +542,8 @@ impl EngineCore {
                 EventKind::OpDue(p) => self.make_due(p, ev.time),
             }
         }
-        if self.stopped {
-            return;
-        }
+        // Whatever was due before the stop still runs. Cutting off a load that is under way would
+        // leave the slowest loads out of the report.
         while !self.startable_reads.is_empty() && !self.read_slots.is_empty() {
             let p = self.startable_reads.pop_first().expect("checked non-empty");
             let slot = take_slot(&mut self.read_slots);
@@ -578,7 +577,7 @@ impl EngineCore {
     }
 
     /// The time at which the core wants `advance` called next (an operation or load becomes due,
-    /// or issuing stops). `None` when only completions can change anything.
+    /// or the stop is reached). `None` when only completions can change anything.
     pub fn next_wake(&self) -> Option<i64> {
         if self.stopped {
             return None;
@@ -592,8 +591,8 @@ impl EngineCore {
         }
     }
 
-    /// Nothing is running and nothing will ever start: all operations are done, or issuing
-    /// stopped.
+    /// Nothing is running and nothing will ever start: all operations are done, or the stop was
+    /// reached and what was due before it is done. Ask after `advance`, which starts what can start.
     pub fn is_finished(&self) -> bool {
         self.running == 0 && (self.stopped || self.done == self.plan.total_ops())
     }

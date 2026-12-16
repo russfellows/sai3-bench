@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use s3dlio::object_error::{object_error, ObjectErrorKind};
 use s3dlio::receive_progress::ReceiveProgress;
+use s3dlio::ObjectStore;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,26 +48,8 @@ impl S3dlioStore {
         }
     }
 
-    /// Reads that used `get()` because `get_into` is unsupported.
-    pub fn fallback_reads(&self) -> u64 {
-        self.fallbacks.load(Ordering::Relaxed)
-    }
-}
-
-impl Default for S3dlioStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn kind_of(e: &anyhow::Error) -> Option<ObjectErrorKind> {
-    object_error(e).map(|o| o.kind)
-}
-
-#[async_trait]
-impl EngineStore for S3dlioStore {
-    async fn read_into(&self, uri: &str, dst: &mut [u8]) -> Result<()> {
-        let store = get_or_create_store(uri, &self.cache)?;
+    /// Read through `get_into`, or through `get` and a copy where that is unsupported.
+    async fn read_from(&self, store: &dyn ObjectStore, uri: &str, dst: &mut [u8]) -> Result<()> {
         let progress = ReceiveProgress::new();
         match store.get_into(uri, dst, &progress).await {
             Ok(()) => Ok(()),
@@ -91,6 +74,29 @@ impl EngineStore for S3dlioStore {
             }
             Err(e) => Err(e).with_context(|| format!("Failed to get object from URI: {uri}")),
         }
+    }
+
+    /// Reads that used `get()` because `get_into` is unsupported.
+    pub fn fallback_reads(&self) -> u64 {
+        self.fallbacks.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for S3dlioStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn kind_of(e: &anyhow::Error) -> Option<ObjectErrorKind> {
+    object_error(e).map(|o| o.kind)
+}
+
+#[async_trait]
+impl EngineStore for S3dlioStore {
+    async fn read_into(&self, uri: &str, dst: &mut [u8]) -> Result<()> {
+        let store = get_or_create_store(uri, &self.cache)?;
+        self.read_from(store.as_ref().as_ref(), uri, dst).await
     }
 
     async fn write(&self, uri: &str, data: Bytes) -> Result<()> {
@@ -243,5 +249,78 @@ impl EngineStore for MemoryStore {
             .into_iter()
             .filter_map(|u| u.strip_prefix(&prefix).map(str::to_string))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::{self, Stream};
+    use s3dlio::object_store::{ObjectMetadata, ObjectWriter};
+    use std::pin::Pin;
+
+    /// A store that has only `get`: `get_into` keeps the trait's default, which answers Unsupported.
+    struct GetOnly(Vec<u8>);
+
+    #[async_trait]
+    impl ObjectStore for GetOnly {
+        async fn get(&self, _uri: &str) -> Result<Bytes> {
+            Ok(Bytes::from(self.0.clone()))
+        }
+        async fn get_range(&self, _: &str, _: u64, _: Option<u64>) -> Result<Bytes> {
+            bail!("not used")
+        }
+        async fn put(&self, _: &str, _: Bytes) -> Result<()> {
+            bail!("not used")
+        }
+        async fn put_multipart(&self, _: &str, _: Bytes, _: Option<usize>) -> Result<()> {
+            bail!("not used")
+        }
+        async fn list(&self, _: &str, _: bool) -> Result<Vec<String>> {
+            bail!("not used")
+        }
+        fn list_stream<'a>(
+            &'a self,
+            _: &'a str,
+            _: bool,
+        ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+            Box::pin(stream::empty())
+        }
+        async fn stat(&self, _: &str) -> Result<ObjectMetadata> {
+            bail!("not used")
+        }
+        async fn delete(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn delete_batch(&self, _: &[String]) -> Result<()> {
+            bail!("not used")
+        }
+        async fn delete_prefix(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn create_container(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn delete_container(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn get_writer(&self, _: &str) -> Result<Box<dyn ObjectWriter>> {
+            bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_without_get_into_is_read_with_get_and_a_copy() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let raw = GetOnly(data.clone());
+        let store = S3dlioStore::new();
+        let mut dst = vec![0u8; 5000];
+        store.read_from(&raw, "x://a/b", &mut dst).await.unwrap();
+        store.read_from(&raw, "x://a/b", &mut dst).await.unwrap();
+        assert_eq!(dst, data);
+        assert_eq!(store.fallback_reads(), 2);
+        let mut short = vec![0u8; 4999];
+        let e = store.read_from(&raw, "x://a/b", &mut short).await;
+        assert!(format!("{:#}", e.unwrap_err()).contains("has 5000 bytes, the trace has 4999"));
     }
 }

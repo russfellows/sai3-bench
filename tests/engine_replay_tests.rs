@@ -6,8 +6,10 @@ use sai3_bench::engine_replay::real_driver::{
     engine_folder, run_real, verify_start_state, EngineSetup, RealParams,
 };
 use sai3_bench::engine_replay::start::StartRange;
-use sai3_bench::engine_replay::store::{EngineStore, S3dlioStore};
-use sai3_bench::engine_replay::trace::{load_trace, objects_present_at, Trace, TraceOptions};
+use sai3_bench::engine_replay::store::{EngineStore, MemoryStore, S3dlioStore};
+use sai3_bench::engine_replay::trace::{
+    load_trace, objects_present_at, OpKind, Trace, TraceOptions,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -417,4 +419,89 @@ fn the_replay_log_is_written() {
     assert!(lines[0].starts_with("engine\tidx\top"));
     assert!(lines[1].contains("\tPUT\t"));
     assert_eq!(engine_folder("file:///t/", 7), "file:///t/engine-0007");
+}
+
+/// Twelve engines that all write and read at the same moments, each with its own buffers. Every operation
+/// runs, the objects have their sizes and no two writes have the same content.
+#[test]
+fn many_engines_with_writes_at_the_same_moment() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let size = 20_000u64;
+    let mut rows = Vec::new();
+    let names: Vec<String> = (0..24).map(|i| format!("o{i:02}")).collect();
+    for (i, n) in names.iter().enumerate() {
+        rows.push(("PUT", 0, n.as_str(), i as i64 * 1000, 2 * MS, size));
+    }
+    for (i, n) in names.iter().enumerate() {
+        rows.push((
+            "GET",
+            1,
+            n.as_str(),
+            20 * MS + i as i64 * 1000,
+            22 * MS,
+            size,
+        ));
+    }
+    write_trace(&path, &rows);
+    let t = trace(&path);
+    let engines: Vec<EngineSetup> = (1..=12)
+        .map(|number| EngineSetup {
+            number,
+            start_point_ns: 0,
+        })
+        .collect();
+    let target = format!("file://{}", dir.path().join("data").display());
+    let p = params(&t, &engines, &target, Timing::Paced);
+    let m = p.memory();
+    assert_eq!((m.read_buffers, m.write_buffers), (12 * 4, 12 * (8 + 4)));
+    let store: Arc<dyn EngineStore> = Arc::new(S3dlioStore::new());
+    let out = runtime().block_on(run_real(p, store)).unwrap();
+    assert_eq!(out.error, None);
+    let mut contents = std::collections::HashSet::new();
+    for r in &out.runs {
+        assert_eq!(r.ops.len(), 48);
+        assert!(r.ops.iter().all(|o| o.error.is_none()));
+        // The first write is due at once, before its data can be there; a read waits for none.
+        assert!(r.ops.iter().any(|o| o.data_wait_ns > 0));
+        assert!(r
+            .ops
+            .iter()
+            .all(|o| o.kind == OpKind::Write || o.data_wait_ns == 0));
+        for n in &names {
+            let file = dir.path().join(format!("data/engine-{:04}/{n}", r.engine));
+            let data = std::fs::read(file).unwrap();
+            assert_eq!(data.len() as u64, size);
+            assert!(contents.insert(data), "two writes with the same content");
+        }
+    }
+}
+
+/// The measured time ends while a load is under way on slow storage: the load is finished and measured.
+#[test]
+fn a_load_under_way_at_the_end_of_the_measured_time_is_finished() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let rows: Vec<_> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|n| ("GET", 1, *n, 0, MS, 4096))
+        .chain([("GET", 2, "a", 10 * MS, 11 * MS, 4096)])
+        .collect();
+    write_trace(&path, &rows);
+    let t = trace(&path);
+    let mut store = MemoryStore::new();
+    store.delay = Duration::from_millis(100);
+    for n in ["a", "b", "c", "d", "e", "f"] {
+        store.insert(&format!("mem://x/engine-0001/{n}"), vec![1; 4096]);
+    }
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.stop_issuing_at = Some(Duration::from_millis(50));
+    let out = runtime().block_on(run_real(p, Arc::new(store))).unwrap();
+    assert_eq!(out.runs[0].ops.len(), 6, "the second load does not start");
+    let end = out.runs[0].loads[0].end_ns.expect("the first load ended");
+    assert!(end >= 200 * MS, "two rounds of 100 ms: {end}");
 }

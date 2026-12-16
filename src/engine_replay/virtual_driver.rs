@@ -190,6 +190,7 @@ pub fn run_virtual(
                     start_ns: now,
                     end_ns: now,
                     bytes: row.bytes,
+                    data_wait_ns: 0,
                     error: outcome.error,
                 },
             );

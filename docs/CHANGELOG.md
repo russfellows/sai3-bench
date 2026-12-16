@@ -23,8 +23,9 @@ All notable changes to sai3-bench are documented in this file.
   `--slow-load-secs`, `--backlog-sample-secs`. The rules are one pure state machine (`EngineCore`),
   driven by the real driver and by the virtual driver (`--simulate recorded|recorded-loads|scale:F|fixed:MS`),
   which is exact and deterministic and does 200,000 operations in well under a second.
-  Reads go into reusable page-aligned buffers through `get_into`; write data is generated ahead by
-  background threads and handed to `put()` without a copy. The report has exact percentiles. See
+  Reads go into reusable page-aligned buffers, allocated before the clock starts, through `get_into`; write
+  data is generated ahead by background threads and handed to `put()` without a copy. What is due before the
+  end of `--duration` runs to its end, so the slowest loads are not missing from the report. The report has exact percentiles. See
   "Engine replay" in docs/USAGE.md.
 - **`replay --object-order`**: a read waits for the last earlier write or delete of the same object, a
   write or delete waits for all earlier operations on it (reads overlap, a failed operation counts as

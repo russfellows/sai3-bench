@@ -297,8 +297,9 @@ meet a state the trace does not have. A missing or empty folder is fine when not
 function `engine_replay::trace::objects_present_at(trace, t)` returns that set (writes and deletes with recorded
 start before `t`, applied in order); `replay-prefill` creates it.
 
-`--warmup D` and `--duration D` (measured time after the warm-up): issuing stops at warmup + duration; operations in
-flight finish; a trace never starts over. The report covers loads and operations that start in `[warmup,
+`--warmup D` and `--duration D` (measured time after the warm-up): what is due before warmup + duration still runs to its
+end, so a load that is under way then is measured whole; nothing that is due later starts, and a trace never starts over.
+On storage that has fallen behind, the writes that are still waiting then are written before the command ends. The report covers loads and operations that start in `[warmup,
 warmup + duration)`. The starting points are printed in the report.
 
 ### Storage and buffers
@@ -308,10 +309,13 @@ object's size from the trace; a different size is an error). If a store answers 
 a copy, and this is said once. Write data is prepared before the write is due by background threads, each buffer
 generated whole from its first byte with its own seed, and handed to `put()` without a copy.
 
-Memory is bounded: read buffers in use are at most engines x reads-per-engine, each as large as the largest object
-read (rounded up to a power of two), and idle ones are kept up to 1 GiB; write buffers (being filled, waiting, or
-being written) are limited to 1 GiB for all engines together (one larger write is allowed alone), and at most 4 writes
-per engine are prepared ahead. The command prints the read bound at the start.
+Memory is bounded, and grows with the number of engines so that no engine waits for a buffer that another one holds.
+Read buffers: engines x reads-per-engine, each as large as the largest object read (rounded up to a power of two), all
+allocated before the clock starts. Write buffers (being filled, waiting, or being written): at most engines x (8 +
+writes-per-engine), each as large as the largest object written; 8 writes per engine are prepared ahead. With objects of
+32 MiB and the default limits this is 512 MiB per engine. The command prints both at the start. Each buffer is filled by one
+thread; there are 4 such threads per engine, but never more than half the CPUs. If they cannot keep up, writes start late:
+the report shows this as "start delay writes, waiting for data", which is the fault of the client and not of the storage.
 
 ### Simulation
 
@@ -334,7 +338,7 @@ operations that start in the measured window. Percentiles are exact (nearest ran
 | share loading | the union of the load intervals over the measured time |
 | schedule slip | actual minus recorded load start (relative to the starting point), at the last load of the window and the largest |
 | write backlog | bytes of writes that are due and not finished: largest, at the end, and a series sampled every `--backlog-sample-secs` (10) |
-| start delay | actual start minus the moment the operation could start (the latest of: due, object ready, slot free for it), p50, p99, max, for reads, writes and deletes |
+| start delay | actual start minus the moment the operation could start (the latest of: due, object ready, slot free for it), p50, p99, max, for reads, writes and deletes; and the part of the writes' delay spent waiting for their data to be generated |
 | counts | reads, writes, deletes and their bytes; failures |
 
 `--replay-log FILE` (zstd if the name ends in `.zst`) writes one TSV row per operation, off the hot path:
