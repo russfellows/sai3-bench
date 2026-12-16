@@ -846,6 +846,11 @@ Agent 2: Prepare (45s) → Execute starts at T=45
 Result: 15-second timing skew ❌
 ```
 
+Without `barrier_sync.enabled` and without a stage `barrier:` block the run does not stall: each agent
+is released from each stage by the controller as soon as it reports the stage done, and carries on with its
+next stage (that is the skew above). `sai3bench-ctl convert` writes stages without barriers, and they run
+as written; add `barrier_sync: {enabled: true}` to synchronise the agents.
+
 **With barriers:**
 
 ```text

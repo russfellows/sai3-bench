@@ -134,10 +134,13 @@ impl Drop for Agent {
 /// How the job asks for barriers.
 #[derive(Clone, Copy, PartialEq)]
 enum Barrier {
+    /// No `barrier_sync`, no stage `barrier:` block.
+    None,
     /// `barrier_sync: {enabled: true}`.
     Enabled,
 }
 
+const PREP: &str = "    - {name: prep, order: 1, type: prepare, completion: tasks_done}\n";
 fn exec(order: u32, secs: u32) -> String {
     format!(
         "    - {{name: exec{order}, order: {order}, type: execute, duration: {secs}s, completion: duration}}\n"
@@ -176,6 +179,7 @@ fn write_cfg_for(
         .map(|(addr, id)| format!("    - address: \"{addr}\"\n      id: \"{id}\"\n"))
         .collect();
     let barrier_yaml = match barrier {
+        Barrier::None => "",
         Barrier::Enabled => "  barrier_sync:\n    enabled: true\n",
     };
     std::fs::write(
@@ -362,6 +366,119 @@ fn stage_tsvs(dir: &Path) -> Vec<String> {
 // #102: stages without barrier_sync
 // ---------------------------------------------------------------------------------------
 
+/// The legacy single-agent config of the issue, converted by `sai3bench-ctl convert`
+/// (preflight, prepare, execute; no `barrier:`), must run to the end.
+#[test]
+fn converted_config_without_barrier_sync_completes() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    let cfg = work.join("l1.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"target: "file://{d}/"
+duration: "2s"
+concurrency: 2
+prepare:
+  ensure_objects:
+    - base_uri: "file://{d}/"
+      count: 8
+      min_size: 4096
+      max_size: 4096
+      fill: random
+workload:
+  - op: get
+    path: "prepared-*.dat"
+    weight: 100
+distributed:
+  shared_filesystem: true
+  tree_creation_mode: coordinator
+  path_selection: random
+  agents:
+    - address: "{addr}"
+      id: "agent-1"
+"#,
+            d = data.display(),
+            addr = agent.address()
+        ),
+    )
+    .unwrap();
+    let conv = run_ctl(
+        &["convert", "--config", cfg.to_str().unwrap()],
+        work,
+        Duration::from_secs(30),
+        &[&agent],
+    );
+    assert!(conv.status.success(), "convert: {}", text_of(&conv, &[&agent]));
+    let converted = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        converted.contains("preflight") && !converted.contains("\n  barrier_sync"),
+        "the converted file has stages and no barrier_sync:\n{converted}"
+    );
+
+    let out = run_job(&cfg, "convert", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    let tsvs = stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, "convert")));
+    assert_eq!(tsvs.len(), 3, "one results file per stage: {tsvs:?}");
+}
+
+/// Two agents, stages, no barrier configuration: both finish every stage.
+#[test]
+fn two_agents_without_barrier_sync_complete() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let a1 = Agent::start(&work.join("a1"), "agent-1");
+    let a2 = Agent::start(&work.join("a2"), "agent-2");
+    let agents = [&a1, &a2];
+    let stages = format!("{PREP}{}", exec(2, 1));
+    let cfg = write_cfg(&work.join("job.yaml"), &agents, &data, Barrier::None, &stages);
+    let out = run_job(&cfg, "two", &agents);
+    assert_job_ok(&out, &agents);
+    let tsvs = stage_tsvs(&results_dir(&out, &ctl_cwd(&a1, "two")));
+    assert_eq!(tsvs.len(), 2, "one results file per stage: {tsvs:?}");
+}
+
+/// An agent that cannot use its stages says why; the controller prints THAT reason
+/// (not "no response") and exits non-zero soon after the agent reported it.
+#[test]
+fn rejected_stages_are_reported_with_the_agents_reason() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    // Two stages with the same name: the agent refuses them.
+    let stages = format!(
+        "{}{}",
+        exec(1, 1),
+        "    - {name: exec1, order: 2, type: execute, duration: 1s, completion: duration}\n"
+    );
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, &stages);
+    let t0 = Instant::now();
+    let out = run_job(&cfg, "dup", &[&agent]);
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("duplicate stage name"),
+        "the controller must print the agent's reason:\n{text}"
+    );
+    assert!(
+        !text.contains("no response"),
+        "the agent answered, it is not 'no response':\n{text}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(25),
+        "the controller must not wait for its startup timeout ({:?}):\n{text}",
+        t0.elapsed()
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // #106: a job with one stage
 // ---------------------------------------------------------------------------------------
@@ -403,6 +520,11 @@ fn single_stage_job_with_barrier_sync_completes_on_a_used_agent() {
     one_stage_job(Barrier::Enabled, "e");
 }
 
+#[test]
+fn single_stage_job_without_barrier_sync_completes_on_a_used_agent() {
+    one_stage_job(Barrier::None, "n");
+}
+
 fn fresh_agent_one_stage(barrier: Barrier) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path();
@@ -420,6 +542,30 @@ fn fresh_agent_one_stage(barrier: Barrier) {
 #[test]
 fn single_stage_job_with_barrier_sync_completes_on_a_fresh_agent() {
     fresh_agent_one_stage(Barrier::Enabled);
+}
+
+#[test]
+fn single_stage_job_without_barrier_sync_completes_on_a_fresh_agent() {
+    fresh_agent_one_stage(Barrier::None);
+}
+
+/// A job that only prepares (its last stage is not an execute stage) is complete and
+/// successful when its stage is done.
+#[test]
+fn single_prepare_stage_job_completes() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, PREP);
+    let out = run_job(&cfg, "prep", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    let prepared = std::fs::read_dir(&data)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("prepared-"))
+        .count();
+    assert_eq!(prepared, 6, "prepared objects");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -440,7 +586,7 @@ fn second_job_right_after_the_first_is_accepted() {
     std::fs::create_dir(&data).unwrap();
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 1));
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, &exec(1, 1));
     assert_job_ok(&run_job(&cfg, "b1", &[&agent]), &[&agent]);
     let t0 = Instant::now();
     let out = run_job(&cfg, "b2", &[&agent]);

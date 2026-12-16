@@ -74,6 +74,13 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Distributed runs
 
+- **#102: a run with stages and without `barrier_sync` no longer stalls after the first stage.** When
+  neither `distributed.barrier_sync.enabled` nor a stage `barrier:` block is set, stages are not
+  synchronised between agents (as documented): the controller releases each agent from each stage at once.
+  The output of `sai3bench-ctl convert` runs as written. An agent that refuses its job (invalid stages,
+  config, path prefix, op-log path) now tells the controller why, and the controller prints that reason
+  immediately instead of "no response" after the startup timeout. A barrier report that arrives while
+  other agents are still starting is no longer lost.
 - **#106: a job with a single stage completes.** The agent's stats writer no longer waits to observe a
   particular agent state; it starts when the job is accepted and always sends the final report. READY is now
   sent when the config is accepted, not when the first stage ends, so a long first stage no longer runs into
@@ -81,6 +88,8 @@ All notable changes to sai3-bench are documented in this file.
   is reported as completed.
 - **#107: a second job right after the first is accepted.** A finished or failed job no longer keeps the
   agent from accepting the next START for the few seconds it takes to flush its last messages.
+- **Controller vs the legacy "prepare barrier" wait:** with stages, the controller no longer stops reading
+  stats for up to `agent_barrier_timeout` when it sees the prepare stage end, which could fail a healthy run.
 
 ## [0.9.0] - 2026-10-20
 

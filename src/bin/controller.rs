@@ -88,6 +88,10 @@ impl ControllerAgentState {
             // Normal execution
             | (Ready, Preparing)       // Prepare phase starts
             | (Ready, Running)         // No prepare, direct to running
+            // A job whose stages never reach the workload stage (prepare only, cleanup only,
+            // validation only) is complete from wherever the last stage left the agent.
+            | (Ready, Completed)
+            | (Preparing, Completed)
             | (Preparing, Running)     // Prepare → workload
             | (Preparing, Failed)      // v0.8.13: Error during prepare phase
             | (Running, Cleaning)      // v0.8.9: Workload → cleanup
@@ -1388,6 +1392,28 @@ async fn controller_autotune(
     Ok(())
 }
 
+/// `LiveStats` that the controller makes up when an agent cannot be reached or ends its
+/// stream without finishing: the main loop then reports `message` for this agent.
+fn agent_failure_stats(agent_id: &str, message: String) -> LiveStats {
+    LiveStats {
+        agent_id: agent_id.to_string(),
+        completed: true,
+        status: 3, // ERROR
+        error_message: message,
+        ..Default::default()
+    }
+}
+
+/// Tell one agent to move past stage barrier `barrier_index` (0-based stage counter).
+fn release_barrier_msg(agent_id: &str, barrier_index: u32) -> ControlMessage {
+    ControlMessage {
+        command: control_message::Command::ReleaseBarrier as i32,
+        agent_id: agent_id.to_string(), // only this agent forwards it
+        barrier_sequence: barrier_index, // stage index (0, 1, 2...)
+        ..Default::default()
+    }
+}
+
 // v0.7.11: Abort workload on all agents (controller failure, user interrupt, etc.)
 async fn abort_all_agents(
     agent_addrs: &[String],
@@ -1399,16 +1425,15 @@ async fn abort_all_agents(
     eprintln!("⚠️  Sending abort signal to all agents...");
 
     // v0.7.13: Transition active agents to Aborting state
-    for addr in agent_addrs {
-        if let Some(tracker) = agent_trackers.get_mut(addr) {
-            if matches!(
-                tracker.state,
-                ControllerAgentState::Ready
-                    | ControllerAgentState::Preparing
-                    | ControllerAgentState::Running
-            ) {
-                let _ = tracker.transition_to(ControllerAgentState::Aborting, "abort RPC sent");
-            }
+    // (trackers are keyed by agent id, so look at all of them, not at the addresses)
+    for tracker in agent_trackers.values_mut() {
+        if matches!(
+            tracker.state,
+            ControllerAgentState::Ready
+                | ControllerAgentState::Preparing
+                | ControllerAgentState::Running
+        ) {
+            let _ = tracker.transition_to(ControllerAgentState::Aborting, "abort RPC sent");
         }
     }
 
@@ -3264,7 +3289,12 @@ async fn run_distributed_workload(
         let mut rx_control_broadcast = tx_control_broadcast.subscribe(); // v0.8.26: For barrier release
         let agent_id_for_task = agent_id.clone(); // v0.8.26: For filtering broadcast messages
 
+        let tx_failure = tx.clone();
+        let agent_id_failure = agent_id.clone();
         let handle = tokio::spawn(async move {
+          // Whatever stops this agent's task early is reported to the main loop WITH the
+          // reason and the agent's name, so the run ends at once with a clear message.
+          let outcome: Result<(), anyhow::Error> = async {
             debug!("Connecting to agent at {}", addr);
 
             // Connect to agent
@@ -3346,12 +3376,9 @@ async fn run_distributed_workload(
                                 break;
                             }
                         } else if stats.status == 3 {
-                            // ERROR
-                            return Err(anyhow!(
-                                "Agent {} rejected config: {}",
-                                agent_id,
-                                stats.error_message
-                            ));
+                            // ERROR: hand the agent's own message to the main loop and stop.
+                            let _ = tx.send(stats);
+                            return Ok(());
                         } else {
                             // Unexpected status during startup - forward and continue
                             let _ = tx.send(stats);
@@ -3374,7 +3401,7 @@ async fn run_distributed_workload(
 
             if !ready_received {
                 return Err(anyhow!(
-                    "Agent {} did not send READY within {}s",
+                    "Agent {} did not send READY within {}s (distributed.agent_ready_timeout)",
                     agent_id,
                     ready_timeout.as_secs()
                 ));
@@ -3557,6 +3584,13 @@ async fn run_distributed_workload(
                 );
             }
             Ok::<(), anyhow::Error>(())
+          }
+          .await;
+          if let Err(ref e) = outcome {
+              error!("Agent {}: {:#}", agent_id_failure, e);
+              let _ = tx_failure.send(agent_failure_stats(&agent_id_failure, format!("{:#}", e)));
+          }
+          outcome
         });
 
         stream_handles.push(handle);
@@ -3570,8 +3604,9 @@ async fn run_distributed_workload(
     let mut agent_trackers: std::collections::HashMap<String, AgentTracker> =
         std::collections::HashMap::new();
 
-    // Initialize trackers for all expected agents (agent_addrs are "host:port" strings)
-    for agent_id in agent_addrs {
+    // Initialize trackers for all expected agents, keyed by the id the agent reports under
+    // (so a missing or failing agent is named by its id in every message)
+    for agent_id in &ids {
         agent_trackers.insert(agent_id.clone(), AgentTracker::new(agent_id.clone()));
     }
 
@@ -3600,10 +3635,18 @@ async fn run_distributed_workload(
     let mut progress_interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
     progress_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // A quick stage can report its barrier (with its stage summary) while other agents are
+    // still starting up. Those messages are kept and handled first by the main loop.
+    let mut startup_backlog: std::collections::VecDeque<LiveStats> =
+        std::collections::VecDeque::new();
+
     // v0.7.13: Wait for READY/ERROR status from all agents with state tracking
     'startup: loop {
         tokio::select! {
             Some(stats) = rx_stats.recv() => {
+                if stats.at_barrier || stats.stage_summary.is_some() {
+                    startup_backlog.push_back(stats.clone());
+                }
                 // Get or create tracker for this agent
                 let tracker = agent_trackers
                     .entry(stats.agent_id.clone())
@@ -3803,7 +3846,7 @@ async fn run_distributed_workload(
                 .iter()
                 .any(|s| s.barrier.is_some());
             if distributed_config.barrier_sync.enabled || has_stage_barriers {
-                let agent_ids: Vec<String> = agent_addrs.to_vec();
+                let agent_ids: Vec<String> = ids.clone(); // the ids agents report under
                 // Use default phase config (prepare) for initialization
                 // Specific phase configs will be used in wait_for_barrier() calls
                 let default_config = distributed_config.barrier_sync.get_phase_config("prepare");
@@ -3980,6 +4023,9 @@ async fn run_distributed_workload(
     // Reset controller perf-log elapsed timing at workload start (after countdown)
     perf_log_tracker.reset_for_stage();
 
+    // Messages the startup wait set aside are handled before anything new.
+    let mut pending_stats = startup_backlog;
+
     // Process live stats stream
     loop {
         // v0.7.13: Check for stalled agents (timeout detection) using agent_trackers
@@ -4028,7 +4074,12 @@ async fn run_distributed_workload(
         }
 
         tokio::select! {
-            stats_opt = rx_stats.recv() => {
+            stats_opt = async {
+                match pending_stats.pop_front() {
+                    Some(stats) => Some(stats),
+                    None => rx_stats.recv().await,
+                }
+            } => {
                 match stats_opt {
                     Some(mut stats) => {
                         // v0.7.13: Update tracker for this agent
@@ -4110,22 +4161,7 @@ async fn run_distributed_workload(
                                     // Send RELEASE_BARRIER to all agents via broadcast
                                     // Each agent task filters for messages matching its agent_id
                                     for agent_id in &barrier_info.ready_agents {
-                                        let release_msg = pb::iobench::ControlMessage {
-                                            command: pb::iobench::control_message::Command::ReleaseBarrier as i32,
-                                            config_yaml: String::new(),
-                                            ack_sequence: 0,
-                                            agent_id: agent_id.clone(),  // Specific agent
-                                            path_prefix: String::new(),
-                                            shared_storage: false,
-                                            start_timestamp_ns: 0,
-                                            agent_index: 0,
-                                            num_agents: 0,
-                                            barrier_name: String::new(),  // EMPTY - not used
-                                            barrier_sequence: barrier_info.barrier_index,  // Stage index (0, 1, 2...)
-                                            target_stage_index: 0,    // v0.8.60: For SYNC_STATE
-                                            target_stage_name: String::new(),
-                                            ready_for_next: false,
-                                        };
+                                        let release_msg = release_barrier_msg(agent_id, barrier_info.barrier_index);
                                         // Use broadcast - all agent tasks receive, but only matching one forwards
                                         if let Err(e) = tx_control_broadcast.send(release_msg) {
                                             warn!("Failed to broadcast RELEASE_BARRIER for agent {}: {}", agent_id, e);
@@ -4136,37 +4172,48 @@ async fn run_distributed_workload(
                                     bm.clear_barrier(barrier_index);
                                 }
                             }
+                        } else if stats.at_barrier {
+                            // No barrier is configured (neither `barrier_sync.enabled` nor a stage
+                            // `barrier:` block): stages are NOT synchronised between agents. The
+                            // agent waits at the end of every stage for a release, so release it
+                            // at once. (Without this the run would stall after the first stage.)
+                            let barrier_index = stats.barrier_sequence;
+                            debug!("No barrier configured: releasing agent {} from stage barrier {} at once",
+                                   stats.agent_id, barrier_index);
+                            if let Err(e) = tx_control_broadcast.send(release_barrier_msg(&stats.agent_id, barrier_index)) {
+                                warn!("Failed to broadcast RELEASE_BARRIER for agent {}: {}", stats.agent_id, e);
+                            }
+                        }
 
-                            // v0.8.27: Collect stage summary if present
-                            if let Some(stage_sum) = stats.stage_summary.take() {
-                                let stage_key = (stage_sum.stage_index, stage_sum.stage_name.clone());
-                                info!("Received stage summary from agent '{}' for stage {}: '{}' ({} GET, {} PUT, {} META ops)",
-                                      stats.agent_id, stage_sum.stage_index, stage_sum.stage_name,
-                                      stage_sum.get_ops, stage_sum.put_ops, stage_sum.meta_ops);
+                        // v0.8.27: Collect stage summary if present
+                        if let Some(stage_sum) = stats.stage_summary.take() {
+                            let stage_key = (stage_sum.stage_index, stage_sum.stage_name.clone());
+                            info!("Received stage summary from agent '{}' for stage {}: '{}' ({} GET, {} PUT, {} META ops)",
+                                  stats.agent_id, stage_sum.stage_index, stage_sum.stage_name,
+                                  stage_sum.get_ops, stage_sum.put_ops, stage_sum.meta_ops);
 
-                                // Collect summaries for this stage (with agent_id for proper attribution)
-                                stage_summaries.entry(stage_key.clone())
-                                    .or_default()
-                                    .push((stats.agent_id.clone(), stage_sum));
+                            // Collect summaries for this stage (with agent_id for proper attribution)
+                            stage_summaries.entry(stage_key.clone())
+                                .or_default()
+                                .push((stats.agent_id.clone(), stage_sum));
 
-                                // Check if all agents have reported for this stage
-                                if let Some(summaries) = stage_summaries.get(&stage_key) {
-                                    if summaries.len() >= expected_agents && !stages_written.contains(&stage_key) {
-                                        info!("All {} agents reported for stage {} '{}' - writing TSV immediately",
-                                              expected_agents, stage_key.0, stage_key.1);
+                            // Check if all agents have reported for this stage
+                            if let Some(summaries) = stage_summaries.get(&stage_key) {
+                                if summaries.len() >= expected_agents && !stages_written.contains(&stage_key) {
+                                    info!("All {} agents reported for stage {} '{}' - writing TSV immediately",
+                                          expected_agents, stage_key.0, stage_key.1);
 
-                                        // Write per-stage TSV
-                                        let stage_tsv_name = format!("{:02}_{}_results.tsv", stage_key.0 + 1, stage_key.1);
-                                        let stage_tsv_path = results_dir.path().join(&stage_tsv_name);
+                                    // Write per-stage TSV
+                                    let stage_tsv_name = format!("{:02}_{}_results.tsv", stage_key.0 + 1, stage_key.1);
+                                    let stage_tsv_path = results_dir.path().join(&stage_tsv_name);
 
-                                        match write_stage_summary_tsv(&stage_tsv_path, summaries) {
-                                            Ok(_) => {
-                                                info!("✓ Stage results written: {}", stage_tsv_name);
-                                                stages_written.insert(stage_key.clone());
-                                            }
-                                            Err(e) => {
-                                                error!("Failed to write stage TSV '{}': {}", stage_tsv_name, e);
-                                            }
+                                    match write_stage_summary_tsv(&stage_tsv_path, summaries) {
+                                        Ok(_) => {
+                                            info!("✓ Stage results written: {}", stage_tsv_name);
+                                            stages_written.insert(stage_key.clone());
+                                        }
+                                        Err(e) => {
+                                            error!("Failed to write stage TSV '{}': {}", stage_tsv_name, e);
                                         }
                                     }
                                 }
@@ -4321,8 +4368,11 @@ async fn run_distributed_workload(
                             max_prepare_created = 0;
                             max_prepare_total = 0;
 
-                            // v0.8.25: Wait for prepare barrier if enabled
-                            if let Some(ref mut bm) = barrier_manager {
+                            // v0.8.25: Wait for prepare barrier if enabled.
+                            // Not with YAML-driven stages: their barriers are released from this loop
+                            // (RELEASE_BARRIER), and waiting here would stop this very loop from
+                            // reading the stats that release them.
+                            if let (false, Some(bm)) = (using_yaml_stages, barrier_manager.as_mut()) {
                                 if let Some(ref distributed_config) = config.distributed {
                                     eprintln!("\n🔄 Prepare phase complete - synchronizing agents at barrier...");
                                     progress_bar.suspend(|| {
