@@ -733,6 +733,35 @@ impl EngineCore {
             && self.stop_at.is_none_or(|_| self.stopped)
     }
 
+    /// When operation `p` will be due, as far as can be told now. Exact once the load it is tied to has come so far; before
+    /// that it is its recorded time plus how far the engine is behind at present.
+    pub fn expected_due(&self, p: u32) -> i64 {
+        let pu = p as usize;
+        if self.due_at[pu] != NO_TIME {
+            return self.due_at[pu];
+        }
+        let tie = self.plan.op_tie[pu];
+        if tie != NO_TIE {
+            let k = (tie / 2) as usize;
+            let known = if tie.is_multiple_of(2) {
+                self.load_start[k]
+            } else if self.load_left[k] == 0 {
+                self.load_end[k]
+            } else {
+                NO_TIME
+            };
+            if known != NO_TIME {
+                return known + self.plan.op_off[pu];
+            }
+        }
+        // Loads start in order, so the last one with a known start is the one before `next_load`.
+        let behind = self
+            .next_load
+            .checked_sub(1)
+            .map_or(0, |k| self.load_start[k] - self.plan.loads[k].rec_start);
+        self.plan.rec_start(p) + behind
+    }
+
     /// Operations running now.
     pub fn running(&self) -> usize {
         self.running

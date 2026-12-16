@@ -543,6 +543,52 @@ fn a_load_belongs_to_where_it_was_recorded() {
     assert_eq!(r.overall.loads.incomplete, 0);
 }
 
+/// The stretch ends at the very moment at which load 3 was recorded: the load is not in it, and its time is not waited for.
+#[test]
+fn a_load_that_starts_where_the_stretch_ends_is_not_in_it() {
+    let s = stretch(50, 150, 3.0);
+    let out = measure(s, &[0], SimMode::FixedMs(40.0));
+    // Load 3 begins at 260 ms. It would end at 300.
+    assert_eq!(out.runs[0].stretch_end_ns, Some(ms(260)));
+    let r = report_of(s, &out);
+    let loads: Vec<_> = r.engines[0].measured_loads.iter().map(|l| l.load).collect();
+    assert_eq!(loads, vec![2]);
+    assert_eq!(r.overall.counts.reads, 1);
+}
+
+/// Three writes recorded in the stretch, 40 ms each and one at a time: two of them start only after the engine has finished its
+/// stretch. They belong to it all the same, and one that was recorded after it does not.
+#[test]
+fn a_write_belongs_to_where_it_was_recorded_however_late_it_starts() {
+    let t = Arc::new(trace_of(&[
+        ("GET", 1, "a", 0, ms(10), 1),
+        ("PUT", 1, "x", ms(30), ms(31), 1),
+        ("PUT", 1, "y", ms(31), ms(32), 1),
+        ("PUT", 1, "z", ms(32), ms(33), 1),
+        ("PUT", 1, "later", ms(36), ms(37), 1),
+        ("GET", 2, "a", ms(900), ms(901), 1),
+    ]));
+    let s = stretch(20, 15, 9.0);
+    let config = CoreConfig {
+        stretch: Some(s.range()),
+        ..cfg(1, 1, Timing::Paced)
+    };
+    let other = CoreConfig {
+        delay: ms(300), // keeps the replay going until the writes are done
+        ..config
+    };
+    let out = run_stretch(&t, &[(1, config), (2, other)], &s, SimMode::FixedMs(40.0)).unwrap();
+    // The load ends at 40. Recorded 20 ms and 35 ms are 10 and 25 ms after its end.
+    let run = &out.runs[0];
+    assert_eq!(
+        (run.stretch_begin_ns, run.stretch_end_ns),
+        (Some(ms(50)), Some(ms(65)))
+    );
+    let starts: Vec<i64> = [1, 2, 3, 4].map(|i| times(run, i).0).to_vec();
+    assert_eq!(starts, vec![ms(60), ms(100), ms(140), ms(180)]);
+    assert_eq!(report_of(s, &out).engines[0].counts.writes, 3);
+}
+
 #[test]
 fn at_recorded_speed_the_actual_length_is_the_recorded_length() {
     for (from, length) in [(50, 200), (0, 350), (15, 190), (105, 100)] {

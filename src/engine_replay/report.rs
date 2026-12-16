@@ -21,7 +21,9 @@
 use super::direct::DirectCounts;
 use super::trace::OpKind;
 use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch};
-use crate::constants::ENGINE_LATE_START_NS;
+use crate::constants::{
+    ENGINE_CLIENT_LIMIT_LATE_SHARE, ENGINE_CLIENT_LIMIT_MIN_LATE, ENGINE_LATE_START_NS,
+};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::io::Write;
@@ -139,6 +141,50 @@ pub struct Late {
     pub count: u64,
     /// Of all operations of the window
     pub share: f64,
+    pub reads: u64,
+    pub writes: u64,
+    pub deletes: u64,
+    /// Writes that waited longer than the limit for their data to be generated, and all that writes waited for it
+    pub writes_without_data: u64,
+    pub data_wait_sum_ns: i64,
+}
+
+impl Late {
+    /// Why the client and not the storage was the limit, if it was: too large a share of one kind of operation started late.
+    fn client_limited(&self, c: &Counts) -> Option<String> {
+        let kinds = [
+            ("reads", self.reads, c.reads),
+            ("writes", self.writes, c.writes),
+            ("deletes", self.deletes, c.deletes),
+        ];
+        let too_many = |late: u64, all: u64| {
+            late >= ENGINE_CLIENT_LIMIT_MIN_LATE
+                && late as f64 > all as f64 * ENGINE_CLIENT_LIMIT_LATE_SHARE
+        };
+        let found: Vec<String> = kinds
+            .iter()
+            .filter(|(_, late, all)| too_many(*late, *all))
+            .map(|(kind, late, all)| {
+                format!(
+                    "{:.1}% of the {kind} started more than {} after they could",
+                    *late as f64 / *all as f64 * 100.0,
+                    ms(self.limit_ns)
+                )
+            })
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        let data = if self.writes_without_data > 0 {
+            format!(
+                "; {} writes waited for their data (more of them can have it ready: --writes-ahead)",
+                self.writes_without_data
+            )
+        } else {
+            String::new()
+        };
+        Some(found.join(", ") + &data)
+    }
 }
 
 /// The engine with the worst value of one measure.
@@ -253,6 +299,8 @@ pub struct Report {
     /// Everything was done and nothing failed. If false, this is not a valid result: see `error`.
     pub complete: bool,
     pub error: Option<String>,
+    /// Why this client was the limit and not the storage, if it was. Then this is not a storage result either.
+    pub client_limited: Option<String>,
     /// How reads and writes were done, for a `direct://` target
     pub direct_io: Option<DirectCounts>,
     /// Only with `--recorded-duration`
@@ -289,6 +337,7 @@ pub fn build_report(
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
     let failures = runs.iter().flat_map(|r| &r.ops);
+    let client_limited = overall.started_late.client_limited(&overall.counts);
     let keeps_up = ending.cannot_keep_up.is_none();
     Report {
         complete: ending.error.is_none() && keeps_up,
@@ -299,6 +348,7 @@ pub fn build_report(
             .stretch
             .map(|s| stretch_report(runs, &s, !keeps_up)),
         direct_io: ending.direct_io,
+        client_limited,
         worst: worst(&engines),
         failures_total: failures.filter(|o| o.error.is_some()).count() as u64,
         has_set_end: settings.duration_ns.is_some() || settings.stretch.is_some(),
@@ -578,26 +628,35 @@ fn engine_report(
     let mut counts = Counts::default();
     let (mut d_read, mut d_write, mut d_delete) = (Vec::new(), Vec::new(), Vec::new());
     let mut d_data = Vec::new();
-    let mut late = 0u64;
+    let mut late = Late {
+        limit_ns: ENGINE_LATE_START_NS,
+        ..Late::default()
+    };
     for run in runs {
         for o in run.ops.iter().filter(|o| op_counts(o)) {
             let delay = o.start_ns - o.could_start_ns;
-            late += u64::from(delay > ENGINE_LATE_START_NS);
+            let is_late = u64::from(delay > ENGINE_LATE_START_NS);
+            late.count += is_late;
             match o.kind {
                 OpKind::Read => {
                     counts.reads += 1;
                     counts.read_bytes += o.bytes;
                     d_read.push(delay);
+                    late.reads += is_late;
                 }
                 OpKind::Write => {
                     counts.writes += 1;
                     counts.write_bytes += o.bytes;
                     d_write.push(delay);
+                    late.writes += is_late;
+                    late.writes_without_data += u64::from(o.data_wait_ns > ENGINE_LATE_START_NS);
+                    late.data_wait_sum_ns += o.data_wait_ns;
                     d_data.push(o.data_wait_ns);
                 }
                 OpKind::Delete => {
                     counts.deletes += 1;
                     d_delete.push(delay);
+                    late.deletes += is_late;
                 }
             }
             if o.error.is_some() {
@@ -650,15 +709,8 @@ fn engine_report(
         },
         started_late: {
             let all = counts.reads + counts.writes + counts.deletes;
-            Late {
-                limit_ns: ENGINE_LATE_START_NS,
-                count: late,
-                share: if all == 0 {
-                    0.0
-                } else {
-                    late as f64 / all as f64
-                },
-            }
+            late.share = late.count as f64 / all.max(1) as f64;
+            late
         },
         counts,
     }
@@ -847,10 +899,21 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
     );
     let _ = writeln!(
         out,
-        "  started late:    {} operations ({:.2}%) more than {} after they could",
+        "  started late:    {} operations ({:.2}%) more than {} after they could: {} reads, {} writes, {} deletes",
         e.started_late.count,
         e.started_late.share * 100.0,
-        ms(e.started_late.limit_ns)
+        ms(e.started_late.limit_ns),
+        e.started_late.reads,
+        e.started_late.writes,
+        e.started_late.deletes
+    );
+    let _ = writeln!(
+        out,
+        "  data not ready:  {} writes waited more than {} for their data, the longest {}; all waits added up {}",
+        e.started_late.writes_without_data,
+        ms(e.started_late.limit_ns),
+        opt_ms(e.start_delay.write_data.max_ns),
+        ms(e.started_late.data_wait_sum_ns)
     );
     let c = &e.counts;
     let _ = writeln!(
@@ -876,6 +939,9 @@ pub fn render_text(report: &Report) -> String {
         } else {
             let _ = writeln!(out, "NOT A VALID RESULT: {e}");
         }
+    }
+    if let Some(why) = &report.client_limited {
+        let _ = writeln!(out, "LIMITED BY THE CLIENT, NOT A STORAGE RESULT: {why}");
     }
     if let Some(s) = report.stretch.as_ref().filter(|s| !s.full_load) {
         let _ = writeln!(
@@ -1370,9 +1436,54 @@ mod tests {
         // The first started at once, the other three more than 2 ms after they could.
         let l = &r.overall.started_late;
         assert_eq!((l.limit_ns, l.count, l.share), (2_000_000, 3, 0.75));
+        assert_eq!(
+            r.client_limited, None,
+            "three operations are too few to say so"
+        );
         assert!(
             render_text(&r).contains("started late:    3 operations (75.00%) more than 2.000 ms")
         );
+    }
+
+    /// 1000 writes of which `late` waited 5 ms for their data.
+    fn writes_with_late_data(late: usize) -> Report {
+        let ops = (0..1000)
+            .map(|i| {
+                let wait = if i < late { 5_000_000 } else { 0 };
+                let due = i as i64 * 10_000_000;
+                OpRecord {
+                    data_wait_ns: wait,
+                    ..op(OpKind::Write, due, due + wait, due + 9_000_000, 1)
+                }
+            })
+            .collect();
+        let run = EngineRun {
+            engine: 1,
+            ops,
+            end_ns: 10 * S,
+            ..Default::default()
+        };
+        build_report(&[run], &settings(), 0, Ending::default())
+    }
+
+    /// More than 1 % of the writes start late because their data is not there: that is this client, and no storage result.
+    #[test]
+    fn a_replay_limited_by_the_client_is_marked() {
+        let r = writes_with_late_data(11);
+        let l = &r.overall.started_late;
+        assert_eq!((l.writes, l.writes_without_data), (11, 11));
+        assert_eq!(l.data_wait_sum_ns, 55_000_000);
+        let why = r.client_limited.clone().expect("limited by the client");
+        assert!(
+            why.contains("1.1% of the writes") && why.contains("--writes-ahead"),
+            "{why}"
+        );
+        let text = render_text(&r);
+        assert!(text.starts_with("LIMITED BY THE CLIENT, NOT A STORAGE RESULT"));
+        assert!(text.contains("data not ready:  11 writes waited more than 2.000 ms for their data, the longest 5.000 ms"), "{text}");
+        assert!(r.complete, "everything was done");
+        // 1 % is not more than 1 %
+        assert_eq!(writes_with_late_data(10).client_limited, None);
     }
 
     /// Stopped after 6 s of a window of 60 s: the window ends there, and nobody can take it for a result.

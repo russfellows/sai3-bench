@@ -24,7 +24,8 @@ All notable changes to sai3-bench are documented in this file.
   driven by the real driver and by the virtual driver (`--simulate recorded|recorded-loads|scale:F|fixed:MS`),
   which is exact and deterministic and does 200,000 operations in well under a second.
   Reads go into reusable page-aligned buffers, allocated before the clock starts, through `get_into`; write
-  data is generated ahead by background threads and handed to `put()` without a copy. What is due before the
+  data is generated ahead, enough for a burst of writes (`--writes-ahead`), by one pool of threads for all engines, and handed to
+  `put()` without a copy. A replay in which the client was the limit is marked and exits with status 4. What is due before the
   end of `--duration` runs to its end, so the slowest loads are not missing from the report. Every read that can be
   in flight has its own thread, because reads of local stores block theirs. On `direct://` targets the run fails if any
   operation was not direct I/O. The exit status is 0 only if everything was done and nothing failed.

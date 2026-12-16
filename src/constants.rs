@@ -403,13 +403,29 @@ pub const DEFAULT_ENGINE_WRITES: usize = 4;
 /// Alignment of the data buffers of engine replay (one page; also what O_DIRECT wants)
 pub const ENGINE_BUFFER_ALIGN: usize = 4096;
 
-/// Writes per engine whose data is prepared ahead of the time they are due
-pub const ENGINE_WRITE_PREP_AHEAD: usize = 8;
+/// Writes per engine whose data is ready before they are due (`--writes-ahead`). It must cover a burst.
+pub const DEFAULT_ENGINE_WRITES_AHEAD: usize = 64;
 
-/// Background threads per engine that fill write buffers (each fills one buffer alone)
-pub const ENGINE_WRITE_PREP_THREADS_PER_ENGINE: usize = 4;
+/// Cautious rate at which one thread generates write data, to judge whether that is enough
+pub const ENGINE_FILL_BYTES_PER_SEC_PER_THREAD: f64 = 2e9;
 
-/// At most one in this many CPUs fills write buffers, however many engines there are
+/// Block in which the data generator works; one thread makes one block
+pub const ENGINE_GENERATOR_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Free memory that must remain beside the buffers
+pub const ENGINE_FREE_MEMORY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A run in which more than this share of one kind of operation started late (by more than
+/// ENGINE_LATE_START_NS) was limited by the client, and is not a storage result
+pub const ENGINE_CLIENT_LIMIT_LATE_SHARE: f64 = 0.01;
+
+/// It takes at least so many late operations to say so: one of a handful says nothing
+pub const ENGINE_CLIENT_LIMIT_MIN_LATE: u64 = 10;
+
+/// Exit status of a replay that was limited by the client
+pub const EXIT_CLIENT_LIMITED: i32 = 4;
+
+/// One in this many CPUs generates write data, for all engines together
 pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
 
 /// Blocking threads of the runtime for what needs one now and then (deletes, the start-state check), besides

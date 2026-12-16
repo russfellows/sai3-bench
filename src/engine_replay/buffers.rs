@@ -2,9 +2,17 @@
 //!
 //! * [`BufferPool`]: reusable page-aligned buffers, for reads (`ObjectStore::get_into` fills a
 //!   buffer of exactly the object's size) and for write data.
-//! * [`WritePrep`]: background threads that fill write buffers before the writes are due. A
-//!   prepared buffer goes to `put()` as `Bytes` without a copy ([`Bytes::from_owner`] with an owner
-//!   that gives the buffer back to the pool when the last reference is dropped).
+//! * [`WritePrep`]: one pool of threads for all engines that fills write buffers before the writes are due. A
+//!   prepared buffer goes to `put()` as `Bytes` without a copy ([`Bytes::from_owner`] with an owner that gives the
+//!   buffer back when the last reference is dropped).
+//!
+//! # Writes come in bursts
+//!
+//! An engine stores what it has computed in one go: dozens of writes that are due within milliseconds, then nothing for
+//! a while. Memory bandwidth alone does not fill buffers as fast as that, so each engine has a whole burst of them ready
+//! (`--writes-ahead`), all filled before the clock starts, and they are filled again between the bursts. All engines
+//! share the threads, and the write that is due first is served first. [`writes_needed_ahead`] works out from the trace how
+//! many an engine needs.
 //!
 //! # Memory
 //!
@@ -14,25 +22,26 @@
 //! * Reads: `engines x reads-per-engine` buffers of the largest object read (rounded up to a power
 //!   of two). All are allocated, and every page touched, before the clock starts
 //!   ([`BufferPool::with_buffers`]), so no read pays for fresh memory.
-//! * Writes: a buffer is being filled, filled and waiting, or being written. At most
-//!   `engines x (ENGINE_WRITE_PREP_AHEAD + writes-per-engine)` buffers of the largest object written
-//!   exist at once. This is enforced as a byte budget: a request that does not fit waits in a
-//!   preparation thread (a single write larger than the budget is allowed alone).
+//! * Writes: a buffer is being filled, filled and waiting, or being written. There are
+//!   `engines x (writes-ahead + writes-per-engine)` buffers of the largest object written.
 //!
 //! # Generated data
 //!
-//! Each buffer is generated whole, from its first byte, by one `DataGenerator` with its own seed
-//! (a multi-threaded fill that starts partway through a generator block leaves bytes unwritten,
-//! dgen-rs issue 11). Different writes get different seeds, so different data.
+//! Each buffer is generated whole and anew for every write, from its first byte, by one `DataGenerator` with its own
+//! seed: nothing of an earlier write is left in it, so storage that finds equal or similar data gains nothing. (A fill
+//! that starts partway through a generator block can leave bytes unwritten, dgen-rs issue 11.) With more than one
+//! generator thread, the generator writes its blocks straight into the buffer; alone it makes each block in a temporary
+//! buffer first (dgen-rs issue 12).
 
 use crate::constants::{
-    ENGINE_BUFFER_ALIGN, ENGINE_WRITE_PREP_AHEAD, ENGINE_WRITE_PREP_CPU_DIVISOR,
-    ENGINE_WRITE_PREP_THREADS_PER_ENGINE,
+    ENGINE_BUFFER_ALIGN, ENGINE_FILL_BYTES_PER_SEC_PER_THREAD, ENGINE_FREE_MEMORY_MARGIN_BYTES,
+    ENGINE_GENERATOR_BLOCK_BYTES, ENGINE_WRITE_PREP_CPU_DIVISOR,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use dgen_data::{DataGenerator, GeneratorConfig, NumaMode};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,10 +51,19 @@ fn size_class(len: usize) -> usize {
     len.max(ENGINE_BUFFER_ALIGN).next_power_of_two()
 }
 
-/// `wanted` threads that fill write buffers, or as many as this machine has CPUs to give.
-fn prep_threads(wanted: usize) -> usize {
+/// Threads that generate write data, for all engines together.
+pub fn generator_threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    wanted.min(cpus / ENGINE_WRITE_PREP_CPU_DIVISOR).max(1)
+    (cpus / ENGINE_WRITE_PREP_CPU_DIVISOR).max(1)
+}
+
+/// Tell the generator how many threads it may use. Call it first thing in a command: the generator reads the variable when it
+/// is first used, and the environment must not change while other threads run. A value the user has set stays.
+pub fn limit_generator_threads() {
+    const VARIABLE: &str = "DGEN_THREADS";
+    if std::env::var_os(VARIABLE).is_none() {
+        std::env::set_var(VARIABLE, generator_threads().to_string());
+    }
 }
 
 /// The buffers of a replay. See "Memory" in the module documentation.
@@ -55,54 +73,92 @@ pub struct Memory {
     pub read_buffer_bytes: usize,
     pub write_buffers: usize,
     pub write_buffer_bytes: usize,
-    pub prep_threads: usize,
 }
 
 impl Memory {
     /// For writing `writes` objects at once, the largest of `largest_write` bytes, and no reads.
     pub fn for_writes(writes: usize, largest_write: usize) -> Self {
-        Self {
-            prep_threads: prep_threads(writes),
-            ..Self::new(1, 0, writes, 0, largest_write)
-        }
+        Self::new(1, 0, writes, writes, 0, largest_write)
     }
 
-    /// For `engines` engines with `reads` reads and `writes` writes at once, and the largest
-    /// objects read and written (0: none).
+    /// For `engines` engines with `reads` reads and `writes` writes at once and the data of `ahead` writes prepared, and the
+    /// largest objects read and written (0: none).
     pub fn new(
         engines: usize,
         reads: usize,
         writes: usize,
+        ahead: usize,
         largest_read: usize,
         largest_write: usize,
     ) -> Self {
         let class = |largest: usize| if largest == 0 { 0 } else { size_class(largest) };
+        let count = |n: usize, largest: usize| if largest == 0 { 0 } else { engines * n };
         Self {
-            read_buffers: if largest_read == 0 {
-                0
-            } else {
-                engines * reads
-            },
+            read_buffers: count(reads, largest_read),
             read_buffer_bytes: class(largest_read),
-            write_buffers: if largest_write == 0 {
-                0
-            } else {
-                engines * (ENGINE_WRITE_PREP_AHEAD + writes)
-            },
+            write_buffers: count(ahead + writes, largest_write),
             write_buffer_bytes: class(largest_write),
-            prep_threads: prep_threads(engines * ENGINE_WRITE_PREP_THREADS_PER_ENGINE),
         }
     }
 
     /// Bytes of all read buffers.
     pub fn read_bytes(&self) -> usize {
-        self.read_buffers * self.read_buffer_bytes
+        self.read_buffers.saturating_mul(self.read_buffer_bytes)
     }
 
-    /// Largest number of bytes of write buffers at once.
+    /// Bytes of all write buffers.
     pub fn write_bytes(&self) -> usize {
-        self.write_buffers * self.write_buffer_bytes
+        self.write_buffers.saturating_mul(self.write_buffer_bytes)
     }
+
+    /// An error if the buffers do not fit in `available` bytes of free memory. They are used all the time, so a machine that
+    /// swaps would measure its own swapping.
+    pub fn check_fits(&self, available: u64) -> Result<()> {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let needed = (self.read_bytes() as u64).saturating_add(self.write_bytes() as u64);
+        if needed.saturating_add(ENGINE_FREE_MEMORY_MARGIN_BYTES) > available {
+            bail!(
+                "the buffers need {:.1} GiB ({:.1} for reads, {:.1} for writes) and {:.1} GiB to spare, but only {:.1} GiB of memory are free: use fewer engines, or prepare the data of fewer writes ahead (--writes-ahead)",
+                gib(needed),
+                gib(self.read_bytes() as u64),
+                gib(self.write_bytes() as u64),
+                gib(ENGINE_FREE_MEMORY_MARGIN_BYTES),
+                gib(available)
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Memory that can be used without swapping, if the system says so.
+pub fn free_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// How many writes an engine must have ready so that none waits, for writes recorded at `times` (ns, in order).
+///
+/// Every write takes one buffer, and the engine's share of the threads fills one every `refill_ns`. The answer is the largest
+/// number of buffers that are missing at any time.
+pub fn writes_needed_ahead(times: impl Iterator<Item = i64>, refill_ns: f64) -> usize {
+    let mut missing = 0f64;
+    let mut most = 0f64;
+    let mut last = None;
+    for t in times {
+        let passed = last.map_or(0, |l| t - l) as f64;
+        last = Some(t);
+        missing = (missing - passed / refill_ns.max(1.0)).max(0.0) + 1.0;
+        most = most.max(missing);
+    }
+    most.ceil() as usize
+}
+
+/// Time in which an engine's share of `threads` fills a buffer of `bytes`, at a cautious rate.
+pub fn refill_ns(bytes: usize, engines: usize, threads: usize) -> f64 {
+    let rate = threads as f64 * ENGINE_FILL_BYTES_PER_SEC_PER_THREAD / engines.max(1) as f64;
+    bytes as f64 / rate * 1e9
 }
 
 /// A page-aligned, zero-initialised allocation.
@@ -247,7 +303,6 @@ impl BufferPool {
             buf: Some(buf),
             len,
             pool: Arc::clone(&self.inner),
-            _budget: None,
         }
     }
 
@@ -276,7 +331,6 @@ pub struct PooledBuf {
     buf: Option<AlignedBuf>,
     len: usize,
     pool: Arc<PoolInner>,
-    _budget: Option<BudgetGuard>,
 }
 
 impl PooledBuf {
@@ -327,49 +381,12 @@ impl Drop for PooledBuf {
 }
 
 // ---------------------------------------------------------------------------------------
-// Byte budget
-// ---------------------------------------------------------------------------------------
-
-struct Budget {
-    used: Mutex<usize>,
-    released: Condvar,
-    limit: usize,
-}
-
-struct BudgetGuard {
-    budget: Arc<Budget>,
-    bytes: usize,
-}
-
-impl Drop for BudgetGuard {
-    fn drop(&mut self) {
-        *self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.bytes;
-        self.budget.released.notify_all();
-    }
-}
-
-impl Budget {
-    /// Wait until `bytes` fit (or nothing is in use), then take them.
-    fn take(self: &Arc<Self>, bytes: usize) -> BudgetGuard {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used != 0 && *used + bytes > self.limit {
-            used = self.released.wait(used).unwrap_or_else(|e| e.into_inner());
-        }
-        *used += bytes;
-        BudgetGuard {
-            budget: Arc::clone(self),
-            bytes,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------
 // Generated data
 // ---------------------------------------------------------------------------------------
 
 /// Fill `buf` whole, from its first byte, with data from `seed` (the same seed gives the same
-/// data). Every byte is written. One thread does it: the buffers are what is filled in parallel, and
-/// a generator with a thread for every CPU would take the CPUs from the operations under way.
+/// data). Every byte is written. The generator's threads do it, as many as [`limit_generator_threads`] allows for the whole
+/// process.
 pub fn fill_buffer(buf: &mut [u8], seed: u64) -> Result<()> {
     if buf.is_empty() {
         return Ok(());
@@ -379,7 +396,7 @@ pub fn fill_buffer(buf: &mut [u8], seed: u64) -> Result<()> {
         dedup_factor: 1,
         compress_factor: 1,
         numa_mode: NumaMode::Disabled,
-        max_threads: Some(1),
+        max_threads: Some(generator_threads().max(2)), // 1 would copy every block once more
         numa_node: None,
         block_size: None,
         seed: Some(seed),
@@ -394,115 +411,209 @@ pub fn fill_buffer(buf: &mut [u8], seed: u64) -> Result<()> {
     Ok(())
 }
 
+/// Fills a buffer from a seed. [`fill_buffer`], or something slower in tests.
+pub type Fill = dyn Fn(&mut [u8], u64) -> Result<()> + Send + Sync;
+
 struct Job {
     len: usize,
     seed: u64,
     reply: tokio::sync::oneshot::Sender<Result<Bytes>>,
 }
 
-/// Prepares write data in background threads. See the module documentation.
+struct PrepState {
+    /// By the time at which the data is needed, then in order of asking
+    jobs: BTreeMap<(i64, u64), Job>,
+    /// The time under which a job that has not begun is filed
+    due_of: HashMap<u64, i64>,
+    free: Vec<AlignedBuf>,
+    allocated: usize,
+    /// Jobs being filled now
+    active: usize,
+    next_id: u64,
+    shutdown: bool,
+}
+
+struct PrepInner {
+    state: Mutex<PrepState>,
+    /// A job or a buffer has come
+    work: Condvar,
+    /// A job is done
+    done: Condvar,
+    buffers: usize,
+    buffer_bytes: usize,
+}
+
+impl PrepInner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PrepState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A filled buffer on its way to the store; comes back when the store has let go of it.
+struct WriteBuf {
+    buf: Option<AlignedBuf>,
+    len: usize,
+    home: Arc<PrepInner>,
+}
+
+impl AsRef<[u8]> for WriteBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.buf.as_ref().expect("buffer").slice(self.len)
+    }
+}
+
+impl Drop for WriteBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.home.lock().free.push(buf);
+            self.home.work.notify_one();
+        }
+    }
+}
+
+/// Prepares write data in background threads, for all engines together. See the module documentation.
 pub struct WritePrep {
-    pool: BufferPool,
-    budget: Arc<Budget>,
-    tx: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
+    inner: Arc<PrepInner>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     next_seed: AtomicU64,
 }
 
 /// A write's data being prepared.
-pub type Prepared = tokio::sync::oneshot::Receiver<Result<Bytes>>;
+pub struct Prepared {
+    id: u64,
+    data: tokio::sync::oneshot::Receiver<Result<Bytes>>,
+}
+
+impl Prepared {
+    /// The data, when it is ready.
+    pub async fn data(self) -> Result<Bytes> {
+        self.data
+            .await
+            .map_err(|_| anyhow!("write data was not prepared"))?
+    }
+}
 
 impl WritePrep {
-    /// Start the preparation threads for a replay with this memory.
+    /// Start the preparation for a replay with this memory.
     pub fn for_memory(memory: &Memory) -> Arc<Self> {
-        Self::with_limits(
-            memory.prep_threads,
-            memory.write_bytes(),
-            memory.write_bytes(),
+        // The generator's own threads fill one buffer together. So few buffers at once keep them busy, and the one that is
+        // needed first is ready soonest. Small buffers are filled by the calling thread alone.
+        let blocks = memory
+            .write_buffer_bytes
+            .div_ceil(ENGINE_GENERATOR_BLOCK_BYTES);
+        let at_once = generator_threads().div_ceil(blocks.max(1)) + 1;
+        Self::start(
+            at_once,
+            memory.write_buffers,
+            memory.write_buffer_bytes,
+            Arc::new(fill_buffer),
         )
     }
 
-    /// Start `threads` threads; at most `budget_bytes` of write buffers exist at once and at
-    /// most `max_idle_bytes` are kept idle for reuse.
-    pub fn with_limits(threads: usize, budget_bytes: usize, max_idle_bytes: usize) -> Arc<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+    /// Fill up to `at_once` buffers at once, out of `buffers` of `buffer_bytes` bytes.
+    pub fn start(
+        at_once: usize,
+        buffers: usize,
+        buffer_bytes: usize,
+        fill: Arc<Fill>,
+    ) -> Arc<Self> {
+        let inner = Arc::new(PrepInner {
+            state: Mutex::new(PrepState {
+                jobs: BTreeMap::new(),
+                due_of: HashMap::new(),
+                free: Vec::new(),
+                allocated: 0,
+                active: 0,
+                next_id: 0,
+                shutdown: false,
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            buffers: buffers.max(1),
+            buffer_bytes: size_class(buffer_bytes),
+        });
         // Mix the clock into the seeds so that two runs do not write the same data.
         let base = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
-        let this = Arc::new(Self {
-            pool: BufferPool::new(max_idle_bytes),
-            budget: Arc::new(Budget {
-                used: Mutex::new(0),
-                released: Condvar::new(),
-                limit: budget_bytes,
-            }),
-            tx: Mutex::new(Some(tx)),
-            threads: Mutex::new(Vec::new()),
-            next_seed: AtomicU64::new(base | 1),
-        });
-        let mut handles = Vec::new();
-        for n in 0..threads.max(1) {
-            let rx = Arc::clone(&rx);
-            let pool = this.pool.clone();
-            let budget = Arc::clone(&this.budget);
-            handles.push(
+        let threads = (0..at_once.max(1))
+            .map(|n| {
+                let inner = Arc::clone(&inner);
+                let fill = Arc::clone(&fill);
                 std::thread::Builder::new()
                     .name(format!("sai3-write-prep-{n}"))
-                    .spawn(move || loop {
-                        let job = match rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
-                            Ok(j) => j,
-                            Err(_) => return,
-                        };
-                        let guard = budget.take(size_class(job.len));
-                        let mut buf = pool.acquire(job.len);
-                        buf._budget = Some(guard);
-                        let result = fill_buffer(buf.as_mut_slice(), job.seed)
-                            .map(|()| Bytes::from_owner(buf));
-                        let _ = job.reply.send(result);
-                    })
-                    .expect("cannot start a write preparation thread"),
-            );
-        }
-        *this.threads.lock().unwrap_or_else(|e| e.into_inner()) = handles;
-        this
+                    .spawn(move || prepare(&inner, fill.as_ref()))
+                    .expect("cannot start a write preparation thread")
+            })
+            .collect();
+        Arc::new(Self {
+            inner,
+            threads: Mutex::new(threads),
+            next_seed: AtomicU64::new(base | 1),
+        })
     }
 
-    /// Ask for `len` bytes of fresh data; the answer arrives on the returned receiver.
-    pub fn request(&self, len: usize) -> Prepared {
-        let (reply, rx) = tokio::sync::oneshot::channel();
+    /// Ask for `len` bytes of fresh data, needed at `due` (ns since the start of the replay; an estimate will do).
+    pub fn request(&self, len: usize, due: i64) -> Prepared {
+        let (reply, data) = tokio::sync::oneshot::channel();
         // Seeds are spread with an odd multiplier so that nearby seeds are unrelated.
         let seed = self
             .next_seed
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let sent = self
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|tx| tx.send(Job { len, seed, reply }));
-        if !matches!(sent, Some(Ok(()))) {
-            // the service is shut down: the receiver sees a closed channel
+        let mut s = self.inner.lock();
+        let id = s.next_id;
+        s.next_id += 1;
+        if len > self.inner.buffer_bytes {
+            let _ = reply.send(Err(anyhow!(
+                "a write of {len} bytes is larger than expected"
+            )));
+        } else if !s.shutdown {
+            s.jobs.insert((due, id), Job { len, seed, reply });
+            s.due_of.insert(id, due);
+            self.inner.work.notify_one();
         }
-        rx
+        Prepared { id, data }
     }
 
-    /// The pool the buffers come from (for tests and diagnostics).
-    pub fn pool(&self) -> &BufferPool {
-        &self.pool
+    /// The data is needed at `due` after all, or now: serve it in that order if it is not being filled yet.
+    pub fn needed_at(&self, prepared: &Prepared, due: i64) {
+        let mut s = self.inner.lock();
+        let Some(filed) = s.due_of.get(&prepared.id).copied() else {
+            return;
+        };
+        if filed != due {
+            let job = s.jobs.remove(&(filed, prepared.id)).expect("a filed job");
+            s.jobs.insert((due, prepared.id), job);
+            s.due_of.insert(prepared.id, due);
+        }
     }
 
-    /// Stop the threads (after the jobs already queued).
+    /// Wait until everything asked for so far is ready.
+    pub fn wait_until_ready(&self) {
+        let mut s = self.inner.lock();
+        while s.active > 0 || (!s.jobs.is_empty() && !s.shutdown) {
+            s = self.inner.done.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Buffers allocated so far (for tests and diagnostics).
+    pub fn allocated(&self) -> usize {
+        self.inner.lock().allocated
+    }
+
+    /// Stop the threads. What has not been filled yet is not filled any more.
     pub fn shutdown(&self) {
-        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for h in self
-            .threads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
         {
+            let mut s = self.inner.lock();
+            s.shutdown = true;
+            s.jobs.clear();
+            s.due_of.clear();
+        }
+        self.inner.work.notify_all();
+        self.inner.done.notify_all();
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        for h in threads {
             let _ = h.join();
         }
     }
@@ -514,9 +625,48 @@ impl Drop for WritePrep {
     }
 }
 
+/// One preparation thread: again and again the job that is needed first, in a free buffer.
+fn prepare(inner: &Arc<PrepInner>, fill: &Fill) {
+    loop {
+        let (job, old) = {
+            let mut s = inner.lock();
+            loop {
+                if s.shutdown {
+                    return;
+                }
+                if !s.jobs.is_empty() && (!s.free.is_empty() || s.allocated < inner.buffers) {
+                    break;
+                }
+                s = inner.work.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            let ((_, id), job) = s.jobs.pop_first().expect("checked non-empty");
+            s.due_of.remove(&id);
+            s.active += 1;
+            let old = s.free.pop();
+            s.allocated += usize::from(old.is_none());
+            (job, old)
+        };
+        let buf = old.unwrap_or_else(|| AlignedBuf::new(inner.buffer_bytes));
+        let mut owner = WriteBuf {
+            buf: Some(buf),
+            len: job.len,
+            home: Arc::clone(inner),
+        };
+        let filled = fill(
+            owner.buf.as_mut().expect("buffer").slice_mut(job.len),
+            job.seed,
+        );
+        // If nobody waits any more, the data is dropped here, and the buffer goes back.
+        let _ = job.reply.send(filled.map(|()| Bytes::from_owner(owner)));
+        inner.lock().active -= 1;
+        inner.done.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// Sizes around the generator's block size and thread thresholds.
     fn sizes() -> Vec<usize> {
@@ -601,54 +751,151 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn prepared_writes_have_their_size_are_aligned_differ_and_return_their_buffer() {
-        let prep = WritePrep::with_limits(2, 64 << 20, 64 << 20);
-        let rt = runtime();
-        let (a, b) = rt.block_on(async {
-            let a = prep.request(1_000_000);
-            let b = prep.request(1_000_000);
-            (a.await.unwrap().unwrap(), b.await.unwrap().unwrap())
-        });
-        assert_eq!(a.len(), 1_000_000);
-        assert_eq!(
-            a.as_ptr() as usize % ENGINE_BUFFER_ALIGN,
-            0,
-            "no copy: still aligned"
-        );
-        assert_ne!(a, b, "different writes get different data");
-        let addresses = [a.as_ptr() as usize, b.as_ptr() as usize];
-        drop(a);
-        drop(b);
-        // the buffer came back and is reused
-        let c = rt.block_on(async { prep.request(900_000).await.unwrap().unwrap() });
-        assert_eq!(prep.pool().allocated(), 2);
-        assert_eq!(prep.pool().reused(), 1);
-        assert!(addresses.contains(&(c.as_ptr() as usize)));
+    fn data(p: Prepared) -> Bytes {
+        runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(20), p.data()).await })
+            .expect("the data never came")
+            .unwrap()
     }
 
-    /// All engines can hold all the buffers they may have, and no request waits for another engine.
+    /// Is the data there now, without any waiting?
+    fn is_ready(p: &mut Prepared) -> bool {
+        !matches!(
+            p.data.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    }
+
     #[test]
-    fn the_write_budget_holds_the_buffers_of_every_engine() {
+    fn prepared_writes_have_their_size_are_aligned_and_reuse_buffers_but_never_their_content() {
+        let prep = WritePrep::start(2, 2, 3 << 20, Arc::new(fill_buffer));
+        let (a, b) = (
+            data(prep.request(3_000_000, 0)),
+            data(prep.request(3_000_000, 0)),
+        );
+        assert_eq!((a.len(), b.len()), (3_000_000, 3_000_000));
+        for x in [&a, &b] {
+            assert_eq!(
+                x.as_ptr() as usize % ENGINE_BUFFER_ALIGN,
+                0,
+                "no copy: still aligned"
+            );
+        }
+        assert_ne!(a, b, "different writes get different data");
+        let before = [a.to_vec(), b.to_vec()];
+        let at = [a.as_ptr() as usize, b.as_ptr() as usize];
+        drop((a, b));
+        // The buffers came back and are used again, for data that has nothing to do with what was in them: random bytes are equal
+        // in one place of 256.
+        let c = data(prep.request(3_000_000, 0));
+        assert_eq!(prep.allocated(), 2);
+        assert!(at.contains(&(c.as_ptr() as usize)));
+        for old in &before {
+            let same = c.iter().zip(old).filter(|(x, y)| x == y).count();
+            assert!(
+                same < c.len() / 100,
+                "{same} bytes are those of an earlier write"
+            );
+        }
+    }
+
+    /// A generator that needs 5 ms for each buffer, and a burst of 64 writes at one moment: all were ready before it.
+    #[test]
+    fn a_whole_burst_is_ready_even_with_a_slow_generator() {
+        let slow = |b: &mut [u8], seed: u64| {
+            std::thread::sleep(Duration::from_millis(5));
+            b.fill(seed as u8);
+            Ok(())
+        };
+        let m = Memory::new(1, 0, 4, 64, 0, 4096);
+        assert_eq!(m.write_buffers, 68);
+        let prep = WritePrep::start(2, m.write_buffers, m.write_buffer_bytes, Arc::new(slow));
+        for _burst in 0..2 {
+            let mut burst: Vec<Prepared> = (0..64).map(|i| prep.request(4096, i)).collect();
+            prep.wait_until_ready();
+            let ready = burst
+                .iter_mut()
+                .filter_map(|p| is_ready(p).then_some(()))
+                .count();
+            assert_eq!(ready, 64);
+        }
+    }
+
+    /// The order in which `jobs` (due, length) are filled by one thread that is kept busy until all have been asked for.
+    fn order_of(jobs: &[(i64, usize)], then: impl Fn(&WritePrep, &[Prepared])) -> Vec<usize> {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock().unwrap();
+        let (o, g) = (Arc::clone(&order), Arc::clone(&gate));
+        let fill = move |b: &mut [u8], _: u64| {
+            drop(g.lock().unwrap());
+            o.lock().unwrap().push(b.len());
+            Ok(())
+        };
+        let prep = WritePrep::start(1, jobs.len() + 1, 4096, Arc::new(fill));
+        let first = prep.request(1, i64::MIN);
+        while !prep.inner.lock().jobs.is_empty() {
+            std::thread::yield_now(); // until the thread has begun with it
+        }
+        let asked: Vec<Prepared> = jobs
+            .iter()
+            .map(|(due, len)| prep.request(*len, *due))
+            .collect();
+        then(&prep, &asked);
+        drop(closed);
+        prep.wait_until_ready();
+        drop((first, asked));
+        let order = order.lock().unwrap()[1..].to_vec();
+        order
+    }
+
+    /// Forty engines ask, each for its next writes, in the order of the engines. They are served in the order of need.
+    #[test]
+    fn the_write_that_is_due_first_is_served_first_whichever_engine_it_belongs_to() {
+        let mut jobs = Vec::new();
+        for engine in 0..40i64 {
+            for k in 0..3i64 {
+                let due = k * 1000 + (engine * 17) % 40;
+                jobs.push((due, 10 + jobs.len()));
+            }
+        }
+        let mut expected = jobs.clone();
+        expected.sort();
+        let expected: Vec<usize> = expected.iter().map(|j| j.1).collect();
+        assert_eq!(order_of(&jobs, |_, _| {}), expected);
+    }
+
+    #[test]
+    fn a_write_that_is_needed_sooner_than_thought_moves_up() {
+        let jobs = [(10, 100), (20, 200), (30, 300)];
+        assert_eq!(
+            order_of(&jobs, |p, a| p.needed_at(&a[2], 0)),
+            vec![300, 100, 200]
+        );
+        assert_eq!(
+            order_of(&jobs, |p, a| p.needed_at(&a[0], 25)),
+            vec![200, 100, 300]
+        );
+    }
+
+    /// The buffers are enough for every engine to hold all it may hold, and there are no more than that.
+    #[test]
+    fn there_are_buffers_for_every_engine_and_no_more() {
         for engines in [1, 9, 40] {
-            let m = Memory::new(engines, 4, 2, 5000, 5000);
+            let m = Memory::new(engines, 4, 2, 8, 5000, 5000);
             assert_eq!(m.write_buffer_bytes, 8192);
-            assert_eq!(m.write_buffers, engines * (ENGINE_WRITE_PREP_AHEAD + 2));
+            assert_eq!(m.write_buffers, engines * (8 + 2));
             let prep = WritePrep::for_memory(&m);
-            let rt = runtime();
-            let held: Vec<Bytes> = rt.block_on(async {
-                let mut v = Vec::new();
-                for _ in 0..m.write_buffers {
-                    v.push(prep.request(5000));
-                }
-                let mut held = Vec::new();
-                for r in v {
-                    let got = tokio::time::timeout(std::time::Duration::from_secs(20), r).await;
-                    held.push(got.expect("a request waited for memory").unwrap().unwrap());
-                }
-                held
-            });
-            assert_eq!(held.len(), m.write_buffers);
+            let held: Vec<Bytes> = (0..m.write_buffers)
+                .map(|_| data(prep.request(5000, 0)))
+                .collect();
+            assert_eq!(prep.allocated(), m.write_buffers);
+            let mut more = prep.request(5000, 0);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!is_ready(&mut more), "one more than there are buffers");
+            drop(held);
+            assert_eq!(data(more).len(), 5000);
+            assert_eq!(prep.allocated(), m.write_buffers);
         }
     }
 
@@ -656,7 +903,7 @@ mod tests {
     /// allocates nothing more.
     #[test]
     fn read_buffers_are_allocated_before_and_never_again() {
-        let m = Memory::new(12, 4, 4, 5000, 0);
+        let m = Memory::new(12, 4, 4, 8, 5000, 0);
         assert_eq!((m.read_buffers, m.read_bytes()), (48, 48 * 8192));
         assert_eq!(m.write_bytes(), 0);
         let pool = BufferPool::with_buffers(m.read_buffers, m.read_buffer_bytes);
@@ -670,21 +917,40 @@ mod tests {
         assert_eq!(pool.reused(), 3 * 48);
     }
 
-    /// With a budget of one buffer, a second request waits until the first is dropped.
     #[test]
-    fn the_write_buffer_budget_bounds_memory() {
-        let prep = WritePrep::with_limits(2, 1 << 20, 1 << 20);
-        let rt = runtime();
-        let first = rt.block_on(async { prep.request(1 << 20).await.unwrap().unwrap() });
-        let mut second = prep.request(1 << 20);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(
-            second.try_recv().is_err(),
-            "the second buffer exceeds the budget"
+    fn a_replay_whose_buffers_do_not_fit_is_refused_with_what_to_do() {
+        const GIB: u64 = 1 << 30;
+        // 128 engines with 4 reads, 4 writes and 64 writes ahead of 32 MiB: 16 GiB and 272 GiB.
+        let m = Memory::new(128, 4, 4, 64, 32 << 20, 32 << 20);
+        assert_eq!(
+            (m.read_bytes() as u64, m.write_bytes() as u64),
+            (16 * GIB, 272 * GIB)
         );
-        drop(first);
-        let got = rt.block_on(async { second.await.unwrap().unwrap() });
-        assert_eq!(got.len(), 1 << 20);
-        assert_eq!(prep.pool().allocated(), 1, "the first buffer was reused");
+        let needed = 288 * GIB + ENGINE_FREE_MEMORY_MARGIN_BYTES;
+        assert!(m.check_fits(needed).is_ok());
+        let e = m.check_fits(needed - 1).unwrap_err().to_string();
+        for part in ["288.0 GiB", "272.0 for writes", "--writes-ahead"] {
+            assert!(e.contains(part), "{e}");
+        }
+        assert!(free_memory().is_none_or(|b| b > 0));
+    }
+
+    #[test]
+    fn the_number_needed_ahead_is_what_a_burst_takes_before_it_can_be_filled_again() {
+        let needed =
+            |times: &[i64], refill: f64| writes_needed_ahead(times.iter().copied(), refill);
+        assert_eq!(needed(&[], 10.0), 0);
+        // 32 at one moment need 32, however fast the threads are.
+        assert_eq!(needed(&[0; 32], 1.0), 32);
+        // One every 10 ns, filled again in 10 ns: one is enough. In 20 ns: every other one is missing.
+        let even: Vec<i64> = (0..100).map(|i| i * 10).collect();
+        assert_eq!(needed(&even, 10.0), 1);
+        assert_eq!(needed(&even, 20.0), 51);
+        // Two bursts of 10, far enough apart or not.
+        let two = |gap: i64| [vec![0; 10], vec![gap; 10]].concat();
+        assert_eq!(needed(&two(1000), 100.0), 10);
+        assert_eq!(needed(&two(500), 100.0), 15);
+        // 32 MiB at 2 GB/s for each of 10 threads, shared by 10 engines: 16.8 ms.
+        assert!((refill_ns(32 << 20, 10, 10) / 1e6 - 16.777).abs() < 0.001);
     }
 }

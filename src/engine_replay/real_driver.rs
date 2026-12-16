@@ -14,7 +14,7 @@ use super::report::ReplayLog;
 use super::store::EngineStore;
 use super::trace::{objects_present_at, OpKind, Trace};
 use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch, UnstartedWrite};
-use crate::constants::{ENGINE_SPARE_BLOCKING_THREADS, ENGINE_WRITE_PREP_AHEAD};
+use crate::constants::ENGINE_SPARE_BLOCKING_THREADS;
 use crate::precise_timer::PreciseTimer;
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,6 +41,8 @@ pub struct RealParams {
     pub timing: Timing,
     pub reads: usize,
     pub writes: usize,
+    /// Writes of each engine whose data is ready before they are due
+    pub writes_ahead: usize,
     /// Nothing becomes due from this time after the start on (warm-up plus duration)
     pub stop_issuing_at: Option<Duration>,
     /// Measure this stretch of the recording: every engine goes on until all have finished theirs
@@ -61,6 +63,14 @@ impl RealParams {
             self.engines.len(),
             self.reads,
             self.writes,
+            // no more than there are to prepare
+            self.writes_ahead.min(
+                self.trace
+                    .rows
+                    .iter()
+                    .filter(|r| r.kind == OpKind::Write)
+                    .count(),
+            ),
             self.trace.largest(OpKind::Read) as usize,
             self.trace.largest(OpKind::Write) as usize,
         )
@@ -183,6 +193,7 @@ impl Threads {
 
 /// The write data of one engine: the data of its next writes is being prepared, in recorded order.
 struct PrepQueue {
+    ahead: usize,
     writes: Vec<(u32, usize)>,
     next: usize,
     prepared: HashMap<u32, Prepared>,
@@ -192,8 +203,9 @@ struct PrepQueue {
 }
 
 impl PrepQueue {
-    fn new(plan: &EnginePlan) -> Self {
+    fn new(plan: &EnginePlan, ahead: usize) -> Self {
         Self {
+            ahead: ahead.max(1),
             writes: (0..plan.total_ops() as u32)
                 .filter(|&p| plan.row(p).kind == OpKind::Write)
                 .map(|p| (p, plan.row(p).bytes as usize))
@@ -204,23 +216,31 @@ impl PrepQueue {
         }
     }
 
-    /// Ask for data until `ENGINE_WRITE_PREP_AHEAD` writes have theirs or are waiting for it.
-    fn refill(&mut self, prep: &WritePrep) {
-        while self.prepared.len() < ENGINE_WRITE_PREP_AHEAD && self.next < self.writes.len() {
+    /// Ask for data until `ahead` writes have theirs or are waiting for it.
+    fn refill(&mut self, core: &EngineCore, prep: &WritePrep) {
+        while self.prepared.len() < self.ahead && self.next < self.writes.len() {
             let (p, bytes) = self.writes[self.next];
             self.next += 1;
             if !self.early.remove(&p) {
-                self.prepared.insert(p, prep.request(bytes));
+                let due = core.expected_due(p);
+                self.prepared.insert(p, prep.request(bytes, due));
             }
         }
     }
 
-    /// The data of write `p`, which starts now.
-    fn take(&mut self, p: u32, bytes: usize, prep: &WritePrep) -> Prepared {
-        self.prepared.remove(&p).unwrap_or_else(|| {
-            self.early.insert(p);
-            prep.request(bytes)
-        })
+    /// The data of write `p`, which was due at `due` and starts now.
+    fn take(&mut self, p: u32, bytes: usize, due: i64, prep: &WritePrep) -> Prepared {
+        match self.prepared.remove(&p) {
+            Some(data) => {
+                // Should it still wait for its turn, it goes before what is due later.
+                prep.needed_at(&data, due);
+                data
+            }
+            None => {
+                self.early.insert(p);
+                prep.request(bytes, due)
+            }
+        }
     }
 }
 
@@ -317,6 +337,17 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     let memory = params.memory();
     let read_pool = BufferPool::with_buffers(memory.read_buffers, memory.read_buffer_bytes);
     let prep = WritePrep::for_memory(&memory);
+    // And the data of the first burst of every engine.
+    let engines: Vec<_> = plans
+        .into_iter()
+        .map(|(setup, plan)| {
+            let core = EngineCore::new(Arc::clone(&plan));
+            let mut data = PrepQueue::new(&plan, params.writes_ahead);
+            data.refill(&core, &prep);
+            (setup, plan, core, data)
+        })
+        .collect();
+    tokio::task::block_in_place(|| prep.wait_until_ready());
 
     let (ctx, crx) = std::sync::mpsc::channel::<OpRecord>();
     let mut log = params.log.take();
@@ -341,7 +372,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     let shared = Arc::new(Shared {
         together: params.stretch.map(|stretch| Together {
             stretch,
-            left: AtomicUsize::new(plans.len()),
+            left: AtomicUsize::new(engines.len()),
             stop: watch::channel(AllStop::No).0,
             too_slow: Mutex::new(None),
         }),
@@ -365,13 +396,15 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     });
 
     let mut handles = Vec::new();
-    for (setup, plan) in plans {
+    for (setup, plan, core, data) in engines {
         let shared = Arc::clone(&shared);
         let target = params.target.clone();
         let continue_on_error = params.continue_on_error;
         handles.push(tokio::spawn(engine_task(
             setup,
             plan,
+            core,
+            data,
             shared,
             target,
             continue_on_error,
@@ -419,18 +452,18 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
 async fn engine_task(
     setup: EngineSetup,
     plan: Arc<EnginePlan>,
+    mut core: EngineCore,
+    mut data: PrepQueue,
     shared: Arc<Shared>,
     target: String,
     continue_on_error: bool,
 ) -> Result<EngineRun> {
     let folder = engine_folder(&target, setup.number);
-    let mut core = EngineCore::new(Arc::clone(&plan));
     let (dtx, mut drx) = mpsc::unbounded_channel::<Done>();
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let timer = PreciseTimer::global();
     let mut abort_rx = shared.abort_tx.subscribe();
 
-    let mut data = PrepQueue::new(&plan);
     let mut starts: Vec<StartOp> = Vec::new();
     let mut run = EngineRun {
         engine: setup.number,
@@ -450,7 +483,7 @@ async fn engine_task(
 
     'outer: loop {
         // Keep the data of the next writes being prepared.
-        data.refill(&shared.prep);
+        data.refill(&core, &shared.prep);
         if shared.abort.load(Ordering::SeqCst) {
             break;
         }
@@ -479,7 +512,7 @@ async fn engine_task(
             let row = *plan.row(s.op);
             let uri = format!("{folder}/{}", plan.trace.object_name(row.object));
             let prep = (row.kind == OpKind::Write)
-                .then(|| data.take(s.op, row.bytes as usize, &shared.prep));
+                .then(|| data.take(s.op, row.bytes as usize, s.due, &shared.prep));
             let shared = Arc::clone(&shared);
             let dtx = dtx.clone();
             let start_op = *s;
@@ -639,10 +672,7 @@ async fn run_one(
         OpKind::Write => {
             let asked = shared.now_ns();
             let data = match prep {
-                Some(p) => p
-                    .await
-                    .map_err(|_| anyhow!("write data was not prepared"))
-                    .and_then(|r| r),
+                Some(p) => p.data().await,
                 None => Err(anyhow!("write without data")),
             };
             match data {
@@ -687,11 +717,13 @@ mod tests {
     use crate::engine_replay::buffers::Memory;
     use crate::engine_replay::trace::{parse_trace, TraceOptions};
 
+    const AHEAD: usize = 8;
+
     /// A later write can start before an earlier one, which waits for its object. If its data had not been asked for
     /// yet, it must not be asked for again later: with eight such writes no data would be prepared ahead any more.
     #[test]
     fn a_write_that_starts_early_leaves_no_buffer_behind() {
-        let n = 4 * ENGINE_WRITE_PREP_AHEAD as u32;
+        let n = 4 * AHEAD as u32;
         let mut text = String::from("idx\tthread\top\tbytes\tfile\tstart\tduration_ns\n");
         for i in 0..n {
             text += &format!("{i}\t0\tPUT\t100\to{i}\t2030-01-01T00:00:00.{i:09}Z\t1\n");
@@ -706,22 +738,23 @@ mod tests {
             stop_issuing_at: None,
             stretch: None,
         };
-        let plan = EnginePlan::build(Arc::new(trace), cfg).unwrap();
-        let prep = WritePrep::for_memory(&Memory::new(1, 1, n as usize, 0, 100));
-        let mut data = PrepQueue::new(&plan);
-        data.refill(&prep);
+        let plan = Arc::new(EnginePlan::build(Arc::new(trace), cfg).unwrap());
+        let core = EngineCore::new(Arc::clone(&plan));
+        let prep = WritePrep::for_memory(&Memory::new(1, 1, n as usize, AHEAD, 0, 100));
+        let mut data = PrepQueue::new(&plan, AHEAD);
+        data.refill(&core, &prep);
         // The last writes start first, before their turn.
         for p in (n / 2..n).rev() {
-            data.take(p, 100, &prep);
-            data.refill(&prep);
+            data.take(p, 100, 0, &prep);
+            data.refill(&core, &prep);
         }
         for p in 0..n / 2 {
             assert!(
                 data.prepared.contains_key(&p),
                 "write {p} has no data ahead"
             );
-            data.take(p, 100, &prep);
-            data.refill(&prep);
+            data.take(p, 100, 0, &prep);
+            data.refill(&core, &prep);
         }
         assert!(data.prepared.is_empty(), "buffers that nobody will take");
         assert!(data.early.is_empty());

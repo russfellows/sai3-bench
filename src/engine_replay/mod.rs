@@ -165,6 +165,18 @@ impl std::fmt::Display for CannotKeepUp {
 
 impl std::error::Error for CannotKeepUp {}
 
+/// The client was the limit: the replay was done, but it says nothing about the storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientLimited(pub String);
+
+impl std::fmt::Display for ClientLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "limited by the client, not a storage result: {}", self.0)
+    }
+}
+
+impl std::error::Error for ClientLimited {}
+
 impl CannotKeepUp {
     fn new(engine: u32, s: &Stretch) -> Self {
         Self(format!(

@@ -18,7 +18,7 @@
 //! any folder does not qualify, nothing is deleted. At the end each folder is listed and checked
 //! against the list.
 
-use super::buffers::{Memory, WritePrep};
+use super::buffers::{free_memory, limit_generator_threads, Memory, WritePrep};
 use super::cli::engine_setups;
 use super::direct::DirectCheck;
 use super::folder::{local_path, read_folder, FolderEntry};
@@ -349,7 +349,11 @@ pub async fn prefill(
         .flat_map(|(_, _, o)| o.iter().map(|x| x.1))
         .max()
         .unwrap_or(0);
-    let prep = WritePrep::for_memory(&Memory::for_writes(args.writes_at_once, largest as usize));
+    let memory = Memory::for_writes(args.writes_at_once, largest as usize);
+    if let Some(available) = free_memory() {
+        memory.check_fits(available)?;
+    }
+    let prep = WritePrep::for_memory(&memory);
     let mut tasks: tokio::task::JoinSet<Result<u64>> = tokio::task::JoinSet::new();
     let mut failure: Option<anyhow::Error> = None;
     'engines: for (s, _, objects) in &wanted {
@@ -376,10 +380,10 @@ pub async fn prefill(
             }
             let uri = format!("{folder}/{name}");
             let store = Arc::clone(&store);
-            let data = prep.request(*bytes as usize);
+            let data = prep.request(*bytes as usize, 0); // in the order of asking
             let bytes = *bytes;
             tasks.spawn(async move {
-                let data = data.await.map_err(|_| anyhow!("data was not prepared"))??;
+                let data = data.data().await?;
                 store.write(&uri, data).await?;
                 Ok(bytes)
             });
@@ -453,6 +457,7 @@ pub async fn prefill(
 
 /// The `replay-prefill` command.
 pub fn run_cli(args: PrefillArgs) -> Result<()> {
+    limit_generator_threads();
     let rt = Threads::new(1, 0, args.writes_at_once).runtime()?;
     let store: Arc<dyn EngineStore> = Arc::new(S3dlioStore::new());
     let direct = DirectCheck::start(&args.target);

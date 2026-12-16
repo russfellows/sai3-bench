@@ -3503,6 +3503,10 @@ fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
                 eprintln!("Error: {e}");
                 std::process::exit(sai3_bench::constants::EXIT_CANNOT_KEEP_UP);
             }
+            if e.is::<sai3_bench::engine_replay::ClientLimited>() {
+                eprintln!("Error: {e}");
+                std::process::exit(sai3_bench::constants::EXIT_CLIENT_LIMITED);
+            }
         }
         return done;
     }

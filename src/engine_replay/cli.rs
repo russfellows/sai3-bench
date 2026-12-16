@@ -1,5 +1,8 @@
 //! The command line side of engine replay: options, the run, and the printed report.
 
+use super::buffers::{
+    free_memory, generator_threads, limit_generator_threads, refill_ns, writes_needed_ahead,
+};
 use super::core::{CoreConfig, EnginePlan, Timing};
 use super::direct::DirectCheck;
 use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams, Threads};
@@ -10,7 +13,7 @@ use super::start::StartRange;
 use super::store::S3dlioStore;
 use super::trace::{load_trace, OpKind, TraceOptions};
 use super::virtual_driver::{run_stretch, run_virtual, SimMode};
-use super::{check_complete, EngineRun, Stretch};
+use super::{check_complete, ClientLimited, EngineRun, Stretch};
 use crate::constants::*;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, ValueEnum};
@@ -46,6 +49,11 @@ pub struct EngineReplayArgs {
     /// [default: 4]
     #[arg(long, value_name = "W")]
     pub writes_per_engine: Option<usize>,
+
+    /// Engine replay: writes per engine whose data is ready before they are due. It should cover a burst of writes; each takes
+    /// the memory of the largest object written [default: 64]
+    #[arg(long, value_name = "N")]
+    pub writes_ahead: Option<usize>,
 
     /// Engine replay timing: paced (loads follow each other as in the recording) or recorded
     /// (every operation at its recorded time) [default: paced]
@@ -116,6 +124,7 @@ impl EngineReplayArgs {
         [
             (self.reads_per_engine.is_some(), "--reads-per-engine"),
             (self.writes_per_engine.is_some(), "--writes-per-engine"),
+            (self.writes_ahead.is_some(), "--writes-ahead"),
             (self.engine_timing.is_some(), "--engine-timing"),
             (self.large_load_reads.is_some(), "--large-load-reads"),
             (self.slow_load_secs.is_some(), "--slow-load-secs"),
@@ -258,6 +267,10 @@ pub fn run(
     if reads == 0 || writes == 0 {
         bail!("--reads-per-engine and --writes-per-engine must be at least 1");
     }
+    let writes_ahead = args.writes_ahead.unwrap_or(DEFAULT_ENGINE_WRITES_AHEAD);
+    if writes_ahead == 0 {
+        bail!("--writes-ahead must be at least 1");
+    }
     let timing = match args.engine_timing.unwrap_or(TimingArg::Paced) {
         TimingArg::Paced => Timing::Paced,
         TimingArg::Recorded => Timing::Recorded,
@@ -267,6 +280,9 @@ pub fn run(
         (None, None) if !dry_run => bail!("engine replay needs --target (or --simulate)"),
         (Some(_), Some(_)) => {
             bail!("--simulate touches no storage: --target has no effect with it, leave it out")
+        }
+        (Some(_), None) if args.writes_ahead.is_some() => {
+            bail!("--simulate writes no data: --writes-ahead has no effect with it, leave it out")
         }
         _ => {}
     }
@@ -410,6 +426,7 @@ pub fn run(
         };
         (runs, ending)
     } else {
+        limit_generator_threads();
         let target = target.ok_or_else(|| anyhow!("engine replay needs --target"))?;
         let mut params = RealParams {
             trace: Arc::clone(&trace),
@@ -417,6 +434,7 @@ pub fn run(
             timing,
             reads,
             writes,
+            writes_ahead,
             stop_issuing_at: stop,
             stretch,
             target: target.clone(),
@@ -426,14 +444,31 @@ pub fn run(
         };
         let m = params.memory();
         println!(
-            "  memory: {} read buffers of {} bytes, at most {} write buffers of {} bytes, {:.2} GiB in all; {} threads prepare write data",
+            "  memory: {:.2} GiB: {} read buffers of {} bytes, {} write buffers of {} bytes (the data of {} writes ahead for each engine)",
+            (m.read_bytes() + m.write_bytes()) as f64 / (1u64 << 30) as f64,
             m.read_buffers,
             m.read_buffer_bytes,
             m.write_buffers,
             m.write_buffer_bytes,
-            (m.read_bytes() + m.write_bytes()) as f64 / (1u64 << 30) as f64,
-            m.prep_threads
+            writes_ahead
         );
+        if let Some(available) = free_memory() {
+            m.check_fits(available)?;
+        }
+        let writes_at = trace.rows.iter().filter(|r| r.kind == OpKind::Write);
+        let refill = refill_ns(
+            m.write_buffer_bytes,
+            n_engines as usize,
+            generator_threads(),
+        );
+        let needed = writes_needed_ahead(writes_at.map(|r| r.start), refill);
+        println!(
+            "  write data: {} threads for all engines; the bursts of this trace need about {needed} writes ahead",
+            generator_threads()
+        );
+        if needed > writes_ahead {
+            println!("  warning: --writes-ahead {writes_ahead} may be too few, and writes would then wait for their data");
+        }
         let threads = Threads::new(n_engines as usize, reads, writes);
         println!(
             "  threads: {} workers (one for each CPU and each read), at most {} for blocking work",
@@ -500,9 +535,10 @@ pub fn run(
     if let Some(e) = too_slow {
         return Err(e.into());
     }
-    match report.error {
-        Some(e) => bail!("{e}"),
-        None => Ok(()),
+    match (report.error, report.client_limited) {
+        (Some(e), _) => bail!("{e}"),
+        (None, Some(why)) => Err(ClientLimited(why).into()),
+        (None, None) => Ok(()),
     }
 }
 

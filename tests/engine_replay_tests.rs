@@ -77,6 +77,7 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         timing,
         reads: 4,
         writes: 4,
+        writes_ahead: 64,
         stop_issuing_at: None,
         stretch: None,
         target: target.to_string(),
@@ -466,7 +467,8 @@ fn many_engines_with_writes_at_the_same_moment() {
     let target = format!("file://{}", dir.path().join("data").display());
     let p = params(&t, &engines, &target, Timing::Paced);
     let m = p.memory();
-    assert_eq!((m.read_buffers, m.write_buffers), (12 * 4, 12 * (8 + 4)));
+    // The data of 64 writes ahead, but the trace has only 24.
+    assert_eq!((m.read_buffers, m.write_buffers), (12 * 4, 12 * (24 + 4)));
     let store: Arc<dyn EngineStore> = Arc::new(S3dlioStore::new());
     let out = runtime().block_on(run_real(p, store)).unwrap();
     assert_eq!(out.error, None);
@@ -931,6 +933,7 @@ fn options_without_effect_are_refused() {
     for (option, value) in [
         ("--reads-per-engine", "8"),
         ("--writes-per-engine", "8"),
+        ("--writes-ahead", "8"),
         ("--engine-timing", "recorded"),
         ("--start-from", "1m"),
         ("--warmup", "1s"),
@@ -952,6 +955,7 @@ fn options_without_effect_are_refused() {
         ("--config", settings.to_str().unwrap()),
         ("--remap", settings.to_str().unwrap()),
         ("--target", "file:///nowhere"),
+        ("--writes-ahead", "8"),
     ] {
         let (ok, text) = cli(&["--op-log", p, "--simulate", "recorded", option, value]);
         assert!(!ok && text.contains(option), "{option}: {text}");
@@ -1203,4 +1207,133 @@ fn the_command_measures_a_recorded_stretch_and_has_an_exit_status_for_too_slow()
         let (code, text) = status(&[&s[..], &args[..]].concat());
         assert!(code == 1 && text.contains(says), "{args:?}: {text}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Write data is there when a write is due
+// ---------------------------------------------------------------------------------------
+
+/// Two bursts of 64 writes of 4 MiB, 0.1 ms apart, half a second between the bursts. Nothing but the data can hold a write up:
+/// the store is in memory and as many writes may run as there are. Every write must find its data ready.
+#[test]
+fn no_write_of_a_burst_waits_for_its_data() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let names: Vec<String> = (0..128).map(|i| format!("o{i:03}")).collect();
+    let size = 4 << 20;
+    let rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let at = 20 * MS + (i as i64 / 64) * 500 * MS + i as i64 * MS / 10;
+            ("PUT", 0, n.as_str(), at, at + MS, size)
+        })
+        .collect();
+    write_trace(&path, &rows);
+    let t = trace(&path);
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+        delay_ns: 0,
+    }];
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.writes = 128;
+    let store: Arc<dyn EngineStore> = Arc::new(Forgets);
+    let out = runtime().block_on(run_real(p, store)).unwrap();
+    assert_eq!(out.error, None);
+    let waits: Vec<i64> = out.runs[0].ops.iter().map(|o| o.data_wait_ns).collect();
+    assert_eq!(waits.len(), 128);
+    let late = waits.iter().filter(|w| **w > 2 * MS).count();
+    assert_eq!(
+        late,
+        0,
+        "writes that waited more than 2 ms for their data: {late}, the longest {} ms",
+        waits.iter().max().unwrap() / MS
+    );
+}
+
+/// A store that takes everything at once and keeps nothing.
+struct Forgets;
+
+#[async_trait::async_trait]
+impl EngineStore for Forgets {
+    async fn read_into(&self, _: &str, _: &mut [u8]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn write(&self, _: &str, _: bytes::Bytes) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn size_of(&self, _: &str) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+    async fn names_in(&self, _: &str) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+/// One generator thread and one write ahead for a burst of 64: most writes wait, and the command says that this is no storage
+/// result, with an exit status of its own.
+#[test]
+fn a_client_that_is_too_slow_has_its_own_exit_status() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let names: Vec<String> = (0..64).map(|i| format!("o{i}")).collect();
+    let rows: Vec<_> = names
+        .iter()
+        .map(|n| ("PUT", 0, n.as_str(), 0, MS, 4 << 20))
+        .collect();
+    write_trace(&path, &rows);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+        .env("DGEN_THREADS", "1")
+        .args(["replay", "--op-log", path.to_str().unwrap()])
+        .args([
+            "--engines",
+            "1",
+            "--writes-ahead",
+            "1",
+            "--writes-per-engine",
+            "64",
+        ])
+        .args([
+            "--target",
+            &format!("file://{}", dir.path().join("data").display()),
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(4), "{text}");
+    assert!(text.contains("LIMITED BY THE CLIENT"), "{text}");
+    assert!(
+        text.contains("the bursts of this trace need about 64 writes ahead"),
+        "{text}"
+    );
+    assert!(
+        text.contains("warning: --writes-ahead 1 may be too few"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_replay_that_needs_more_memory_than_there_is_does_not_start() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    write_trace(&path, &[("PUT", 0, "huge", 0, MS, 1 << 46)]);
+    let data = dir.path().join("data");
+    let target = format!("file://{}", data.display());
+    let (ok, text) = cli(&[
+        "--op-log",
+        path.to_str().unwrap(),
+        "--target",
+        &target,
+        "--engines",
+        "1",
+    ]);
+    assert!(
+        !ok && text.contains("--writes-ahead") && text.contains("of memory are free"),
+        "{text}"
+    );
+    assert!(!data.exists(), "nothing was started");
 }

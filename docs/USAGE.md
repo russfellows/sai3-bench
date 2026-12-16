@@ -343,16 +343,24 @@ its number of reads and its time.
 
 Reads go into a reusable pool of page-aligned buffers through `ObjectStore::get_into` (the buffer is exactly the
 object's size from the trace; a different size is an error). If a store answers `Unsupported`, reads fall back to `get()` and
-a copy, and this is said once. Write data is prepared before the write is due by background threads, each buffer
-generated whole from its first byte with its own seed, and handed to `put()` without a copy.
+a copy, and this is said once. Write data is prepared before the write is due and handed to `put()` without a copy. Every
+buffer is generated whole and anew for every write, from its first byte and with its own seed: nothing of an earlier write is left in
+it, so storage that finds equal or similar data gains nothing.
+
+**Writes come in bursts.** An engine stores what it has computed in one go: dozens of writes within milliseconds. So the data of the next
+64 writes of each engine (`--writes-ahead`) is kept ready. All of it is there before the clock starts, and it is made again between the
+bursts by one pool of threads for all engines (half the CPUs; `DGEN_THREADS` overrides it), which serves the write that is due first. The command prints how
+many writes ahead the bursts of the trace need at this number of engines, and warns if `--writes-ahead` is lower.
 
 Memory is bounded, and grows with the number of engines so that no engine waits for a buffer that another one holds.
 Read buffers: engines x reads-per-engine, each as large as the largest object read (rounded up to a power of two), all
-allocated before the clock starts. Write buffers (being filled, waiting, or being written): at most engines x (8 +
-writes-per-engine), each as large as the largest object written; 8 writes per engine are prepared ahead. With objects of
-32 MiB and the default limits this is 512 MiB per engine. The command prints both at the start. Each buffer is filled by one
-thread; there are 4 such threads per engine, but never more than half the CPUs. If they cannot keep up, writes start late:
-the report shows this as "start delay writes, waiting for data", which is the fault of the client and not of the storage.
+allocated before the clock starts. Write buffers (being filled, ready, or being written): engines x (writes-ahead +
+writes-per-engine), each as large as the largest object written. With objects of 32 MiB and the default limits this is about
+2.3 GiB per engine. The command prints the total at the start, and refuses to start if it does not fit in the free memory.
+
+**Limited by the client.** If writes still wait for their data, the report says how many and how long ("data not ready"). If more than 1 % of the
+reads, writes or deletes start more than 2 ms after they could, and at least 10 of them, the report starts with `LIMITED BY THE CLIENT, NOT A STORAGE
+RESULT`, JSON has the reason in `client_limited`, and the exit status is 4.
 
 **Threads.** A read of a local store blocks the thread it runs on. The runtime therefore has one worker for each CPU plus
 one for each read that can be in flight (engines x reads-per-engine), and enough threads for all writes. The command prints both
