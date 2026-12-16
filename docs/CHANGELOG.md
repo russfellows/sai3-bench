@@ -21,6 +21,15 @@ All notable changes to sai3-bench are documented in this file.
   The object is the destination URI after `--target` or `--remap`. It holds in best-effort mode
   too. This is the default; `--no-object-order` turns it off (`--object-order`, added earlier on
   this branch and not in a release, is still accepted).
+- **`replay --config` takes the settings as the guide shows them, and rejects what it does not
+  know (#110).** The guide wrote the settings under `replay:`, but the program read them at the top
+  level and dropped everything else without a message, so a file written as documented was
+  accepted ("valid" with `--dry-run`) and every setting kept its default. Both forms are accepted
+  now; both in one file is an error. A key that is not a setting (a misspelling, for example) is an
+  error that names the key and lists the valid ones, in a real run and with `--dry-run`. The guide's
+  default for `max_concurrent` (16) is corrected to 1000, the `--config` help no longer points to a
+  document that does not exist, and the sample `tests/configs/replay_backpressure.yaml` that the
+  guide names is added. A test parses every settings example in the guide.
 - **Replay no longer stops silently after repeated mode switches, and an early end is an error
   (#109).** After more than `max_flaps_per_minute` switches in a minute the replay used to stop,
   skip the rest of the log and exit 0, so a script could not tell it from a complete replay (and

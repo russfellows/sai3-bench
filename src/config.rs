@@ -2154,6 +2154,7 @@ where
 ///   max_concurrent: 1000   # Maximum concurrent operations
 /// ```
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayConfig {
     /// Lag threshold before switching to best-effort mode
     /// When the gap between scheduled time and wall clock exceeds this,
@@ -2215,6 +2216,106 @@ impl Default for ReplayConfig {
             max_concurrent: crate::constants::DEFAULT_REPLAY_MAX_CONCURRENT,
             max_pending: crate::constants::DEFAULT_REPLAY_MAX_PENDING,
         }
+    }
+}
+
+/// The keys of the replay settings, in the order the guide lists them.
+pub const REPLAY_CONFIG_KEYS: [&str; 6] = [
+    "lag_threshold",
+    "recovery_threshold",
+    "max_flaps_per_minute",
+    "drain_timeout",
+    "max_concurrent",
+    "max_pending",
+];
+
+impl ReplayConfig {
+    /// Read the settings of `replay --config` from YAML text.
+    ///
+    /// The settings may be written under a `replay:` key (as the guide shows) or at the top
+    /// level; both in one file is an error, as is a key that is not a setting (a misspelling
+    /// would otherwise silently leave the default in place). Missing settings keep their
+    /// defaults and an empty file is all defaults.
+    pub fn from_yaml_str(text: &str) -> anyhow::Result<Self> {
+        use anyhow::{anyhow, bail};
+        use serde_yaml::{Mapping, Value};
+
+        let valid = REPLAY_CONFIG_KEYS.join(", ");
+        let value: Value = serde_yaml::from_str(text).map_err(|e| anyhow!("invalid YAML: {e}"))?;
+        let top = match value {
+            Value::Null => return Ok(Self::default()),
+            Value::Mapping(m) => m,
+            _ => bail!(
+                "the settings must be a YAML mapping of keys ({valid}), optionally under a `replay:` key"
+            ),
+        };
+
+        let key_name = |k: &Value, place: &str| -> anyhow::Result<String> {
+            k.as_str().map(str::to_owned).ok_or_else(|| {
+                anyhow!("{place}: every key must be a string, found {k:?}; valid keys: {valid}")
+            })
+        };
+
+        let mut top_level = Mapping::new();
+        let mut replay_section: Option<Value> = None;
+        for (k, v) in top {
+            let name = key_name(&k, "the settings file")?;
+            if name == "replay" {
+                replay_section = Some(v);
+            } else if REPLAY_CONFIG_KEYS.contains(&name.as_str()) {
+                top_level.insert(k, v);
+            } else {
+                bail!(
+                    "unknown key `{name}` in the replay settings; valid keys: {valid} (they may also be written under a `replay:` key)"
+                );
+            }
+        }
+
+        let settings = match replay_section {
+            None => top_level,
+            Some(section) => {
+                if !top_level.is_empty() {
+                    let names: Vec<&str> = top_level.keys().filter_map(Value::as_str).collect();
+                    bail!(
+                        "the settings are given both under `replay:` and at the top level ({}); use one of the two",
+                        names.join(", ")
+                    );
+                }
+                match section {
+                    Value::Null => Mapping::new(),
+                    Value::Mapping(m) => {
+                        for k in m.keys() {
+                            let name = key_name(k, "`replay:`")?;
+                            if !REPLAY_CONFIG_KEYS.contains(&name.as_str()) {
+                                bail!("unknown key `{name}` under `replay:`; valid keys: {valid}");
+                            }
+                        }
+                        m
+                    }
+                    _ => bail!("`replay:` must be a mapping of the settings ({valid})"),
+                }
+            }
+        };
+
+        serde_yaml::from_value(Value::Mapping(settings))
+            .map_err(|e| anyhow!("invalid replay settings: {e}"))
+    }
+
+    /// Read the settings of `replay --config` from a file; see [`Self::from_yaml_str`].
+    pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "Failed to read the replay settings file: {}",
+                path.display()
+            )
+        })?;
+        Self::from_yaml_str(&text).with_context(|| {
+            format!(
+                "Failed to parse the replay settings file: {}",
+                path.display()
+            )
+        })
     }
 }
 

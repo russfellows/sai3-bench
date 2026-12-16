@@ -1520,7 +1520,10 @@ When replaying operation logs, the system may not sustain the original I/O rate.
 
 ## Configuration
 
-Enable backpressure configuration via `--config`:
+Enable backpressure configuration via `--config`. The settings may be written under a
+`replay:` key (as below) or at the top level of the file; both in one file is an error, and so is
+a key that is not a setting (a misspelled setting would otherwise leave the default in place
+without a word). Every setting is optional.
 
 ```bash
 # With YAML config for backpressure settings
@@ -1622,13 +1625,31 @@ Validate your config before running:
   --dry-run
 
 # Output:
-# Dry-run mode - validating config...
-#   lag_threshold: 5s
-#   recovery_threshold: 1s
-#   max_flaps_per_minute: 3
-#   drain_timeout: 10s
-#   max_concurrent: 16
-# Replay config valid. 25000 operations would be replayed.
+# Dry-run mode: Validating replay op-log file...
+#   File: /data/oplogs/trace.tsv.zst
+#   Checking sort order (first 10,000 lines)...
+#   ✓ Op-log is sorted (10000 lines checked)
+#   Total operations: 25000
+#   Backpressure config: tests/configs/replay_backpressure.yaml
+#   ✓ Backpressure config is valid
+#       lag_threshold: 5s
+#       recovery_threshold: 1s
+#       max_flaps_per_minute: 3
+#       drain_timeout: 10s
+#       max_concurrent: 1000
+#       max_pending: 10000
+#
+# ✓ Dry-run validation complete
+```
+
+The values shown are the ones the replay will use. A settings file with a key that is not a
+setting is an error, with `--dry-run` as well as in a real run:
+
+```text
+Error: Failed to parse the replay settings file: replay.yaml
+
+Caused by:
+    unknown key `lag_treshold` under `replay:`; valid keys: lag_threshold, recovery_threshold, max_flaps_per_minute, drain_timeout, max_concurrent, max_pending
 ```
 
 # 11 Notes and Best Practices

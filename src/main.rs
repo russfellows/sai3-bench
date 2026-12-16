@@ -254,8 +254,10 @@ enum Commands {
         #[arg(long)]
         remap: Option<std::path::PathBuf>,
 
-        /// Backpressure configuration file (YAML) for controlling lag thresholds and flap detection
-        /// See docs/REPLAY_BACKPRESSURE.md for configuration options
+        /// Replay settings file (YAML): lag_threshold, recovery_threshold, max_flaps_per_minute,
+        /// drain_timeout, max_concurrent, max_pending. Write them at the top level or under a
+        /// `replay:` key (not both); other keys are an error.
+        /// See docs/USAGE.md, section "10 Replay Backpressure"
         #[arg(long)]
         config: Option<std::path::PathBuf>,
 
@@ -263,7 +265,9 @@ enum Commands {
         #[arg(long, default_value_t = 1.0)]
         speed: f64,
 
-        /// Continue on errors instead of stopping
+        /// Continue on errors instead of stopping. Failed operations are counted and the
+        /// command still exits non-zero after the summary; rows the replay does not support
+        /// are skipped, reported, and leave the exit status 0
         #[arg(long)]
         continue_on_error: bool,
 
@@ -3542,18 +3546,7 @@ fn replay_cmd(
                     bp_config_path.display()
                 );
             }
-            let file = std::fs::File::open(bp_config_path).with_context(|| {
-                format!(
-                    "Failed to open backpressure config: {}",
-                    bp_config_path.display()
-                )
-            })?;
-            let bp_config: ReplayConfig = serde_yaml::from_reader(file).with_context(|| {
-                format!(
-                    "Failed to parse backpressure config: {}",
-                    bp_config_path.display()
-                )
-            })?;
+            let bp_config = ReplayConfig::from_path(bp_config_path)?;
             println!("  ✓ Backpressure config is valid");
             println!("      lag_threshold: {:?}", bp_config.lag_threshold);
             println!(
@@ -3566,6 +3559,7 @@ fn replay_cmd(
             );
             println!("      drain_timeout: {:?}", bp_config.drain_timeout);
             println!("      max_concurrent: {}", bp_config.max_concurrent);
+            println!("      max_pending: {}", bp_config.max_pending);
         }
 
         println!("\n✓ Dry-run validation complete");
@@ -3584,18 +3578,7 @@ fn replay_cmd(
             "Loading backpressure configuration from: {}",
             bp_config_path.display()
         );
-        let file = std::fs::File::open(bp_config_path).with_context(|| {
-            format!(
-                "Failed to open backpressure config: {}",
-                bp_config_path.display()
-            )
-        })?;
-        let bp_config: ReplayConfig = serde_yaml::from_reader(file).with_context(|| {
-            format!(
-                "Failed to parse backpressure config: {}",
-                bp_config_path.display()
-            )
-        })?;
+        let bp_config = ReplayConfig::from_path(bp_config_path)?;
         info!(
             "Loaded backpressure config: lag_threshold={:?}, recovery_threshold={:?}, max_flaps={}",
             bp_config.lag_threshold, bp_config.recovery_threshold, bp_config.max_flaps_per_minute
