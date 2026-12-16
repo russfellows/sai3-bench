@@ -9,6 +9,22 @@ All notable changes to sai3-bench are documented in this file.
 
 ## [Unreleased]
 
+### Behaviour changes: read these before upgrading
+
+- **`replay --continue-on-error` exits non-zero if any operation failed.** It used to exit 0. The summary is still
+  printed first. Rows that replay does not support are skipped and reported as before, and do not change the exit
+  status. Scripts that rely on 0 will notice. (#109)
+- **`replay` exits non-zero if it ends before the end of the log**, and says how many operations were not attempted. (#109)
+- **`max_concurrent` now limits only operations in progress.** It used to count also operations that were still waiting
+  for their time. How far replay reads ahead has its own setting, `max_pending` (default 10000). (#97)
+- **`replay` keeps dependent operations in order by default.** `--no-object-order` turns this off. (#108)
+- **Best-effort mode no longer changes when operations start.** It is a status in the report. An operation never starts
+  before its recorded time, and a late one starts at once, in every mode. (#109)
+- **Unknown keys in the file of `replay --config` are an error.** They used to be ignored. (#110)
+- **`sort` names its output `NAME.sorted.tsv.zst`** also when the input is not compressed. It was `NAME.sorted.zst`, which
+  no command could read. `sort --in-place` keeps an uncompressed `.tsv` uncompressed, and refuses files that are not TSV. (#91)
+- **Distributed runs with stages start at once.** `--start-delay` has no effect on them. (#102)
+
 ### Changed
 
 - **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
@@ -78,8 +94,13 @@ All notable changes to sai3-bench are documented in this file.
   scheduled time (or for an operation they follow) no longer use up a place; before, one far-off
   operation could hold up the reader. How far the reader runs ahead is a separate memory bound,
   `max_pending` (default 10000, `DEFAULT_REPLAY_MAX_PENDING`).
-- `--remap` rules are now evaluated by one engine for the whole replay (it was a new engine for
-  every operation, which reset the state of `round_robin` and `sticky_key` each time).
+- **`--remap` with `round_robin` uses every target (#100).** Every operation had a new remap engine, so all went to the first
+  target. One engine now serves the whole replay, in the order of the log. Regex rules are compiled once, and an invalid one
+  is an error before the first operation.
+- **The time to generate write data no longer passes for slow storage.** Replay generated the data of a write after it had
+  measured its lag, so a large write looked slow by that time. The data is now generated up to a second before the write is
+  scheduled, in up to 1 GiB of memory. A write that does not fit generates its data when it is its turn, and that time
+  shows as lag.
 
 ### Distributed runs
 
