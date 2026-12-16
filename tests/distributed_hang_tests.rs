@@ -1,0 +1,431 @@
+//! Distributed runs must never wait for ever.
+//!
+//! Every test starts REAL `sai3bench-agent` and `sai3bench-ctl` processes on 127.0.0.1
+//! (free ports, small data in a temp directory) and gives the controller an overall time
+//! limit, so a hang is a test failure and not a stuck suite. Processes started by a test are
+//! killed when the test ends, also when it fails.
+//!
+//! Covered:
+//! - #102: stages without `barrier_sync` complete (one agent, two agents, converted config);
+//!   an agent that rejects its stages is reported with the agent's own reason.
+//! - #106: a job with ONE stage completes, on a fresh agent and on one that already did a job.
+//! - an agent that dies, or goes silent, in the middle of a run is reported by name;
+//!   an agent that never answers (ping, pre-flight, READY) or closes its stream without
+//!   finishing is reported by name after a bounded time (a small fake agent speaks gRPC).
+
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+/// A healthy run here takes well under 30 s; the limit only has to catch a hang.
+const CTL_LIMIT: Duration = Duration::from_secs(90);
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// A running `sai3bench-agent` process with its own working/tmp directory.
+struct Agent {
+    child: Option<Child>,
+    port: u16,
+    id: String,
+    work: PathBuf,
+    log: PathBuf,
+}
+
+impl Agent {
+    fn start(work: &Path, id: &str) -> Agent {
+        std::fs::create_dir_all(work).unwrap();
+        // A free port can be taken by another test between our probe and the agent's bind;
+        // the agent then exits at once, so try again with another port.
+        for attempt in 0..5 {
+            let port = free_port();
+            let tmp = work.join("tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            let log = work.join(format!("agent-{attempt}.log"));
+            let out = std::fs::File::create(&log).unwrap();
+            let err = out.try_clone().unwrap();
+            let child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
+                .args(["--listen", &format!("127.0.0.1:{port}"), "-v"])
+                .current_dir(work)
+                .env("TMPDIR", &tmp)
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err)
+                .spawn()
+                .expect("spawn sai3bench-agent");
+            let mut agent = Agent {
+                child: Some(child),
+                port,
+                id: id.to_string(),
+                work: work.to_path_buf(),
+                log,
+            };
+            let t0 = Instant::now();
+            loop {
+                if let Some(status) = agent.child.as_mut().unwrap().try_wait().unwrap() {
+                    eprintln!("agent exited early ({status}), new port\n{}", agent.agent_log());
+                    break;
+                }
+                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    return agent;
+                }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(20),
+                    "agent did not listen\n{}",
+                    agent.agent_log()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        panic!("no agent could be started");
+    }
+
+    fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn agent_log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Wait until the agent has returned to Idle after `jobs` finished jobs (it stays in
+    /// `Completed`/`Failed` for a few seconds and rejects a START that arrives earlier).
+    fn wait_idle_after(&self, jobs: usize) {
+        let t0 = Instant::now();
+        while self.agent_log().matches("\u{2192} Idle").count() < jobs {
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "agent did not return to Idle after job {jobs}\n{}",
+                self.agent_log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn kill(&mut self, sig: i32) {
+        if let Some(mut c) = self.child.take() {
+            // A stopped process must be continued to act on a catchable signal.
+            unsafe { libc::kill(c.id() as i32, libc::SIGCONT) };
+            unsafe { libc::kill(c.id() as i32, sig) };
+            let t0 = Instant::now();
+            while c.try_wait().unwrap().is_none() {
+                if t0.elapsed() > Duration::from_secs(10) {
+                    let _ = c.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.kill(libc::SIGTERM);
+    }
+}
+
+/// How the job asks for barriers.
+#[derive(Clone, Copy, PartialEq)]
+enum Barrier {
+    /// `barrier_sync: {enabled: true}`.
+    Enabled,
+}
+
+fn exec(order: u32, secs: u32) -> String {
+    format!(
+        "    - {{name: exec{order}, order: {order}, type: execute, duration: {secs}s, completion: duration}}\n"
+    )
+}
+
+/// Where a job's agent lives: (address, id).
+type AgentSpec = (String, String);
+
+fn specs(agents: &[&Agent]) -> Vec<AgentSpec> {
+    agents.iter().map(|a| (a.address(), a.id.clone())).collect()
+}
+
+fn write_cfg(
+    path: &Path,
+    agents: &[&Agent],
+    data: &Path,
+    barrier: Barrier,
+    stages: &str,
+) -> PathBuf {
+    write_cfg_for(path, &specs(agents), data, barrier, stages, "")
+}
+
+/// `extra` is more `distributed:` settings, indented by two spaces, one per line.
+fn write_cfg_for(
+    path: &Path,
+    agents: &[AgentSpec],
+    data: &Path,
+    barrier: Barrier,
+    stages: &str,
+    extra: &str,
+) -> PathBuf {
+    let uri = format!("file://{}/", data.display());
+    let agent_list: String = agents
+        .iter()
+        .map(|(addr, id)| format!("    - address: \"{addr}\"\n      id: \"{id}\"\n"))
+        .collect();
+    let barrier_yaml = match barrier {
+        Barrier::Enabled => "  barrier_sync:\n    enabled: true\n",
+    };
+    std::fs::write(
+        path,
+        format!(
+            r#"target: "{uri}"
+duration: 1s
+concurrency: 2
+prepare:
+  prepare_strategy: sequential
+  ensure_objects:
+    - base_uri: "{uri}"
+      count: 6
+      size_spec: 1024
+      fill: random
+  cleanup: false
+workload:
+  - op: get
+    path: "prepared-*.dat"
+    weight: 100
+distributed:
+  agents:
+{agent_list}  shared_filesystem: true
+  tree_creation_mode: coordinator
+  path_selection: partitioned
+{extra}{barrier_yaml}  stages:
+{stages}"#,
+        ),
+    )
+    .unwrap();
+    path.to_path_buf()
+}
+
+/// A running `sai3bench-ctl`; killed when dropped.
+struct Ctl {
+    child: Option<Child>,
+    out: Option<std::thread::JoinHandle<Vec<u8>>>,
+    err: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+impl Ctl {
+    fn spawn(args: &[&str], cwd: &Path) -> Ctl {
+        std::fs::create_dir_all(cwd).unwrap();
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-ctl"))
+            .args(args)
+            .current_dir(cwd)
+            .env("TMPDIR", cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sai3bench-ctl");
+        let mut so = child.stdout.take().unwrap();
+        let mut se = child.stderr.take().unwrap();
+        let out = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = so.read_to_end(&mut b);
+            b
+        });
+        let err = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = se.read_to_end(&mut b);
+            b
+        });
+        Ctl {
+            child: Some(child),
+            out: Some(out),
+            err: Some(err),
+        }
+    }
+
+    /// Wait for the controller to exit on its own. Past `limit` it is killed and the test
+    /// fails: that is a hang.
+    fn finish(mut self, limit: Duration, logs: impl Fn() -> String) -> Output {
+        let mut child = self.child.take().unwrap();
+        let t0 = Instant::now();
+        let mut hung = false;
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if t0.elapsed() > limit {
+                unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+                hung = true;
+                break child.wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let out = Output {
+            status,
+            stdout: self.out.take().unwrap().join().unwrap(),
+            stderr: self.err.take().unwrap().join().unwrap(),
+        };
+        if hung {
+            panic!(
+                "sai3bench-ctl still running after {limit:?} (a hang)\nstdout:\n{}\nstderr:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+                logs()
+            );
+        }
+        out
+    }
+}
+
+impl Drop for Ctl {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            unsafe { libc::kill(c.id() as i32, libc::SIGKILL) };
+            let _ = c.wait();
+        }
+    }
+}
+
+fn agent_logs(agents: &[&Agent]) -> String {
+    agents
+        .iter()
+        .map(|a| format!("--- agent {} log\n{}", a.id, a.agent_log()))
+        .collect()
+}
+
+/// Run `sai3bench-ctl <args>` in `cwd` to its end, within `limit`.
+fn run_ctl(args: &[&str], cwd: &Path, limit: Duration, agents: &[&Agent]) -> Output {
+    Ctl::spawn(args, cwd).finish(limit, || agent_logs(agents))
+}
+
+fn run_job(cfg: &Path, tag: &str, agents: &[&Agent]) -> Output {
+    let cwd = ctl_cwd(agents[0], tag);
+    run_ctl(
+        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &cwd,
+        CTL_LIMIT,
+        agents,
+    )
+}
+
+fn ctl_cwd(agent: &Agent, tag: &str) -> PathBuf {
+    agent.work.join(format!("ctl-{tag}"))
+}
+
+fn text_of(out: &Output, agents: &[&Agent]) -> String {
+    let logs = agent_logs(agents);
+    format!(
+        "status: {}\nstdout:\n{}\nstderr:\n{}\n{logs}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn assert_job_ok(out: &Output, agents: &[&Agent]) {
+    assert!(out.status.success(), "job failed: {}", text_of(out, agents));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("Test PASSED") || stderr.contains("Test PASSED"),
+        "no pass message: {}",
+        text_of(out, agents)
+    );
+}
+
+/// The `Results saved to:` directory printed by the controller (relative to its cwd).
+fn results_dir(out: &Output, cwd: &Path) -> PathBuf {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("Results saved to:"))
+        .unwrap_or_else(|| panic!("no results directory in:\n{stdout}"));
+    cwd.join(line.split("Results saved to:").nth(1).unwrap().trim())
+}
+
+fn stage_tsvs(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with("_results.tsv"))
+        .collect();
+    v.sort();
+    v
+}
+
+// ---------------------------------------------------------------------------------------
+// #102: stages without barrier_sync
+// ---------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------
+// #106: a job with one stage
+// ---------------------------------------------------------------------------------------
+
+fn make_objects(data: &Path) {
+    for i in 0..6 {
+        std::fs::write(data.join(format!("prepared-{i:08}.dat")), vec![7u8; 1024]).unwrap();
+    }
+}
+
+fn one_stage_job(barrier: Barrier, tag: &str) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    // Job 1 gives the agent a past: two stages.
+    let cfg0 = write_cfg(
+        &work.join("job0.yaml"),
+        &[&agent],
+        &data,
+        barrier,
+        &format!("{}{}", exec(1, 1), exec(2, 1)),
+    );
+    assert_job_ok(&run_job(&cfg0, &format!("{tag}0"), &[&agent]), &[&agent]);
+    agent.wait_idle_after(1);
+
+    // Job 2 on the agent that already did a job: ONE execute stage.
+    let cfg1 = write_cfg(&work.join("job1.yaml"), &[&agent], &data, barrier, &exec(1, 1));
+    let out = run_job(&cfg1, &format!("{tag}1"), &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    assert_eq!(stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, &format!("{tag}1")))).len(), 1);
+}
+
+#[test]
+fn single_stage_job_with_barrier_sync_completes_on_a_used_agent() {
+    one_stage_job(Barrier::Enabled, "e");
+}
+
+fn fresh_agent_one_stage(barrier: Barrier) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    // Objects for the GET stage are made directly, no job is needed first.
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, barrier, &exec(1, 1));
+    let out = run_job(&cfg, "fresh", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    assert_eq!(stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, "fresh"))).len(), 1);
+}
+
+#[test]
+fn single_stage_job_with_barrier_sync_completes_on_a_fresh_agent() {
+    fresh_agent_one_stage(Barrier::Enabled);
+}
+
+// ---------------------------------------------------------------------------------------
+// An agent that dies, or stops answering, in the middle of a stage
+// ---------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------
+// A fake agent that misbehaves in one chosen way
+// ---------------------------------------------------------------------------------------

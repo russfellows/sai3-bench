@@ -824,6 +824,8 @@ distributed:
 
 **Output**: Each stage produces numbered TSV file (`01_preflight_results.tsv`, `02_prepare_results.tsv`, etc.) preserving execution order in analysis tools.
 
+A job may have any number of stages, including a single one (for example only an `execute` stage on data that already exists); the controller reports it as soon as that stage is done.
+
 For complete stage orchestration documentation including hybrid stages, custom commands, and default stage behavior, see **[CONFIG_SYNTAX.md § YAML-Driven Stage Orchestration](CONFIG_SYNTAX.md#yaml-driven-stage-orchestration)**.
 
 ## Barrier Synchronization (v0.8.25+)

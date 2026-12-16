@@ -72,6 +72,14 @@ All notable changes to sai3-bench are documented in this file.
 - `--remap` rules are now evaluated by one engine for the whole replay (it was a new engine for
   every operation, which reset the state of `round_robin` and `sticky_key` each time).
 
+### Distributed runs
+
+- **#106: a job with a single stage completes.** The agent's stats writer no longer waits to observe a
+  particular agent state; it starts when the job is accepted and always sends the final report. READY is now
+  sent when the config is accepted, not when the first stage ends, so a long first stage no longer runs into
+  the controller's startup timeout. A job whose last stage is not an execute stage (prepare only, cleanup only)
+  is reported as completed.
+
 ## [0.9.0] - 2026-10-20
 
 ### Changed

@@ -37,6 +37,40 @@ use pb::iobench::{
     ValidationResult, WorkloadPhase, WorkloadSummary,
 };
 
+/// `LiveStats` that tells the controller why this agent cannot go on (status 3, ERROR).
+fn error_stats(agent_id: &str, message: String) -> LiveStats {
+    LiveStats {
+        agent_id: agent_id.to_string(),
+        status: 3, // ERROR
+        error_message: message,
+        ..Default::default()
+    }
+}
+
+/// `LiveStats` that tells the controller the agent accepted the job (status 1, READY).
+fn ready_stats(agent_id: &str) -> LiveStats {
+    LiveStats {
+        agent_id: agent_id.to_string(),
+        status: 1, // READY
+        agent_timestamp_ns: get_agent_timestamp_ns(),
+        ..Default::default()
+    }
+}
+
+/// Refuse a job: log the reason, remember it and tell the controller. Used for every reason
+/// to stop before the first stage, so the controller always learns the agent's own words
+/// (and does not have to wait for its startup timeout).
+async fn reject_job(
+    state: &AgentState,
+    tx_stats: &tokio::sync::mpsc::Sender<LiveStats>,
+    agent_id: &str,
+    reason: String,
+) {
+    error!("Control reader: rejecting job: {}", reason);
+    state.set_error(reason.clone()).await;
+    let _ = tx_stats.send(error_stats(agent_id, reason)).await;
+}
+
 /// Helper function to get current timestamp with optional simulated clock skew.
 ///
 /// For testing clock synchronization with local agents, set SAI3_AGENT_CLOCK_SKEW_MS
@@ -1962,6 +1996,13 @@ impl Agent for AgentSvc {
         let (tx_prepare, mut rx_prepare) =
             tokio::sync::mpsc::channel::<sai3_bench::workload::PrepareMetrics>(1);
 
+        // The control reader hands the job's tracker to the stats writer once it has accepted
+        // the job (dropping the sender tells the writer that no job was accepted).
+        let (tx_start, rx_start) = tokio::sync::oneshot::channel::<
+            Arc<sai3_bench::live_stats::LiveStatsTracker>,
+        >();
+        let mut tx_start = Some(tx_start);
+
         // Clone state for use in tasks
         let agent_state = self.state.clone();
         let agent_op_log_path = self.state.agent_op_log_path.clone();
@@ -1973,208 +2014,33 @@ impl Agent for AgentSvc {
             let agent_state = agent_state.clone();
 
             tokio::spawn(async move {
-                let mut sequence: i64 = 0;
+                // READY is sequence 0 (sent by the control reader when it accepts the job).
+                let mut sequence: i64 = 1;
 
-                // Wait for START command validation to complete
-                // v0.8.29: Accept AtStage with ready_for_next: true as READY signal (replaces deprecated PrepareReady)
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    let state = agent_state.get_state().await;
-                    let is_validated = match &state {
-                        WorkloadState::AtStage { ready_for_next, .. } => *ready_for_next,
-                        _ => false,
-                    };
-                    if is_validated {
-                        break;
-                    } else if state == WorkloadState::Failed || state == WorkloadState::Idle {
-                        // Validation failed or agent reset - exit early
+                // Wait until the control reader has accepted a job and hands over this job's
+                // tracker. The wait ends when the controller goes away or when the control
+                // reader ends without accepting a job (it has then reported the reason to the
+                // controller itself, and drops `tx_start`). It never depends on the agent
+                // being seen in a particular state, so it cannot miss a fast stage.
+                let tracker = tokio::select! {
+                    started = rx_start => match started {
+                        Ok(tracker) => tracker,
+                        Err(_) => {
+                            debug!("Stats writer: no job was accepted on this stream, exiting");
+                            return;
+                        }
+                    },
+                    _ = tx_stats.closed() => {
+                        debug!("Stats writer: stream closed before a job was accepted, exiting");
                         return;
                     }
-                }
+                };
 
                 // Get agent_id from state (stored during validation)
                 let agent_id = agent_state
                     .get_agent_id()
                     .await
                     .unwrap_or_else(|| "unknown".to_string());
-
-                // Send READY status with agent timestamp for clock synchronization
-                // v0.8.61: Agent is at validation barrier (stage_index: 0) waiting for START
-                // CRITICAL: Must send at_barrier=true AND barrier_name to trigger controller release
-                let agent_timestamp_ns = get_agent_timestamp_ns();
-                let ready_msg = LiveStats {
-                    agent_id: agent_id.clone(),
-                    timestamp_s: 0.0,
-                    get_ops: 0,
-                    get_bytes: 0,
-                    get_mean_us: 0.0,
-                    get_p50_us: 0.0,
-                    get_p90_us: 0.0,
-                    get_p95_us: 0.0,
-                    get_p99_us: 0.0,
-                    put_ops: 0,
-                    put_bytes: 0,
-                    put_mean_us: 0.0,
-                    put_p50_us: 0.0,
-                    put_p90_us: 0.0,
-                    put_p95_us: 0.0,
-                    put_p99_us: 0.0,
-                    meta_ops: 0,
-                    meta_mean_us: 0.0,
-                    meta_p50_us: 0.0,
-                    meta_p90_us: 0.0,
-                    meta_p99_us: 0.0,
-                    elapsed_s: 0.0,
-                    completed: false,
-                    final_summary: None,
-                    status: 1, // READY
-                    error_message: String::new(),
-                    in_prepare_phase: false,
-                    prepare_objects_created: 0,
-                    prepare_objects_total: 0,
-                    prepare_summary: None,
-                    cpu_user_percent: 0.0,
-                    cpu_system_percent: 0.0,
-                    cpu_iowait_percent: 0.0,
-                    cpu_total_percent: 0.0,
-                    agent_timestamp_ns,
-                    sequence,
-                    // v0.8.9: Stage tracking (not in any stage yet)
-                    current_stage: 0,
-                    stage_name: String::new(),
-                    stage_progress_current: 0,
-                    stage_progress_total: 0,
-                    stage_elapsed_s: 0.0,
-                    // v0.8.14: Concurrency (not known yet - will be sent with RUNNING messages)
-                    concurrency: 0,
-                    // v0.8.61: Barrier coordination - NUMERIC index ONLY (NO strings!)
-                    // barrier_sequence is the stage index (0, 1, 2...) - controller uses this as barrier ID
-                    // barrier_name is LEGACY field - leave EMPTY, not used for coordination
-                    at_barrier: true,
-                    barrier_name: String::new(), // EMPTY - not used, only barrier_sequence matters
-                    barrier_sequence: 0,         // Stage index 0 = validation stage
-                    stage_summary: None,
-                };
-                sequence += 1;
-
-                if tx_stats.send(ready_msg).await.is_err() {
-                    error!("Stats writer: Failed to send READY message (controller disconnected?)");
-                    return;
-                }
-                info!(
-                    "Stats writer: Sent READY message with timestamp {} ns",
-                    agent_timestamp_ns
-                );
-
-                // v0.8.61: Keep sending periodic READY messages with at_barrier=true
-                // This allows the controller's barrier manager (created after startup loop)
-                // to detect the barrier and send RELEASE_BARRIER
-                const MAX_WAIT_SECS: u32 = 60; // Timeout after 60 seconds
-                let mut wait_count: u32 = 0;
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                    wait_count += 1;
-
-                    // Re-send READY with at_barrier every second so controller can detect barrier
-                    let periodic_ready = LiveStats {
-                        agent_id: agent_id.clone(),
-                        timestamp_s: wait_count as f64,
-                        get_ops: 0,
-                        get_bytes: 0,
-                        get_mean_us: 0.0,
-                        get_p50_us: 0.0,
-                        get_p90_us: 0.0,
-                        get_p95_us: 0.0,
-                        get_p99_us: 0.0,
-                        put_ops: 0,
-                        put_bytes: 0,
-                        put_mean_us: 0.0,
-                        put_p50_us: 0.0,
-                        put_p90_us: 0.0,
-                        put_p95_us: 0.0,
-                        put_p99_us: 0.0,
-                        meta_ops: 0,
-                        meta_mean_us: 0.0,
-                        meta_p50_us: 0.0,
-                        meta_p90_us: 0.0,
-                        meta_p99_us: 0.0,
-                        elapsed_s: wait_count as f64,
-                        completed: false,
-                        final_summary: None,
-                        status: 1, // READY
-                        error_message: String::new(),
-                        in_prepare_phase: false,
-                        prepare_objects_created: 0,
-                        prepare_objects_total: 0,
-                        prepare_summary: None,
-                        cpu_user_percent: 0.0,
-                        cpu_system_percent: 0.0,
-                        cpu_iowait_percent: 0.0,
-                        cpu_total_percent: 0.0,
-                        agent_timestamp_ns: get_agent_timestamp_ns(),
-                        sequence,
-                        current_stage: 0,
-                        stage_name: String::new(),
-                        stage_progress_current: 0,
-                        stage_progress_total: 0,
-                        stage_elapsed_s: 0.0,
-                        concurrency: 0,
-                        at_barrier: true, // Keep signaling barrier
-                        barrier_name: String::new(),
-                        barrier_sequence: 0, // Stage index 0
-                        stage_summary: None,
-                    };
-                    sequence += 1;
-
-                    if tx_stats.send(periodic_ready).await.is_err() {
-                        error!("Stats writer: Failed to send periodic READY (controller disconnected?)");
-                        return;
-                    }
-
-                    let state = agent_state.get_state().await;
-                    // v0.8.29: AtStage with ready_for_next: false means actively executing
-                    // AtStage { ready_for_next: true } means waiting at barrier, not yet running
-                    let is_running = matches!(
-                        &state,
-                        WorkloadState::AtStage {
-                            ready_for_next: false,
-                            ..
-                        }
-                    );
-                    if is_running {
-                        info!("Stats writer: Workload started (state: {:?}), beginning stats transmission", state);
-                        break;
-                    } else if state == WorkloadState::Failed
-                        || state == WorkloadState::Idle
-                        || state == WorkloadState::Aborting
-                    {
-                        // Workload cancelled or failed before starting
-                        info!(
-                            "Stats writer: Workload cancelled or failed, exiting (state: {:?})",
-                            state
-                        );
-                        return;
-                    } else if wait_count >= MAX_WAIT_SECS {
-                        error!("Stats writer: Timeout waiting for workload to start ({} seconds). Current state: {:?}",
-                               MAX_WAIT_SECS, state);
-                        return;
-                    } else if wait_count.is_multiple_of(10) {
-                        // Log every 10 seconds while waiting
-                        warn!(
-                            "Stats writer: Still waiting for workload to start ({}s, state: {:?})",
-                            wait_count, state
-                        );
-                    }
-                }
-
-                // Get LiveStatsTracker from state (set during workload spawn)
-                let tracker = match agent_state.get_tracker().await {
-                    Some(t) => t,
-                    None => {
-                        error!("Stats writer: No LiveStatsTracker found in state");
-                        return;
-                    }
-                };
 
                 // Initialize CPU monitor
                 let mut cpu_monitor = CpuMonitor::new();
@@ -2760,12 +2626,7 @@ impl Agent for AgentSvc {
                                             let mut config: sai3_bench::config::Config = match serde_yaml::from_str(&config_yaml) {
                                                 Ok(c) => c,
                                                 Err(e) => {
-                                                    error!("Control reader: Invalid YAML config: {}", e);
-                                                    agent_state_reader.set_error(format!("Invalid YAML: {}", e)).await;
-                                                    let _ = agent_state_reader.transition_to(WorkloadState::Failed, "invalid config").await;
-
-                                                    // Send ERROR via stats writer (it will pick up the error from state)
-                                                    let _ = tx_done.send(Err(format!("Invalid YAML config: {}", e))).await;
+                                                    reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!("Invalid YAML config: {}", e)).await;
                                                     return;
                                                 }
                                             };
@@ -2787,19 +2648,13 @@ impl Agent for AgentSvc {
                                             config.apply_gcs_defaults();
 
                                             if let Err(e) = config.apply_agent_prefix(&agent_id, &path_prefix, shared_storage) {
-                                                error!("Control reader: Failed to apply agent prefix: {}", e);
-                                                agent_state_reader.set_error(format!("Failed to apply path prefix: {}", e)).await;
-                                                let _ = agent_state_reader.transition_to(WorkloadState::Failed, "prefix application failed").await;
-                                                let _ = tx_done.send(Err(format!("Failed to apply path prefix: {}", e))).await;
+                                                reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!("Failed to apply path prefix: {}", e)).await;
                                                 return;
                                             }
 
                                             // Validate config
                                             if let Err(e) = validate_workload_config(&config).await {
-                                                error!("Control reader: Config validation failed: {}", e);
-                                                agent_state_reader.set_error(format!("Config validation failed: {}", e)).await;
-                                                let _ = agent_state_reader.transition_to(WorkloadState::Failed, "validation failed").await;
-                                                let _ = tx_done.send(Err(format!("Config validation failed: {}", e))).await;
+                                                reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!("Config validation failed: {}", e)).await;
                                                 return;
                                             }
 
@@ -2829,10 +2684,7 @@ impl Agent for AgentSvc {
                                                         }
                                                     }
                                                     Err(e) => {
-                                                        error!("Control reader: Failed to parse stages: {}", e);
-                                                        agent_state_reader.set_error(format!("Stage parsing failed: {}", e)).await;
-                                                        let _ = agent_state_reader.transition_to(WorkloadState::Failed, "stage parsing failed").await;
-                                                        let _ = tx_done.send(Err(format!("Stage parsing failed: {}", e))).await;
+                                                        reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!("Failed to parse stages: {}", e)).await;
                                                         return;
                                                     }
                                                 }
@@ -2855,40 +2707,8 @@ impl Agent for AgentSvc {
                                                 let op_log_path = staged_op_log_path(op_log_base, &agent_id);
                                                 info!("Control reader: starting/continuing op-log session: {}", op_log_path.display());
                                                 if let Err(e) = sai3_bench::oplog_session::begin(&op_log_path) {
-                                                    error!("Control reader: op-log session rejected: {:#}", e);
-                                                    let reason = format!("Op-log rejected: {:#}", e);
-                                                    agent_state_reader.set_error(reason.clone()).await;
-                                                    // Nothing has run yet (the agent is still Idle and the stats
-                                                    // writer has already exited), so tell the controller directly.
-                                                    let error_msg = LiveStats {
-                                                        agent_id: agent_id.clone(),
-                                                        timestamp_s: 0.0,
-                                                        get_ops: 0, get_bytes: 0, get_mean_us: 0.0, get_p50_us: 0.0, get_p90_us: 0.0, get_p95_us: 0.0, get_p99_us: 0.0,
-                                                        put_ops: 0, put_bytes: 0, put_mean_us: 0.0, put_p50_us: 0.0, put_p90_us: 0.0, put_p95_us: 0.0, put_p99_us: 0.0,
-                                                        meta_ops: 0, meta_mean_us: 0.0, meta_p50_us: 0.0, meta_p90_us: 0.0, meta_p99_us: 0.0,
-                                                        elapsed_s: 0.0,
-                                                        completed: false,
-                                                        final_summary: None,
-                                                        status: 3,  // ERROR
-                                                        error_message: reason,
-                                                        in_prepare_phase: false,
-                                                        prepare_objects_created: 0,
-                                                        prepare_objects_total: 0,
-                                                        prepare_summary: None,
-                                                        cpu_user_percent: 0.0,
-                                                        cpu_system_percent: 0.0,
-                                                        cpu_iowait_percent: 0.0,
-                                                        cpu_total_percent: 0.0,
-                                                        agent_timestamp_ns: 0,
-                                                        sequence: 0,
-                                                        current_stage: 0, stage_name: String::new(), stage_progress_current: 0, stage_progress_total: 0, stage_elapsed_s: 0.0,
-                                                        concurrency: 0,
-                                                        at_barrier: false,
-                                                        barrier_name: String::new(),
-                                                        barrier_sequence: 0,
-                                                        stage_summary: None,
-                                                    };
-                                                    let _ = tx_stats_for_control.send(error_msg).await;
+                                                    // Nothing has run yet, so tell the controller directly.
+                                                    reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!("Op-log rejected: {:#}", e)).await;
                                                     return;
                                                 }
                                             }
@@ -2905,8 +2725,7 @@ impl Agent for AgentSvc {
                                                 ready_for_next: false,  // Executing NOW
                                             };
                                             if let Err(e) = agent_state_reader.transition_to(executing_state, "starting preflight (stage 0)").await {
-                                                error!("Control reader: Failed to transition to executing state: {}", e);
-                                                let _ = tx_done.send(Err(format!("State transition failed: {}", e))).await;
+                                                reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!("State transition failed: {}", e)).await;
                                                 return;
                                             }
 
@@ -2920,12 +2739,22 @@ impl Agent for AgentSvc {
                                                 config.concurrency as u32
                                             ));
 
-                                            // Store tracker in state for stats writer
+                                            // Store tracker in state (used by status queries and RESET)
                                             agent_state_reader.set_tracker(tracker.clone()).await;
 
                                             agent_state_reader.set_op_log_path(
                                                 final_op_log_path.as_ref().map(|p| p.display().to_string())
                                             ).await;
+
+                                            // The job is accepted: tell the controller (READY) BEFORE any stage
+                                            // can report anything, then hand the tracker to the stats writer.
+                                            if tx_stats_for_control.send(ready_stats(&agent_id)).await.is_err() {
+                                                warn!("Control reader: controller went away before READY could be sent");
+                                                return;
+                                            }
+                                            if let Some(tx_start) = tx_start.take() {
+                                                let _ = tx_start.send(tracker.clone());
+                                            }
 
                                             // Spawn workload execution task
                                             let mut config_exec = config.clone();
@@ -2974,8 +2803,9 @@ impl Agent for AgentSvc {
 
                                         } else {
                                             // Unexpected state or duplicate START
-                                            error!("Control reader: Rejecting START - agent in {:?} state (expected Idle or Ready)", current_state);
-                                            let _ = tx_done.send(Err(format!("Agent in unexpected state: {:?}", current_state))).await;
+                                            let agent_id = control_msg.agent_id.clone();
+                                            reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!(
+                                                "Agent is busy (state {:?}): an earlier job is still running on it.", current_state)).await;
                                             return;
                                         }
                                     }
