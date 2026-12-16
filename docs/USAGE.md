@@ -951,6 +951,25 @@ distributed:
   grpc_keepalive_interval: 120  # Avoid spurious disconnects
 ```
 
+### Distributed runs: what is waited for
+
+Nothing in a distributed run waits for ever. Each wait ends with an error that names the agent and what
+was awaited, and `sai3bench-ctl` exits non-zero. The limits are on **silence or on a missing step, never on
+the length of the work**: a stage of any length is fine while its agent keeps reporting (about once a second).
+
+| Waiting for | Limit | Setting |
+|---|---|---|
+| Agent answers ping | 5 s | constant `CONTROLLER_PING_TIMEOUT_SECS` |
+| Agent answers pre-flight validation; accepts the job stream; sends READY | `agent_ready_timeout` (120 s) | `distributed.agent_ready_timeout` |
+| All agents READY or ERROR | the larger of 30 s + 5 s per agent and `agent_ready_timeout` + 10 s | constants `CONTROLLER_STARTUP_*` |
+| An accepted agent that stops reporting | 600 s of silence | constant `CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS` |
+| An agent that closes its stream without finishing | at once | - |
+| Dead connection (either side) | keepalive PING interval + timeout (30 s + 10 s) | `distributed.grpc_keepalive_*` (agent: `AGENT_GRPC_KEEPALIVE_*`) |
+| Agent at a stage barrier waiting for the release | `agent_barrier_timeout` (120 s) x 6 tries | stage `barrier:` settings |
+
+An agent refuses a job that arrives while another job is running on it, and says so. A finished job does not
+block the next one.
+
 For complete timeout documentation including best practices, timeout hierarchy, and troubleshooting, see **[CONFIG_SYNTAX.md § Timeout Configuration](CONFIG_SYNTAX.md#timeout-configuration)**.
 
 # 2 Data Generation Methods

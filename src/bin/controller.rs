@@ -200,14 +200,6 @@ impl AgentTracker {
         )
     }
 
-    /// Check if agent is active (should be sending updates)
-    fn is_active(&self) -> bool {
-        matches!(
-            self.state,
-            ControllerAgentState::Preparing | ControllerAgentState::Running
-        )
-    }
-
     /// Get time since last message (for timeout detection)
     fn time_since_last_seen(&self) -> std::time::Duration {
         self.last_seen.elapsed()
@@ -1392,6 +1384,62 @@ async fn controller_autotune(
     Ok(())
 }
 
+/// Look for agents that have been silent for too long.
+///
+/// Every agent that has been accepted and has not finished reports about once a second, also
+/// while it waits at a barrier (agents still starting up are covered by the startup wait).
+/// Silence for `dead_secs` means the agent is gone or stuck: it is marked Disconnected and the
+/// reason (naming the agent and its last stage) is returned so that the run can be stopped.
+/// Returns whether an agent was marked Disconnected, and the reason.
+fn check_agent_silence(
+    agent_trackers: &mut HashMap<String, AgentTracker>,
+    warn_secs: f64,
+    dead_secs: f64,
+) -> (bool, Option<String>) {
+    let mut any_disconnected = false;
+    let mut reason = None;
+    for tracker in agent_trackers.values_mut() {
+        if tracker.is_terminal() {
+            continue; // Completed or Failed: nothing more is expected
+        }
+        if !matches!(
+            tracker.state,
+            ControllerAgentState::Ready
+                | ControllerAgentState::Preparing
+                | ControllerAgentState::Running
+                | ControllerAgentState::Cleaning
+        ) {
+            continue;
+        }
+
+        let elapsed = tracker.time_since_last_seen().as_secs_f64();
+        if elapsed >= dead_secs {
+            let last_stage = tracker
+                .latest_stats
+                .as_ref()
+                .map(|l| l.stage_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "(none yet)".to_string());
+            let message = format!(
+                "Agent {} sent no update for {:.0}s (limit {:.0}s, last stage '{}'); it is gone or stuck",
+                tracker.agent_id, elapsed, dead_secs, last_stage
+            );
+            error!("❌ {}", message);
+            tracker.error_message = Some(message.clone());
+            let _ = tracker.transition_to(ControllerAgentState::Disconnected, "silence timeout");
+            // Disconnected agents never count as completed.
+            any_disconnected = true;
+            reason = Some(message);
+        } else if elapsed >= warn_secs {
+            warn!(
+                "⚠️  Agent {} delayed: no updates for {:.1}s",
+                tracker.agent_id, elapsed
+            );
+        }
+    }
+    (any_disconnected, reason)
+}
+
 /// `LiveStats` that the controller makes up when an agent cannot be reached or ends its
 /// stream without finishing: the main loop then reports `message` for this agent.
 fn agent_failure_stats(agent_id: &str, message: String) -> LiveStats {
@@ -2050,6 +2098,7 @@ async fn wait_for_shutdown_signal() -> &'static str {
 async fn run_preflight_validation(
     agent_clients: &mut [(String, AgentClient<Channel>)],
     config_yaml: &str,
+    limit: Duration,
 ) -> Result<()> {
     info!(
         "Running pre-flight validation on {} agents",
@@ -2069,7 +2118,19 @@ async fn run_preflight_validation(
             agent_id: agent_id.clone(),
         };
 
-        match client.pre_flight_validation(request).await {
+        // An agent that never answers must not stall the run: `limit` is the configured
+        // `distributed.agent_ready_timeout` (validation of a huge listing can be slow).
+        let answer = tokio::time::timeout(limit, client.pre_flight_validation(request))
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(format!(
+                    "agent {} did not answer the pre-flight validation within {}s \
+                     (distributed.agent_ready_timeout)",
+                    agent_id,
+                    limit.as_secs()
+                )))
+            });
+        match answer {
             Ok(response) => {
                 let result = response.into_inner();
 
@@ -3000,6 +3061,14 @@ async fn run_distributed_workload(
     // v0.8.7: Calculate num_agents once outside the loop (avoid borrowing agent_addrs in async tasks)
     let num_agents = agent_addrs.len() as u32;
 
+    // v0.8.51: Extract ready_timeout from config before spawning tasks
+    // (also the limit for the pre-flight validation and for opening the stream to an agent)
+    let agent_ready_timeout_secs = config
+        .distributed
+        .as_ref()
+        .map(|d| d.agent_ready_timeout)
+        .unwrap_or(120);
+
     // v0.8.23: PRE-FLIGHT VALIDATION - Connect to all agents and validate before spawning streams
     info!(
         "Connecting to {} agents for pre-flight validation",
@@ -3051,7 +3120,18 @@ async fn run_distributed_workload(
         println!("\n🔌 Agent Version Check");
         println!("━━━━━━━━━━━━━━━━━━━━━━");
         for (agent_id, client) in agent_clients.iter_mut() {
-            match client.ping(Empty {}).await {
+            let ping = tokio::time::timeout(
+                Duration::from_secs(sai3_bench::constants::CONTROLLER_PING_TIMEOUT_SECS),
+                client.ping(Empty {}),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(format!(
+                    "no answer within {}s",
+                    sai3_bench::constants::CONTROLLER_PING_TIMEOUT_SECS
+                )))
+            });
+            match ping {
                 Ok(resp) => {
                     let agent_ver = resp.into_inner().version;
                     if agent_ver == controller_version {
@@ -3067,8 +3147,9 @@ async fn run_distributed_workload(
                 Err(e) => {
                     println!("  ❌ {} — ping failed: {}", agent_id, e);
                     bail!(
-                        "Cannot reach agent {} — is sai3bench-agent running?",
-                        agent_id
+                        "Cannot reach agent {} — is sai3bench-agent running? (ping failed: {})",
+                        agent_id,
+                        e
                     );
                 }
             }
@@ -3121,7 +3202,12 @@ async fn run_distributed_workload(
     }
 
     // Run pre-flight validation on all connected agents
-    run_preflight_validation(&mut agent_clients, &config_yaml).await?;
+    run_preflight_validation(
+        &mut agent_clients,
+        &config_yaml,
+        Duration::from_secs(agent_ready_timeout_secs),
+    )
+    .await?;
 
     info!("Pre-flight validation passed - proceeding with workload execution");
 
@@ -3185,13 +3271,6 @@ async fn run_distributed_workload(
         info!("  Single-node mode: {} threads", config.concurrency);
     }
     info!("=================================");
-
-    // v0.8.51: Extract ready_timeout from config before spawning tasks
-    let agent_ready_timeout_secs = config
-        .distributed
-        .as_ref()
-        .map(|d| d.agent_ready_timeout)
-        .unwrap_or(120);
 
     // v0.8.61: Check if using YAML-driven stages (determines whether to send Phase 2 START)
     let using_yaml_stages = config
@@ -3315,11 +3394,20 @@ async fn run_distributed_workload(
             let (tx_control, rx_control) = tokio::sync::mpsc::channel::<ControlMessage>(32);
             let control_stream = ReceiverStream::new(rx_control);
 
-            let mut stream = client
-                .execute_workload(control_stream)
-                .await
-                .with_context(|| format!("execute_workload on agent {}", addr))?
-                .into_inner();
+            let mut stream = tokio::time::timeout(
+                tokio::time::Duration::from_secs(agent_ready_timeout_secs),
+                client.execute_workload(control_stream),
+            )
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "agent {} did not accept the workload stream within {}s (distributed.agent_ready_timeout)",
+                    addr,
+                    agent_ready_timeout_secs
+                )
+            })?
+            .with_context(|| format!("execute_workload on agent {}", addr))?
+            .into_inner();
 
             debug!("Agent {} bidirectional stream opened", addr);
 
@@ -3386,7 +3474,10 @@ async fn run_distributed_workload(
                     }
                     Ok(Ok(None)) => {
                         // Stream ended unexpectedly
-                        return Err(anyhow!("Agent {} stream ended before READY", agent_id));
+                        return Err(anyhow!(
+                            "Agent {} closed its stream before it answered READY",
+                            agent_id
+                        ));
                     }
                     Ok(Err(e)) => {
                         // gRPC error
@@ -3450,6 +3541,9 @@ async fn run_distributed_workload(
 
             // v0.7.6: Forward messages immediately as they arrive (don't wait for stream completion)
             let mut stats_count = 0;
+            // The agent has said its last word (completed, failed or aborted), or the
+            // controller has said goodbye: only then may the stream end without an error.
+            let mut stream_may_end = false;
             let tx_control_for_loop = tx_control.clone(); // v0.8.26: Clone for use in loop
             let stream_result: Result<(), anyhow::Error> = async {
                 loop {
@@ -3462,6 +3556,9 @@ async fn run_distributed_workload(
                                     debug!("Agent {} sent stats update #{}: {} ops, {} bytes", addr, stats_count,
                                            stats_result.get_ops + stats_result.put_ops + stats_result.meta_ops,
                                            stats_result.get_bytes + stats_result.put_bytes);
+                                    if stats_result.completed || stats_result.status == 3 || stats_result.status == 4 || stats_result.status == 5 {
+                                        stream_may_end = true;
+                                    }
                                     // BUG FIX v0.8.3: unbounded_channel uses send() not send().await
                                     if let Err(e) = tx.send(stats_result) {
                                         error!("Failed to forward stats from agent {}: {}", addr, e);
@@ -3469,7 +3566,13 @@ async fn run_distributed_workload(
                                     }
                                 }
                                 Ok(None) => {
-                                    // Stream ended normally
+                                    if !stream_may_end {
+                                        // The agent closed the stream without saying it was done:
+                                        // nothing more will ever come from it.
+                                        return Err(anyhow::anyhow!(
+                                            "the agent closed its stream before it reported completion"
+                                        ));
+                                    }
                                     debug!("Agent {} stream ended normally", addr);
                                     break;
                                 }
@@ -3496,6 +3599,7 @@ async fn run_distributed_workload(
                                         // The agent will close the stream, and we should exit gracefully
                                         if control_msg.command == pb::iobench::control_message::Command::Goodbye as i32 {
                                             debug!("Agent {} received GOODBYE - exiting stream loop", agent_id_for_task);
+                                            stream_may_end = true;
                                             break;
                                         }
                                     }
@@ -3627,7 +3731,11 @@ async fn run_distributed_workload(
     eprintln!("⏳ Waiting for agents to validate configuration...");
     // v0.7.11: Robust startup with retries - scale timeout with agent count
     // Give agents multiple chances to respond (30s base + 5s per agent)
-    let startup_timeout_secs = 30 + (agent_addrs.len() as u64 * 5);
+    // The per-agent `agent_ready_timeout` (which names the slow agent) must be able to end the
+    // wait before this overall limit does, so the limit is never below it.
+    let startup_timeout_secs = (sai3_bench::constants::CONTROLLER_STARTUP_BASE_SECS
+        + (agent_addrs.len() as u64 * sai3_bench::constants::CONTROLLER_STARTUP_PER_AGENT_SECS))
+        .max(agent_ready_timeout_secs + sai3_bench::constants::CONTROLLER_STARTUP_MARGIN_SECS);
     let startup_timeout = tokio::time::Duration::from_secs(startup_timeout_secs);
     let startup_deadline = tokio::time::Instant::now() + startup_timeout;
 
@@ -3941,7 +4049,7 @@ async fn run_distributed_workload(
     //   - Warn after 60s (agents should send updates every 0.5s normally)
     //   - Mark disconnected after 10 minutes (truly dead, not just slow)
     let timeout_warn_secs = 60.0; // Warn after 1 minute (yellow flag)
-    let timeout_dead_secs = 600.0; // Mark dead after 10 minutes (red flag)
+    let timeout_dead_secs = sai3_bench::constants::CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS as f64; // red flag: the run is stopped
 
     // v0.7.5: Collect final summaries for persistence (extracted from completed LiveStats messages)
     let mut agent_summaries: Vec<WorkloadSummary> = Vec::new();
@@ -4026,41 +4134,18 @@ async fn run_distributed_workload(
     // Reset controller perf-log elapsed timing at workload start (after countdown)
     perf_log_tracker.reset_for_stage();
 
+    // Set when the run cannot go on (an agent is gone for good): handled after the loop.
+    let mut fatal_agent_failure: Option<String> = None;
     // Messages the startup wait set aside are handled before anything new.
     let mut pending_stats = startup_backlog;
 
     // Process live stats stream
     loop {
         // v0.7.13: Check for stalled agents (timeout detection) using agent_trackers
-        let mut any_disconnected = false;
-        for tracker in agent_trackers.values_mut() {
-            if tracker.is_terminal() {
-                continue; // Skip terminal states (Completed, Failed, Disconnected)
-            }
-
-            if !tracker.is_active() {
-                continue; // Skip non-active states (not Preparing/Running)
-            }
-
-            let elapsed = tracker.time_since_last_seen().as_secs_f64();
-            if elapsed >= timeout_dead_secs {
-                if tracker.state != ControllerAgentState::Disconnected {
-                    error!(
-                        "❌ Agent {} STALLED (no updates for {:.1}s) - marking as DISCONNECTED",
-                        tracker.agent_id, elapsed
-                    );
-                    let _ = tracker.transition_to(ControllerAgentState::Disconnected, "timeout");
-                    // BUG FIX v0.8.3: Do NOT mark as completed - disconnected != completed!
-                    // Previous code called mark_completed() here, causing early exit when all agents timed out
-                    // Now: disconnected agents don't count toward all_completed() check
-                    any_disconnected = true;
-                }
-            } else if elapsed >= timeout_warn_secs {
-                warn!(
-                    "⚠️  Agent {} delayed: no updates for {:.1}s",
-                    tracker.agent_id, elapsed
-                );
-            }
+        let (any_disconnected, silent_agent) =
+            check_agent_silence(&mut agent_trackers, timeout_warn_secs, timeout_dead_secs);
+        if silent_agent.is_some() {
+            fatal_agent_failure = silent_agent;
         }
 
         // Update progress bar if we detected any disconnections
@@ -4074,6 +4159,10 @@ async fn run_distributed_workload(
                 aggregator.aggregate().format_progress(),
                 dead_count
             ));
+        }
+
+        if fatal_agent_failure.is_some() {
+            break;
         }
 
         tokio::select! {
@@ -4595,8 +4684,21 @@ async fn run_distributed_workload(
                         }
                     }
                     None => {
-                        // Channel closed - all agent streams finished
-                        warn!("Stats channel closed unexpectedly - all agent streams ended");
+                        // Channel closed - all agent streams finished. That is only right
+                        // when every agent has finished; otherwise some agent is missing.
+                        let unfinished: Vec<String> = agent_trackers
+                            .values()
+                            .filter(|t| t.state != ControllerAgentState::Completed)
+                            .map(|t| format!("{} ({:?})", t.agent_id, t.state))
+                            .collect();
+                        if !unfinished.is_empty() {
+                            fatal_agent_failure = Some(format!(
+                                "All agent streams ended but these agents never reported completion: {}",
+                                unfinished.join(", ")
+                            ));
+                        } else {
+                            warn!("Stats channel closed unexpectedly - all agent streams ended");
+                        }
                         break;
                     }
                 }
@@ -4756,6 +4858,33 @@ async fn run_distributed_workload(
                 anyhow::bail!("Interrupted by {}", sig);
             }
         }
+    }
+
+    // An agent is gone for good (silent for too long, or every stream ended without it
+    // finishing): keep what was measured, stop the other agents and exit with the reason.
+    if let Some(reason) = fatal_agent_failure {
+        progress_bar.finish_with_message(format!("❌ {}", reason));
+        let partial_stats = aggregator.aggregate();
+        if let Err(e) = results_dir.finalize(partial_stats.elapsed_s) {
+            error!("Failed to finalize results directory: {}", e);
+        }
+        let status_summary = check_test_status(&agent_trackers, &agent_summaries);
+        if let Err(e) = write_test_status(&results_dir, &status_summary) {
+            error!("Failed to write STATUS.txt: {}", e);
+        }
+        if let Err(e) = print_test_status(&status_summary, &mut results_dir) {
+            error!("Failed to print test status: {}", e);
+        }
+        eprintln!("Partial results saved to: {}", results_dir.path().display());
+        abort_all_agents(
+            agent_addrs,
+            &mut agent_trackers,
+            insecure,
+            agent_ca,
+            agent_domain,
+        )
+        .await;
+        anyhow::bail!("{}", reason);
     }
 
     // v0.8.29: Send GOODBYE to all agents before disconnecting
@@ -6738,7 +6867,63 @@ async fn validate_workload_config(config: &sai3_bench::config::Config) -> Result
 // v0.8.22: Unit tests for per-agent multi_endpoint override
 #[cfg(test)]
 mod tests {
+    use super::*;
     use sai3_bench::config::Config;
+
+    fn tracker_silent_for(id: &str, state: ControllerAgentState, secs: u64) -> AgentTracker {
+        let mut t = AgentTracker::new(id.to_string());
+        t.state = state;
+        t.last_seen = Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("clock far enough from its origin");
+        t
+    }
+
+    /// An agent that was accepted and has said nothing for longer than the limit is reported
+    /// by name, whatever it was doing (also while waiting at a barrier, state Running).
+    #[test]
+    fn silent_agent_is_named_and_marked_disconnected() {
+        for state in [
+            ControllerAgentState::Ready,
+            ControllerAgentState::Preparing,
+            ControllerAgentState::Running,
+            ControllerAgentState::Cleaning,
+        ] {
+            let mut trackers = HashMap::new();
+            trackers.insert("a1".to_string(), tracker_silent_for("a1", state, 700));
+            trackers.insert(
+                "a2".to_string(),
+                tracker_silent_for("a2", ControllerAgentState::Running, 1),
+            );
+            let (any, reason) = check_agent_silence(&mut trackers, 60.0, 600.0);
+            assert!(any, "{state:?}");
+            let reason = reason.expect("a reason");
+            assert!(reason.contains("Agent a1") && !reason.contains("a2"), "{reason}");
+            assert_eq!(trackers["a1"].state, ControllerAgentState::Disconnected);
+            assert_eq!(trackers["a2"].state, ControllerAgentState::Running);
+        }
+    }
+
+    /// The limit is on silence, not on the length of the work: an agent that keeps reporting
+    /// is never cut off, however long its stage has been running; finished agents are never silent.
+    #[test]
+    fn reporting_or_finished_agents_are_never_reported_silent() {
+        let mut trackers = HashMap::new();
+        trackers.insert(
+            "busy".to_string(),
+            tracker_silent_for("busy", ControllerAgentState::Running, 30),
+        );
+        trackers.insert(
+            "done".to_string(),
+            tracker_silent_for("done", ControllerAgentState::Completed, 100_000),
+        );
+        trackers.insert(
+            "failed".to_string(),
+            tracker_silent_for("failed", ControllerAgentState::Failed, 100_000),
+        );
+        let (any, reason) = check_agent_silence(&mut trackers, 60.0, 600.0);
+        assert!(!any && reason.is_none());
+    }
 
     /// Test that per-agent multi_endpoint override correctly replaces global config
     #[test]

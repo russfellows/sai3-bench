@@ -93,6 +93,10 @@ impl Agent {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    fn pid(&self) -> i32 {
+        self.child.as_ref().unwrap().id() as i32
+    }
+
     /// Wait until the agent has returned to Idle after `jobs` finished jobs (it stays in
     /// `Completed`/`Failed` for a few seconds and rejects a START that arrives earlier).
     fn wait_idle_after(&self, jobs: usize) {
@@ -572,9 +576,340 @@ fn single_prepare_stage_job_completes() {
 // An agent that dies, or stops answering, in the middle of a stage
 // ---------------------------------------------------------------------------------------
 
+/// Start a long execute stage and wait until the agent is running it.
+fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().to_path_buf();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        &exec(1, 120),
+        extra,
+    );
+    let ctl = Ctl::spawn(
+        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &ctl_cwd(&agent, "long"),
+    );
+    let t0 = Instant::now();
+    while !agent.agent_log().contains("Executing EXECUTE stage") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "stage did not start\n{}",
+            agent.agent_log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (tmp, agent, ctl)
+}
+
+fn assert_failed_naming_agent(out: &Output, agent: &Agent, t0: Instant, limit: Duration) {
+    let text = text_of(out, &[agent]);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&agent.id)
+            || String::from_utf8_lossy(&out.stdout).contains(&format!("{}:", agent.id))
+            || String::from_utf8_lossy(&out.stdout).contains(&format!("Agent {}", agent.id)),
+        "the message must name the agent:\n{text}"
+    );
+    assert!(t0.elapsed() < limit, "took {:?}:\n{text}", t0.elapsed());
+}
+
+#[test]
+fn agent_killed_in_the_middle_of_a_stage_is_reported() {
+    let (_tmp, mut agent, ctl) = start_long_stage("");
+    let t0 = Instant::now();
+    agent.kill(libc::SIGKILL);
+    let out = ctl.finish(Duration::from_secs(60), || agent_logs(&[&agent]));
+    assert_failed_naming_agent(&out, &agent, t0, Duration::from_secs(40));
+}
+
+/// A stopped process keeps its TCP connection but answers nothing, not even HTTP/2 PINGs:
+/// the gRPC keepalive (here 2 s + 2 s) ends the wait and the controller names the agent.
+#[test]
+fn agent_that_stops_answering_in_the_middle_of_a_stage_is_reported() {
+    let (_tmp, agent, ctl) =
+        start_long_stage("  grpc_keepalive_interval: 2\n  grpc_keepalive_timeout: 2\n");
+    let t0 = Instant::now();
+    unsafe { libc::kill(agent.pid(), libc::SIGSTOP) };
+    let out = ctl.finish(Duration::from_secs(60), || agent_logs(&[&agent]));
+    unsafe { libc::kill(agent.pid(), libc::SIGCONT) };
+    assert_failed_naming_agent(&out, &agent, t0, Duration::from_secs(45));
+}
+
 // ---------------------------------------------------------------------------------------
 // A fake agent that misbehaves in one chosen way
 // ---------------------------------------------------------------------------------------
+
+mod fake_agent {
+    use sai3_bench::pb::iobench::agent_server::{Agent as AgentRpc, AgentServer};
+    use sai3_bench::pb::iobench::*;
+    use std::pin::Pin;
+    use tokio_stream::{Stream, StreamExt};
+    use tonic::{Request, Response, Status};
+
+    #[derive(Clone, Copy)]
+    pub enum Behaviour {
+        /// `Ping` is never answered (the TCP connection is accepted).
+        PingNeverAnswered,
+        /// Pre-flight validation never answers.
+        PreflightNeverAnswers,
+        /// The workload stream opens but READY never comes.
+        NoReady,
+        /// READY, then the stream is closed without the agent having finished.
+        ReadyThenClose,
+    }
+
+    type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
+
+    struct Fake(Behaviour);
+
+    fn ready() -> LiveStats {
+        LiveStats {
+            agent_id: "agent-1".into(),
+            status: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tonic::async_trait]
+    impl AgentRpc for Fake {
+        async fn ping(&self, _: Request<Empty>) -> Result<Response<PingReply>, Status> {
+            if matches!(self.0, Behaviour::PingNeverAnswered) {
+                std::future::pending::<()>().await;
+            }
+            Ok(Response::new(PingReply {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }))
+        }
+        async fn run_get(&self, _: Request<RunGetRequest>) -> Result<Response<OpSummary>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn run_put(&self, _: Request<RunPutRequest>) -> Result<Response<OpSummary>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn run_workload(
+            &self,
+            _: Request<RunWorkloadRequest>,
+        ) -> Result<Response<WorkloadSummary>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        type RunWorkloadWithLiveStatsStream = Out;
+        async fn run_workload_with_live_stats(
+            &self,
+            _: Request<RunWorkloadRequest>,
+        ) -> Result<Response<Out>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn abort_workload(&self, _: Request<Empty>) -> Result<Response<Empty>, Status> {
+            Ok(Response::new(Empty {}))
+        }
+        type ExecuteWorkloadStream = Out;
+        async fn execute_workload(
+            &self,
+            _: Request<tonic::Streaming<ControlMessage>>,
+        ) -> Result<Response<Out>, Status> {
+            let out: Out = match self.0 {
+                Behaviour::ReadyThenClose => Box::pin(
+                    tokio_stream::iter(vec![Ok(ready())]).chain(
+                        tokio_stream::once(())
+                            .then(|_| tokio::time::sleep(std::time::Duration::from_secs(1)))
+                            .filter_map(|_| None::<Result<LiveStats, Status>>),
+                    ),
+                ),
+                _ => Box::pin(tokio_stream::pending::<Result<LiveStats, Status>>()),
+            };
+            Ok(Response::new(out))
+        }
+        async fn pre_flight_validation(
+            &self,
+            _: Request<PreFlightRequest>,
+        ) -> Result<Response<PreFlightResponse>, Status> {
+            if matches!(self.0, Behaviour::PreflightNeverAnswers) {
+                std::future::pending::<()>().await;
+            }
+            Ok(Response::new(PreFlightResponse {
+                passed: true,
+                ..Default::default()
+            }))
+        }
+        async fn report_barrier_ready(
+            &self,
+            _: Request<BarrierRequest>,
+        ) -> Result<Response<BarrierResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn query_agent_status(
+            &self,
+            _: Request<AgentQueryRequest>,
+        ) -> Result<Response<AgentQueryResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+    }
+
+    /// Runs until dropped. The port is known before this returns (the socket is bound once).
+    pub struct FakeAgent {
+        pub port: u16,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeAgent {
+        pub fn start(behaviour: Behaviour) -> FakeAgent {
+            let (tx_port, rx_port) = std::sync::mpsc::channel();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    tx_port.send(listener.local_addr().unwrap().port()).unwrap();
+                    let incoming = tonic::transport::server::TcpIncoming::from(listener);
+                    let _ = tonic::transport::Server::builder()
+                        .add_service(AgentServer::new(Fake(behaviour)))
+                        .serve_with_incoming_shutdown(incoming, async {
+                            let _ = stopped.await;
+                        })
+                        .await;
+                });
+                rt.shutdown_background();
+            });
+            FakeAgent {
+                port: rx_port.recv().unwrap(),
+                stop: Some(stop),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeAgent {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+/// Run a job against a fake agent; returns the output and how long the controller took.
+fn run_against_fake(
+    behaviour: fake_agent::Behaviour,
+    extra: &str,
+    limit: Duration,
+) -> (Output, Duration) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let fake = fake_agent::FakeAgent::start(behaviour);
+    let spec = vec![(format!("127.0.0.1:{}", fake.port), "agent-1".to_string())];
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &spec,
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        extra,
+    );
+    let t0 = Instant::now();
+    let out = run_ctl(
+        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &work.join("ctl"),
+        limit,
+        &[],
+    );
+    (out, t0.elapsed())
+}
+
+fn all_text(out: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A TCP peer that accepts the connection and then never says anything: the controller must
+/// give up on the ping after its short limit, although gRPC keepalive is set to an hour.
+#[test]
+fn agent_that_never_answers_ping_is_reported() {
+    let (out, took) = run_against_fake(
+        fake_agent::Behaviour::PingNeverAnswered,
+        "  grpc_keepalive_interval: 3600\n  grpc_keepalive_timeout: 3600\n",
+        Duration::from_secs(60),
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        text.contains("agent-1") && text.contains("ping"),
+        "must name the agent and the ping:\n{text}"
+    );
+    assert!(took < Duration::from_secs(30), "took {took:?}:\n{text}");
+}
+
+#[test]
+fn agent_that_never_answers_preflight_is_reported() {
+    let (out, took) = run_against_fake(
+        fake_agent::Behaviour::PreflightNeverAnswers,
+        "  agent_ready_timeout: 3\n  grpc_keepalive_interval: 3600\n  grpc_keepalive_timeout: 3600\n",
+        Duration::from_secs(60),
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        text.contains("agent-1") && text.contains("pre-flight") && text.contains("3s"),
+        "must name the agent, the step and the limit:\n{text}"
+    );
+    assert!(took < Duration::from_secs(30), "took {took:?}:\n{text}");
+}
+
+#[test]
+fn agent_that_never_sends_ready_is_reported() {
+    let (out, took) = run_against_fake(
+        fake_agent::Behaviour::NoReady,
+        "  agent_ready_timeout: 3\n",
+        Duration::from_secs(90),
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        text.contains("agent-1") && text.contains("did not send READY within 3s"),
+        "must name the agent and what was awaited:\n{text}"
+    );
+    assert!(
+        !text.contains("no response"),
+        "the reason is known, it is not 'no response':\n{text}"
+    );
+    assert!(took < Duration::from_secs(30), "took {took:?}:\n{text}");
+}
+
+#[test]
+fn agent_that_closes_its_stream_without_finishing_is_reported() {
+    let (out, took) = run_against_fake(
+        fake_agent::Behaviour::ReadyThenClose,
+        "",
+        Duration::from_secs(90),
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        text.contains("agent-1") && text.contains("closed its stream"),
+        "must name the agent and what happened:\n{text}"
+    );
+    assert!(took < Duration::from_secs(45), "took {took:?}:\n{text}");
+}
 
 /// Two jobs back to back on one agent: the second must not be refused because the agent is
 /// still finishing the first (#107).

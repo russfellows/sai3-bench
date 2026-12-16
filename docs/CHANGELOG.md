@@ -92,6 +92,13 @@ All notable changes to sai3-bench are documented in this file.
   10 s "start countdown" before its first barrier release when the job uses stages (the countdown only
   matters for the legacy format); a 2 s job takes about 10 s less than before. `--start-delay` has no effect on
   stage runs.
+- **No endless waits.** New limits (see `docs/USAGE.md`, "Distributed runs: what is waited for"): the ping
+  (5 s), the pre-flight validation and the opening of the workload stream (`distributed.agent_ready_timeout`),
+  an agent that closes its stream without finishing, and an accepted agent that stays silent for 600 s
+  (`CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS`) are each reported by agent id and what was awaited, with a
+  non-zero exit. The startup wait is never shorter than `agent_ready_timeout`. The agent now sends HTTP/2
+  keepalive PINGs on an open job stream (30 s / 10 s) so a vanished controller is noticed. A long healthy
+  stage is never cut off: the limits are on silence or on a missing step.
 - **Controller vs the legacy "prepare barrier" wait:** with stages, the controller no longer stops reading
   stats for up to `agent_barrier_timeout` when it sees the prepare stage end, which could fail a healthy run.
 

@@ -309,6 +309,34 @@ pub const CONTROLLER_NO_STATS_PING_THRESHOLD_SECS: u64 = 10;
 /// If no stats received for this long (after PING retries), mark agent as failed
 pub const CONTROLLER_AGENT_HANG_TIMEOUT_SECS: u64 = 60;
 
+/// Controller: longest an accepted, running agent may stay silent (seconds).
+/// A running agent reports about every second, also while it waits at a barrier. Silence this
+/// long means the agent is gone or stuck, and the run is stopped with an error naming the agent.
+/// The limit is on SILENCE, not on the length of a stage: a stage of any length is fine while
+/// the agent keeps reporting. Generous because a very large prepare can block an agent's
+/// reports for minutes (seen: 379 s).
+pub const CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS: u64 = 600;
+
+/// Controller startup wait for all agents to answer READY or ERROR: base (seconds).
+/// The wait is `max(base + per_agent * agents, agent_ready_timeout + margin)`, so the
+/// per-agent `distributed.agent_ready_timeout` (which names the slow agent) is what ends it.
+pub const CONTROLLER_STARTUP_BASE_SECS: u64 = 30;
+
+/// Controller startup wait: extra seconds for each agent (see `CONTROLLER_STARTUP_BASE_SECS`).
+pub const CONTROLLER_STARTUP_PER_AGENT_SECS: u64 = 5;
+
+/// Controller startup wait: seconds added to `agent_ready_timeout` (see `CONTROLLER_STARTUP_BASE_SECS`).
+pub const CONTROLLER_STARTUP_MARGIN_SECS: u64 = 10;
+
+/// Agent: HTTP/2 keepalive PING interval on the controller's connection (seconds).
+/// Lets a running agent notice a controller that vanished without closing the connection
+/// (network partition, powered off) instead of waiting for it for ever. Pings are only sent
+/// while a job's stream is open; an idle agent is not pinged.
+pub const AGENT_GRPC_KEEPALIVE_INTERVAL_SECS: u64 = 30;
+
+/// Agent: how long to wait for the answer to such a PING before the connection is dropped (seconds).
+pub const AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
+
 /// Timeout monitor check interval (seconds)
 /// How often to check for timeouts in agent control reader
 pub const TIMEOUT_MONITOR_INTERVAL_SECS: u64 = 5;

@@ -4980,6 +4980,12 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
         println!("sai3bench-agent listening (PLAINTEXT) on {}", addr);
         let agent_state = AgentState::new(args.op_log.clone());
         let served = Server::builder()
+            .http2_keepalive_interval(Some(std::time::Duration::from_secs(
+                sai3_bench::constants::AGENT_GRPC_KEEPALIVE_INTERVAL_SECS,
+            )))
+            .http2_keepalive_timeout(Some(std::time::Duration::from_secs(
+                sai3_bench::constants::AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS,
+            )))
             .add_service(AgentServer::new(AgentSvc::new(agent_state)))
             .serve_with_shutdown(addr, async {
                 let sig = wait_for_shutdown_signal().await;
@@ -5035,6 +5041,12 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
 
     let agent_state = AgentState::new(args.op_log.clone());
     let served = Server::builder()
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(
+            sai3_bench::constants::AGENT_GRPC_KEEPALIVE_INTERVAL_SECS,
+        )))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(
+            sai3_bench::constants::AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS,
+        )))
         .tls_config(tls)?
         .add_service(AgentServer::new(AgentSvc::new(agent_state)))
         .serve_with_shutdown(addr, async {
