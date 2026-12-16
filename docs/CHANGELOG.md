@@ -42,8 +42,13 @@ All notable changes to sai3-bench are documented in this file.
 - **Replay no longer stops silently after repeated mode switches, and an early end is an error
   (#109).** After more than `max_flaps_per_minute` switches in a minute the replay used to stop,
   skip the rest of the log and exit 0, so a script could not tell it from a complete replay (and
-  the guide said it "permanently stays in best-effort mode"). It now does what the guide says:
-  it stays in best-effort mode, finishes the log, and says so once. A replay that ends early for
+  the guide said it "permanently stays in best-effort mode"). It now stays in best-effort mode,
+  finishes the log, and says so once. The mode is a status (in the log and the summary): in
+  every mode an operation never starts before its scheduled time and a late one starts at once,
+  so quiet gaps in the log are kept and a replay that is behind catches up as fast as the target
+  allows. The mode follows the smallest lag among the last 16 operations that started
+  (`DEFAULT_REPLAY_LAG_WINDOW`), so that one late operation among punctual ones (they run in
+  parallel) does not switch it. A replay that ends early for
   any other reason (an error without `--continue-on-error`, an unreadable row, a crashed task)
   exits non-zero, prints the summary and says how many operations were not attempted (the rest
   of the log is counted). `drain_timeout` now means how long operations that are already
@@ -59,8 +64,7 @@ All notable changes to sai3-bench are documented in this file.
   free place and for the operations it follows) and feeds it to the backpressure controller and
   to the peak lag. The summary always prints the lag statistics (operations started, mean and
   peak lag, mode transitions, time in best-effort mode) and the replay time next to the time the
-  log spans, with the ratio, as the guide shows. Switching to best-effort mode now also releases
-  operations that are already waiting for their time.
+  log spans, with the ratio, as the guide shows.
 - **`max_concurrent` limits operations in progress.** Operations that only wait for their
   scheduled time (or for an operation they follow) no longer use up a place; before, one far-off
   operation could hold up the reader. How far the reader runs ahead is a separate memory bound,

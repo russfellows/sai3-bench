@@ -2140,8 +2140,8 @@ where
 ///
 /// Controls how replay mode handles situations where the target system
 /// cannot sustain the recorded I/O rate. When lag exceeds the threshold,
-/// replay switches to best-effort mode (issuing ops as fast as possible
-/// without timing). If mode flapping is detected (oscillating between
+/// replay reports best-effort mode (a status: an operation never starts before its scheduled
+/// time in either mode, and a late one starts at once). If mode flapping is detected (oscillating between
 /// normal and best-effort), replay stays in best-effort mode and finishes the log.
 ///
 /// # Example
@@ -2157,8 +2157,8 @@ where
 #[serde(deny_unknown_fields)]
 pub struct ReplayConfig {
     /// Lag threshold before switching to best-effort mode
-    /// When the gap between scheduled time and wall clock exceeds this,
-    /// timing constraints are abandoned and ops are issued immediately.
+    /// When the lag (actual start minus scheduled start) exceeds this, the replay reports
+    /// best-effort mode. It is a status: operations never start before their scheduled time.
     /// Default: 5 seconds
     #[serde(default = "default_replay_lag_threshold", with = "humantime_serde")]
     pub lag_threshold: std::time::Duration,

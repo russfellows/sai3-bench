@@ -1531,12 +1531,18 @@ zstd -d < /data/oplogs/trace-agent1.tsv.zst | tail -n +2 | sort -t$'\t' -k13 -n 
 
 # 10 Replay Backpressure (v0.8.10+)
 
-When replaying operation logs, the system may not sustain the original I/O rate. The **replay backpressure** feature gracefully handles this by detecting lag and switching to a best-effort mode that skips timing delays.
+When replaying operation logs, the system may not sustain the original I/O rate. The **replay backpressure** feature detects the lag and reports it: it measures how late operations start and switches a **mode** between normal and best-effort. The mode is a status for the report (the log and the summary); it does not change when an operation starts.
 
 ## Backpressure Modes
 
-- **Normal Mode**: Strict timing - operations execute at recorded timestamps
-- **Best-Effort Mode**: No timing delays - operations execute as fast as possible to catch up
+- **Normal Mode**: the replay keeps up with the recording
+- **Best-Effort Mode**: the replay is behind the recording (lag above `lag_threshold`)
+
+In **both** modes an operation never starts before its scheduled time (its recorded start divided
+by `--speed`), and an operation that is already late starts at once, so a replay that is behind
+catches up as fast as the target allows and quiet gaps in the log are kept. The modes do not
+change that; they tell you whether the target kept up. (Operations that depend on each other
+still wait for each other, see "Order of Operations on One Object".)
 
 ## Configuration
 
@@ -1557,9 +1563,9 @@ without a word). Every setting is optional.
 ```yaml
 # tests/configs/replay_backpressure.yaml
 replay:
-  lag_threshold: 5s           # Switch to best-effort when lag exceeds this
+  lag_threshold: 5s           # Report best-effort mode when lag exceeds this
   recovery_threshold: 1s      # Switch back to normal when lag drops below this
-  max_flaps_per_minute: 3     # More mode switches than this in a minute: stay in best-effort
+  max_flaps_per_minute: 3     # More mode switches than this in a minute: report best-effort for good
   drain_timeout: 10s          # On an early end: time for running ops to finish
   max_concurrent: 1000        # Operations whose I/O may be in progress at once
   max_pending: 10000          # How far the reader may run ahead (memory bound)
@@ -1569,7 +1575,7 @@ replay:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `lag_threshold` | 5s | Lag that triggers switch to best-effort mode |
+| `lag_threshold` | 5s | Lag that switches the reported mode to best-effort |
 | `recovery_threshold` | 1s | Lag that allows return to normal mode |
 | `max_flaps_per_minute` | 3 | Maximum mode switches in a minute; one more and the replay stays in best-effort mode for the rest of the log |
 | `drain_timeout` | 10s | When the replay ends early (see "Exit status"), how long operations that are already running get to finish before they are abandoned. Operations that have not started their I/O are not started. It has no effect on a replay that runs to the end |
@@ -1582,13 +1588,18 @@ replay:
    start minus the scheduled start (recorded start divided by `--speed`). The lag includes any
    time spent waiting for a free place (`max_concurrent`) and for the operations it follows (the
    object order), so a slow target shows as lag however the replay is configured.
-2. **Mode Switch**: When the lag exceeds `lag_threshold`, switches to best-effort (skips delays,
-   also for operations already waiting for their time)
+2. **Mode Switch**: When the lag exceeds `lag_threshold`, the mode switches to best-effort. The
+   mode follows the smallest lag among the last 16 operations that started
+   (`DEFAULT_REPLAY_LAG_WINDOW`): operations run in parallel, so a punctual one and a late one
+   (for example a read that waited for a slow write) alternate, and one late operation must not
+   switch the mode. The replay counts as behind when even the best-placed recent operation was
+   late.
 3. **Recovery**: When the lag drops below `recovery_threshold`, returns to normal timing
 4. **Flap Prevention**: If the mode would switch more than `max_flaps_per_minute` times (default
-   3) in a minute, the replay stays in best-effort mode for the rest of the log and finishes it. It
-   says so once when it happens ("staying in best-effort mode"), and the summary says
-   "Stayed in best-effort mode for the rest of the log".
+   3) in a minute, the status stays best-effort for the rest of the log and the replay finishes
+   it, still without starting any operation early. It says so once when it happens ("reported as
+   best-effort for the rest of the log"), and the summary says "Stayed in best-effort mode for
+   the rest of the log".
 
 `max_concurrent` limits the operations whose I/O is in progress. Operations that only wait for
 their scheduled time do not use it up; the reader runs ahead of the clock at most `max_pending`
@@ -1892,7 +1903,7 @@ earlier one had ended when the later one started**: the recorded end is the star
 be a write (PUT or DELETE): reads never wait for reads. Operations that overlapped in the
 recording stay concurrent, and so may operations on different objects. A read that followed a
 write by 60 ms in the recording therefore never runs before that write has finished, however
-slow the target is, and also in best-effort mode.
+slow the target is, and in either mode.
 
 - The object is the destination URI, after `--target` or `--remap`: two recorded names that map
   to one destination are one object.
@@ -1914,9 +1925,9 @@ When target storage can't sustain the recorded I/O rate:
 
 ```yaml
 # replay_config.yaml
-lag_threshold: 5s        # Switch to best-effort when lag exceeds this
+lag_threshold: 5s        # Report best-effort mode when lag exceeds this
 recovery_threshold: 1s   # Switch back when lag drops below this
-max_flaps_per_minute: 3  # Stay in best-effort mode if the mode oscillates too much
+max_flaps_per_minute: 3  # Report best-effort for good if the mode oscillates too much
 max_concurrent: 1000     # Maximum operations whose I/O is in progress
 drain_timeout: 10s       # When the replay ends early: time for running operations
 ```

@@ -3667,6 +3667,7 @@ fn replay_cmd(
         ReplayOptions {
             object_order,
             max_pending,
+            ..ReplayOptions::default()
         },
     )) {
         Ok(stats) => stats,

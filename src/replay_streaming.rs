@@ -7,8 +7,10 @@
 //! ## Backpressure System (v0.8.9+)
 //!
 //! When the target storage cannot sustain the recorded I/O rate, replay switches
-//! to "best-effort" mode where timing constraints are abandoned. If mode oscillation
-//! (flapping) is detected, replay stays in best-effort mode and finishes the log.
+//! to "best-effort" mode. The mode is a status that the replay reports (in the log and in
+//! the summary): in every mode an operation starts at its scheduled time or, if it is late,
+//! at once; no operation ever starts before its scheduled time. If mode oscillation
+//! (flapping) is detected, the status stays best-effort for the rest of the log.
 
 use anyhow::{Context, Result};
 use futures::stream::FuturesUnordered;
@@ -41,9 +43,9 @@ use crate::workload::{
 /// Replay execution mode for backpressure control
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayMode {
-    /// Normal mode: operations issued at recorded timing (scaled by speed)
+    /// The replay keeps up: operations start at their scheduled time
     Normal,
-    /// Best-effort mode: timing abandoned, operations issued as fast as possible
+    /// The replay is behind the recording (see `lag_threshold`)
     BestEffort,
 }
 
@@ -180,7 +182,7 @@ impl BackpressureController {
         if self.flap_tracker.record_transition() {
             self.flap_limit_exceeded = true;
             warn!(
-                "Backpressure: more than {} mode switches in a minute ({} in the last minute); staying in best-effort mode for the rest of the log",
+                "Backpressure: more than {} mode switches in a minute ({} in the last minute); the replay is reported as best-effort for the rest of the log (operations still never start before their scheduled time)",
                 self.flap_tracker.max_per_minute,
                 self.flap_tracker.transition_count()
             );
@@ -195,11 +197,11 @@ impl BackpressureController {
         self.total_transitions += 1;
         match next {
             ReplayMode::BestEffort => info!(
-                "Backpressure: switching to best-effort mode (lag={:?} > threshold={:?})",
+                "Backpressure: the replay is behind the recording: best-effort mode (lag={:?} > threshold={:?}); operations still never start before their scheduled time",
                 current_lag, self.lag_threshold
             ),
             ReplayMode::Normal => info!(
-                "Backpressure: recovering to normal mode (lag={:?} < threshold={:?})",
+                "Backpressure: the replay has caught up: normal mode (lag={:?} < threshold={:?})",
                 current_lag, self.recovery_threshold
             ),
         }
@@ -278,7 +280,7 @@ pub struct ReplayStats {
     /// Backpressure statistics (v0.8.9+)
     pub mode_transitions: u64,
     /// Whether the mode switched more than `max_flaps_per_minute` times in a minute, so that
-    /// the replay stayed in best-effort mode for the rest of the log
+    /// the status stayed best-effort for the rest of the log
     pub best_effort_pinned: bool,
     /// Whether the replay ended before the end of the log (an error without
     /// `--continue-on-error`, an unreadable row, a crashed task)
@@ -373,7 +375,7 @@ impl ReplayStats {
         ));
         if self.best_effort_pinned {
             out.push_str(
-                "  Stayed in best-effort mode for the rest of the log (more than max_flaps_per_minute mode switches in a minute)\n",
+                "  Stayed in best-effort mode for the rest of the log (more than max_flaps_per_minute mode switches in a minute); operations never started before their scheduled time\n",
             );
         }
         out
@@ -455,8 +457,10 @@ enum Outcome {
 /// # Backpressure (v0.8.9+)
 ///
 /// When replay falls behind the recorded timing (lag is measured when an operation's I/O
-/// starts, including the wait for a free place and for the operations it follows):
-/// 1. If lag > lag_threshold (default 5s), switch to best-effort mode
+/// starts, including the wait for a free place and for the operations it follows). The mode
+/// is a status: operations never start before their scheduled time in either mode, and a late
+/// operation starts at once in either, so the replay catches up whenever the target allows.
+/// 1. If the lag exceeds lag_threshold (default 5s), switch to best-effort mode
 /// 2. If lag < recovery_threshold (default 1s), recover to normal mode
 /// 3. If the mode switches more than max_flaps_per_minute (default 3) times in a minute,
 ///    stay in best-effort mode and finish the log
@@ -507,6 +511,11 @@ pub struct ReplayOptions {
     /// `max_concurrent` if it is smaller. The default is
     /// [`DEFAULT_REPLAY_MAX_PENDING`](crate::constants::DEFAULT_REPLAY_MAX_PENDING).
     pub max_pending: usize,
+    /// How many of the most recent operations decide the mode: the replay counts as behind
+    /// the recording when even the one with the smallest lag among the last `lag_window`
+    /// operations that started was late. See
+    /// [`DEFAULT_REPLAY_LAG_WINDOW`](crate::constants::DEFAULT_REPLAY_LAG_WINDOW).
+    pub lag_window: usize,
 }
 
 impl Default for ReplayOptions {
@@ -514,6 +523,7 @@ impl Default for ReplayOptions {
         Self {
             object_order: crate::constants::DEFAULT_REPLAY_OBJECT_ORDER,
             max_pending: crate::constants::DEFAULT_REPLAY_MAX_PENDING,
+            lag_window: crate::constants::DEFAULT_REPLAY_LAG_WINDOW,
         }
     }
 }
@@ -633,9 +643,6 @@ pub async fn replay_workload_streaming_with(
 /// State shared by the reader and the operation tasks.
 struct Shared {
     inner: std::sync::Mutex<SharedInner>,
-    /// The current mode; operations waiting for their time stop waiting when it becomes
-    /// best-effort.
-    mode_tx: tokio::sync::watch::Sender<ReplayMode>,
     /// Set when the replay ends early: operations that have not started their I/O give up.
     stop_tx: tokio::sync::watch::Sender<bool>,
     /// One permit for each operation whose I/O may be in progress (`max_concurrent`). An
@@ -651,11 +658,13 @@ struct SharedInner {
     peak_lag: Duration,
     best_effort_since: Option<Instant>,
     best_effort_time: Duration,
+    /// The lags of the last `lag_window` operations that started
+    recent: std::collections::VecDeque<Duration>,
+    lag_window: usize,
 }
 
 impl Shared {
-    fn new(controller: BackpressureController, max_concurrent: usize) -> Self {
-        let (mode_tx, _) = tokio::sync::watch::channel(controller.mode());
+    fn new(controller: BackpressureController, max_concurrent: usize, lag_window: usize) -> Self {
         let (stop_tx, _) = tokio::sync::watch::channel(false);
         Self {
             inner: std::sync::Mutex::new(SharedInner {
@@ -665,8 +674,9 @@ impl Shared {
                 peak_lag: Duration::ZERO,
                 best_effort_since: None,
                 best_effort_time: Duration::ZERO,
+                recent: std::collections::VecDeque::new(),
+                lag_window: lag_window.max(1),
             }),
-            mode_tx,
             stop_tx,
             permits: tokio::sync::Semaphore::new(max_concurrent),
         }
@@ -686,8 +696,18 @@ impl Shared {
         if lag > g.peak_lag {
             g.peak_lag = lag;
         }
+        // The mode follows the smallest lag among the last few operations that started: the
+        // replay is behind when even the best-placed recent operation was late. Operations
+        // run in parallel, so a punctual one and a late one (for example one that waited for
+        // a slow object) alternate; a single late operation is not a reason to switch.
+        let window = g.lag_window;
+        g.recent.push_back(lag);
+        while g.recent.len() > window {
+            g.recent.pop_front();
+        }
+        let behind_by = g.recent.iter().copied().min().unwrap_or(lag);
         let before = g.controller.mode();
-        g.controller.update(lag);
+        g.controller.update(behind_by);
         let after = g.controller.mode();
         if before != after {
             match after {
@@ -698,7 +718,6 @@ impl Shared {
                     }
                 }
             }
-            self.mode_tx.send_replace(after);
         }
     }
 
@@ -790,7 +809,7 @@ async fn stop_early(
 /// The replay itself, against any [`OperationExecutor`].
 ///
 /// The reader submits one task for each row, at most `max_pending` unfinished at a time. A
-/// task waits for its scheduled time (unless the replay is in best-effort mode), then for
+/// task waits for its scheduled time (in every mode), then for
 /// the operations it follows, then takes one of `max_concurrent` places, measures its lag
 /// and runs its I/O. A task holds no place while it waits, and everything it waits for was
 /// submitted before it (the log order), so the waits cannot form a cycle.
@@ -822,7 +841,11 @@ async fn replay_engine(
         Some(bp_config) => BackpressureController::from_config(bp_config),
         None => BackpressureController::default_controller(),
     };
-    let shared = Arc::new(Shared::new(backpressure, max_concurrent));
+    let shared = Arc::new(Shared::new(
+        backpressure,
+        max_concurrent,
+        options.lag_window,
+    ));
 
     // First pass: Get the first operation to establish epoch.
     //
@@ -972,7 +995,7 @@ async fn replay_engine(
                     "Progress: {} operations processed, {} tasks pending, mode={}",
                     stats.total_operations,
                     tasks.len(),
-                    *shared.mode_tx.borrow()
+                    shared.lock().controller.mode()
                 );
             }
         }
@@ -1055,7 +1078,7 @@ async fn unless_stopped<F: std::future::Future>(
 }
 
 /// Spawn a single operation: it waits for its scheduled time, for the operations it follows
-/// and for a free place, then runs. See [`replay_engine`]. If the replay ends early before
+/// and for a free place, then runs. It never starts before its scheduled time. See [`replay_engine`]. If the replay ends early before
 /// its I/O has started, it gives up ([`Outcome::NotStarted`]).
 fn spawn_operation(
     entry: OpLogEntry,
@@ -1080,21 +1103,15 @@ fn spawn_operation(
         };
 
         // Wait for the scheduled time on the shared precise timer (one thread serves all
-        // waiting operations, so they use no blocking-pool threads), unless the replay is in
-        // best-effort mode, which abandons timing: that includes a wait already under way
-        // when the mode changes.
-        let mut mode = shared.mode_tx.subscribe();
-        if *mode.borrow_and_update() == ReplayMode::Normal && target_time > Instant::now() {
-            let waited = unless_stopped(&mut stop, async {
-                tokio::select! {
-                    _ = PreciseTimer::global().sleep_until(target_time) => {}
-                    _ = mode.wait_for(|m| *m == ReplayMode::BestEffort) => {}
-                }
-            })
-            .await;
-            if waited.is_none() {
-                return Ok(Outcome::NotStarted);
-            }
+        // waiting operations, so they use no blocking-pool threads). This is the same in
+        // every mode: an operation never starts before its scheduled time, and one that is
+        // late starts at once.
+        if target_time > Instant::now()
+            && unless_stopped(&mut stop, PreciseTimer::global().sleep_until(target_time))
+                .await
+                .is_none()
+        {
+            return Ok(Outcome::NotStarted);
         }
 
         // Wait for the operations this one must follow
@@ -1807,7 +1824,6 @@ mod tests {
         // The control: the object order is what prevents the failures above.
         let store = FakeStore::new(5);
         let stats = replay_on(&store, &write_then_read_rows(12), false, |c| {
-            c.max_concurrent = Some(4);
             c.continue_on_error = true;
         })
         .await
@@ -1819,7 +1835,7 @@ mod tests {
     async fn a_read_never_runs_before_the_write_it_follows_in_best_effort_mode() {
         // Thresholds so low that the replay is in best-effort mode almost at once.
         let store = FakeStore::new(5);
-        let stats = replay_on(&store, &write_then_read_rows(12), true, |c| {
+        let stats = replay_with(&store, &write_then_read_rows(12), mode_options(), |c| {
             c.max_concurrent = Some(4);
             c.backpressure = Some(crate::config::ReplayConfig {
                 lag_threshold: Duration::from_millis(1),
@@ -1997,6 +2013,7 @@ mod tests {
             let options = ReplayOptions {
                 object_order: true,
                 max_pending,
+                ..ReplayOptions::default()
             };
             let stats = replay_with(&store, &dependent_rows(), options, |c| {
                 c.max_concurrent = Some(1)
@@ -2225,38 +2242,6 @@ mod tests {
         );
     }
 
-    /// Best-effort mode abandons timing, also for operations that are already waiting for
-    /// their time: the write holds the only place for 300 ms, the next operation waits
-    /// for it, which is more than the 50 ms lag threshold, and the operation due after 5 s
-    /// then runs at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn best_effort_mode_releases_operations_that_wait_for_their_time() {
-        let store = FakeStore::new(1);
-        let rows = [
-            row(0.0, "PUT", "slow", 300, Some(5.0)),
-            row(10.0, "PUT", "late", 1, Some(5.0)),
-            row(5000.0, "PUT", "far", 1, Some(5.0)),
-        ];
-        let stats = replay_on(&store, &rows, true, |c| {
-            c.max_concurrent = Some(1);
-            c.backpressure = Some(crate::config::ReplayConfig {
-                lag_threshold: Duration::from_millis(50),
-                recovery_threshold: Duration::from_millis(10),
-                max_flaps_per_minute: 100,
-                ..crate::config::ReplayConfig::default()
-            });
-        })
-        .await
-        .unwrap();
-        assert_eq!(stats.completed_operations, 3);
-        assert!(
-            stats.replay_time < Duration::from_secs(2),
-            "the operation due after 5 s waited for its time: {:?}",
-            stats.replay_time
-        );
-        assert!(stats.mode_transitions >= 1);
-    }
-
     // ==========================================================================
     // Stopping early, and staying in best-effort mode
     // ==========================================================================
@@ -2307,7 +2292,8 @@ mod tests {
             assert!(controller.is_flap_limited());
         });
         assert_eq!(
-            log.matches("staying in best-effort mode").count(),
+            log.matches("reported as best-effort for the rest of the log")
+                .count(),
             1,
             "{log}"
         );
@@ -2318,7 +2304,7 @@ mod tests {
     /// the sequence is the same every time: a slow write, then an operation that starts late
     /// (best-effort mode), then one that is due much later and starts at once (back to normal
     /// mode); two rounds make four switches, which is one more than allowed. Then 30 small
-    /// writes and one due after 30 s.
+    /// writes and one due after 2.5 s.
     fn flapping_rows() -> Vec<Row> {
         let mut rows = Vec::new();
         for round in 0..2 {
@@ -2342,7 +2328,7 @@ mod tests {
                 Some(1.0),
             ));
         }
-        rows.push(row(30_000.0, "PUT", "far", 1, Some(1.0)));
+        rows.push(row(2500.0, "PUT", "last", 1, Some(1.0)));
         rows
     }
 
@@ -2356,10 +2342,19 @@ mod tests {
         });
     }
 
+    /// Options for the mode tests: the lag of each operation decides the mode on its own.
+    fn mode_options() -> ReplayOptions {
+        ReplayOptions {
+            lag_window: 1,
+            ..ReplayOptions::default()
+        }
+    }
+
     fn one_pending() -> ReplayOptions {
         ReplayOptions {
             object_order: true,
             max_pending: 1,
+            lag_window: 1,
         }
     }
 
@@ -2378,10 +2373,11 @@ mod tests {
         assert!(!stats.stopped_early);
         assert_eq!(stats.mode_transitions, 3, "{stats:?}");
         assert!(stats.summary().contains("Stayed in best-effort mode"));
-        // pinned in best-effort mode, the operation due after 30 s did not wait for its time
+        // pinned in best-effort mode, timing is still kept: the last operation, due after
+        // 2.5 s, did not start earlier
         assert!(
-            stats.replay_time < Duration::from_secs(10),
-            "the last operation, due after 30 s, waited for its time: {:?}",
+            stats.replay_time >= Duration::from_millis(2400),
+            "the replay ended before the log's last operation was due: {:?}",
             stats.replay_time
         );
     }
@@ -2393,7 +2389,7 @@ mod tests {
         let store = FakeStore::new(1);
         let mut rows = flapping_rows();
         rows.pop();
-        rows.push(row(3500.0, "PUT", "last", 1, Some(1.0)));
+        rows.push(row(3500.0, "PUT", "last2", 1, Some(1.0)));
         let stats = replay_with(&store, &rows, one_pending(), |c| {
             c.max_concurrent = Some(1);
             c.backpressure = Some(crate::config::ReplayConfig {
@@ -2445,6 +2441,7 @@ mod tests {
         let options = ReplayOptions {
             object_order: true,
             max_pending: 2,
+            ..ReplayOptions::default()
         };
         let err = replay_with(&store, &rows, options, |_| {})
             .await
@@ -2587,6 +2584,160 @@ mod tests {
         assert_eq!(stats.failed_operations, 1);
         assert_eq!(stats.completed_operations, 1);
         assert!(!stats.stopped_early);
+    }
+
+    // ==========================================================================
+    // No operation starts before its scheduled time, in any mode
+    // ==========================================================================
+
+    /// A slow phase (three writes of 100 ms with one place, so two start late), a quiet gap,
+    /// then more operations. Whatever the mode, no operation may start before its scheduled
+    /// time, everything runs, and the replay does not end before the log's span.
+    fn slow_phase_gap_rows() -> Vec<(&'static str, f64)> {
+        vec![
+            ("s0", 0.0),
+            ("s1", 5.0),
+            ("s2", 10.0),
+            ("q0", 700.0),
+            ("q1", 750.0),
+            ("q2", 800.0),
+            ("q3", 1200.0),
+        ]
+    }
+
+    async fn assert_no_operation_starts_early(
+        configure: impl FnOnce(&mut ReplayRunConfig),
+        expect_mode_change: bool,
+    ) {
+        let rows = slow_phase_gap_rows();
+        let log: Vec<Row> = rows
+            .iter()
+            .map(|(name, at)| {
+                let bytes = if name.starts_with('s') { 100 } else { 1 };
+                row(*at, "PUT", name, bytes, Some(5.0))
+            })
+            .collect();
+        let store = FakeStore::new(1);
+        let t0 = Instant::now();
+        let stats = replay_with(&store, &log, mode_options(), |c| {
+            c.max_concurrent = Some(1);
+            configure(c);
+        })
+        .await
+        .unwrap();
+        assert_eq!(stats.completed_operations, rows.len() as u64);
+        for (name, at) in &rows {
+            let seen = store.one(OpType::PUT, &format!("/{name}"));
+            let due = t0 + Duration::from_micros((at * 1000.0) as u64);
+            assert!(
+                seen.started >= due,
+                "{name} started {:?} before its scheduled time",
+                due.saturating_duration_since(seen.started)
+            );
+        }
+        assert!(
+            stats.replay_time + Duration::from_millis(5) >= stats.log_span,
+            "the replay ({:?}) ended before the log's span ({:?})",
+            stats.replay_time,
+            stats.log_span
+        );
+        if expect_mode_change {
+            assert!(
+                stats.mode_transitions >= 1,
+                "the mode never changed: {stats:?}"
+            );
+        }
+    }
+
+    fn quick_thresholds(max_flaps: u32) -> impl FnOnce(&mut ReplayRunConfig) {
+        move |c| {
+            c.backpressure = Some(crate::config::ReplayConfig {
+                lag_threshold: Duration::from_millis(30),
+                recovery_threshold: Duration::from_millis(10),
+                max_flaps_per_minute: max_flaps,
+                ..crate::config::ReplayConfig::default()
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_normal_mode_no_operation_starts_before_its_scheduled_time() {
+        assert_no_operation_starts_early(|_| {}, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_best_effort_mode_no_operation_starts_before_its_scheduled_time() {
+        assert_no_operation_starts_early(quick_thresholds(100), true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_permanent_best_effort_mode_no_operation_starts_before_its_scheduled_time() {
+        assert_no_operation_starts_early(quick_thresholds(0), true).await;
+    }
+
+    /// Punctual operations with a few late ones among them, in parallel: three reads that
+    /// wait for a slow write while 60 other operations start on time. The mode follows the
+    /// smallest lag of the last few operations, so these outliers do not switch it; with a
+    /// window of one operation (the lag of each operation alone) the mode flaps.
+    fn outlier_rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for i in 0..60 {
+            rows.push(row(10.0 * i as f64, "PUT", &format!("p{i}"), 1, Some(5.0)));
+        }
+        for k in [5, 25, 45] {
+            let t = 10.0 * k as f64 + 2.0;
+            rows.push(row(t, "PUT", &format!("slow{k}"), 200, Some(5.0)));
+            rows.push(row(t + 20.0, "GET", &format!("slow{k}"), 0, Some(5.0)));
+        }
+        rows.sort_by(|a, b| a.at_ms.partial_cmp(&b.at_ms).unwrap());
+        rows
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_slow_object_among_punctual_operations_does_not_flap_the_mode() {
+        let store = FakeStore::new(1);
+        let stats = replay_on(&store, &outlier_rows(), true, quick_thresholds(100))
+            .await
+            .unwrap();
+        assert_eq!(stats.completed_operations, 66);
+        assert!(
+            stats.peak_lag >= Duration::from_millis(100),
+            "the reads did not wait: {:?}",
+            stats.peak_lag
+        );
+        assert_eq!(stats.mode_transitions, 0, "{stats:?}");
+        assert!(!stats.best_effort_pinned);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn judging_each_operation_alone_would_flap_the_mode_on_the_same_log() {
+        // The control for the test above: a window of one operation.
+        let store = FakeStore::new(1);
+        let stats = replay_with(
+            &store,
+            &outlier_rows(),
+            mode_options(),
+            quick_thresholds(100),
+        )
+        .await
+        .unwrap();
+        assert!(stats.mode_transitions >= 2, "{stats:?}");
+    }
+
+    /// When the replay really is behind, every recent operation is late and the mode changes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replay_that_is_behind_switches_the_mode_with_the_default_window() {
+        let store = FakeStore::new(1);
+        let rows: Vec<Row> = (0..40)
+            .map(|i| row(2.0 * i as f64, "PUT", &format!("o{i}"), 20, Some(1.0)))
+            .collect();
+        let stats = replay_on(&store, &rows, true, |c| {
+            c.max_concurrent = Some(1);
+            quick_thresholds(100)(c);
+        })
+        .await
+        .unwrap();
+        assert!(stats.mode_transitions >= 1, "{stats:?}");
     }
 
     #[test]

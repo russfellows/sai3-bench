@@ -367,7 +367,8 @@ pub const DEFAULT_IO_RATE_OPS_SEC: Option<f64> = None;
 // =============================================================================
 
 /// Lag threshold before switching to best-effort mode
-/// When lag exceeds this, timing is abandoned and ops are issued as fast as possible
+/// When the lag exceeds this the replay reports best-effort mode (a status: operations never
+/// start before their scheduled time in any mode)
 /// User can override via config: replay.lag_threshold
 pub const DEFAULT_REPLAY_LAG_THRESHOLD: Duration = Duration::from_secs(5);
 
@@ -389,6 +390,13 @@ pub const DEFAULT_REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent operations for replay
 /// User can override via config: replay.max_concurrent
 pub const DEFAULT_REPLAY_MAX_CONCURRENT: usize = 1000;
+
+/// How many of the most recent operations decide the replay mode. The mode follows the
+/// smallest lag among the last this many operations that started: the replay counts as behind
+/// the recording only when even the best-placed recent operation was late. Operations run in
+/// parallel, so punctual and late ones alternate (for example when one waits for a slow
+/// object); a single late one must not switch the mode.
+pub const DEFAULT_REPLAY_LAG_WINDOW: usize = 16;
 
 /// How many operations the replay reader may have submitted that have not finished.
 /// This bounds the memory of a replay: operations that wait for their scheduled time, for
