@@ -2142,15 +2142,15 @@ where
 /// cannot sustain the recorded I/O rate. When lag exceeds the threshold,
 /// replay switches to best-effort mode (issuing ops as fast as possible
 /// without timing). If mode flapping is detected (oscillating between
-/// normal and best-effort), replay exits gracefully.
+/// normal and best-effort), replay stays in best-effort mode and finishes the log.
 ///
 /// # Example
 /// ```yaml
 /// replay:
 ///   lag_threshold: 5s      # Switch to best-effort when 5s behind
 ///   recovery_threshold: 1s # Switch back to normal when caught up to 1s
-///   max_flaps_per_minute: 3 # Exit if mode changes 3+ times per minute
-///   drain_timeout: 10s     # Wait 10s for in-flight ops on exit
+///   max_flaps_per_minute: 3 # Stay in best-effort mode after more than 3 mode switches a minute
+///   drain_timeout: 10s     # When the replay ends early, wait 10s for running ops
 ///   max_concurrent: 1000   # Maximum concurrent operations
 /// ```
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -2172,15 +2172,18 @@ pub struct ReplayConfig {
     )]
     pub recovery_threshold: std::time::Duration,
 
-    /// Maximum mode transitions (flaps) per minute before graceful exit
+    /// Maximum mode transitions (flaps) per minute before the replay stays in best-effort mode
     /// Prevents endless oscillation between normal and best-effort modes.
-    /// When exceeded, replay drains in-flight ops and exits with warning.
+    /// When exceeded, the replay stays in best-effort mode for the rest of the log (it says
+    /// so once) and finishes the log.
     /// Default: 3
     #[serde(default = "default_replay_max_flaps")]
     pub max_flaps_per_minute: u32,
 
-    /// Timeout for draining in-flight operations on flap-exit
-    /// After flap limit is hit, wait this long for pending ops to complete.
+    /// How long operations that are already running get to finish when the replay ends early
+    /// (an error without --continue-on-error, an unreadable row, a crashed task). Operations
+    /// that have not started their I/O are not started; running ones that are still not done
+    /// after this time are abandoned. It does not apply to a replay that runs to the end.
     /// Default: 10 seconds
     #[serde(default = "default_replay_drain_timeout", with = "humantime_serde")]
     pub drain_timeout: std::time::Duration,

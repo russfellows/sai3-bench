@@ -1536,8 +1536,8 @@ Enable backpressure configuration via `--config`:
 replay:
   lag_threshold: 5s           # Switch to best-effort when lag exceeds this
   recovery_threshold: 1s      # Switch back to normal when lag drops below this
-  max_flaps_per_minute: 3     # Max mode transitions before giving up
-  drain_timeout: 10s          # Timeout waiting for in-flight ops on mode change
+  max_flaps_per_minute: 3     # More mode switches than this in a minute: stay in best-effort
+  drain_timeout: 10s          # On an early end: time for running ops to finish
   max_concurrent: 1000        # Operations whose I/O may be in progress at once
   max_pending: 10000          # How far the reader may run ahead (memory bound)
 ```
@@ -1548,8 +1548,8 @@ replay:
 |-------|---------|-------------|
 | `lag_threshold` | 5s | Lag that triggers switch to best-effort mode |
 | `recovery_threshold` | 1s | Lag that allows return to normal mode |
-| `max_flaps_per_minute` | 3 | Maximum mode oscillations before permanent best-effort |
-| `drain_timeout` | 10s | Wait time for in-flight operations during mode switch |
+| `max_flaps_per_minute` | 3 | Maximum mode switches in a minute; one more and the replay stays in best-effort mode for the rest of the log |
+| `drain_timeout` | 10s | When the replay ends early (see "Exit status"), how long operations that are already running get to finish before they are abandoned. Operations that have not started their I/O are not started. It has no effect on a replay that runs to the end |
 | `max_concurrent` | 1000 | Operations whose I/O may be in progress at the same time. An operation that only waits (for its scheduled time, or for the operations it follows) does not count |
 | `max_pending` | 10000 | How many operations the reader may have submitted that have not finished (waiting or running). It bounds memory and is not a concurrency limit; raised to `max_concurrent` if smaller |
 
@@ -1562,7 +1562,10 @@ replay:
 2. **Mode Switch**: When the lag exceeds `lag_threshold`, switches to best-effort (skips delays,
    also for operations already waiting for their time)
 3. **Recovery**: When the lag drops below `recovery_threshold`, returns to normal timing
-4. **Flap Prevention**: After 3 transitions per minute, permanently stays in best-effort mode
+4. **Flap Prevention**: If the mode would switch more than `max_flaps_per_minute` times (default
+   3) in a minute, the replay stays in best-effort mode for the rest of the log and finishes it. It
+   says so once when it happens ("staying in best-effort mode"), and the summary says
+   "Stayed in best-effort mode for the rest of the log".
 
 `max_concurrent` limits the operations whose I/O is in progress. Operations that only wait for
 their scheduled time do not use it up; the reader runs ahead of the clock at most `max_pending`
@@ -1592,6 +1595,21 @@ Backpressure Statistics:
 The example is a target that takes four times as long as the recording although every operation
 started on time (the lag is small): the replay time and the ratio show it at a glance. A ratio
 near 100% means the target kept up.
+
+## Exit Status
+
+| Outcome | Exit status | Output |
+|---|---|---|
+| The replay ran to the end and no operation failed | 0 | the summary |
+| Rows the replay does not support (for example `DELETE_PREFIX`) were skipped with `--continue-on-error` | 0 | the summary, `Skipped: N`, a warning for each row |
+| `--continue-on-error` and at least one operation failed | non-zero, after the summary | the summary, then "N of M operations failed" |
+| The replay ended early: an operation failed without `--continue-on-error`, a row could not be read, or an operation task crashed | non-zero | the summary with `Not attempted: N`, then the reason and "N of M operations in the log were not attempted" |
+
+When a replay ends early, operations that have not started their I/O are not started, operations
+that are running get `drain_timeout` to finish (those still running after it are abandoned and
+counted as `Abandoned`), and the rest of the log is counted, not replayed. Operations that were
+submitted before the failure may already have changed the storage. A script can therefore tell a
+complete replay (exit 0) from a partial one.
 
 ## Dry-Run Validation
 
@@ -1857,9 +1875,9 @@ When target storage can't sustain the recorded I/O rate:
 # replay_config.yaml
 lag_threshold: 5s        # Switch to best-effort when lag exceeds this
 recovery_threshold: 1s   # Switch back when lag drops below this
-max_flaps_per_minute: 3  # Exit gracefully if oscillating too much
-max_concurrent: 1000     # Maximum in-flight operations
-drain_timeout: 10s       # Timeout for draining on exit
+max_flaps_per_minute: 3  # Stay in best-effort mode if the mode oscillates too much
+max_concurrent: 1000     # Maximum operations whose I/O is in progress
+drain_timeout: 10s       # When the replay ends early: time for running operations
 ```
 
 ```bash

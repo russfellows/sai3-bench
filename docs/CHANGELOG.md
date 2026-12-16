@@ -21,6 +21,19 @@ All notable changes to sai3-bench are documented in this file.
   The object is the destination URI after `--target` or `--remap`. It holds in best-effort mode
   too. This is the default; `--no-object-order` turns it off (`--object-order`, added earlier on
   this branch and not in a release, is still accepted).
+- **Replay no longer stops silently after repeated mode switches, and an early end is an error
+  (#109).** After more than `max_flaps_per_minute` switches in a minute the replay used to stop,
+  skip the rest of the log and exit 0, so a script could not tell it from a complete replay (and
+  the guide said it "permanently stays in best-effort mode"). It now does what the guide says:
+  it stays in best-effort mode, finishes the log, and says so once. A replay that ends early for
+  any other reason (an error without `--continue-on-error`, an unreadable row, a crashed task)
+  exits non-zero, prints the summary and says how many operations were not attempted (the rest
+  of the log is counted). `drain_timeout` now means how long operations that are already
+  running get to finish when the replay ends early; operations that have not started are not
+  started. With `--continue-on-error`, failed operations make the command exit non-zero after
+  the summary; skipped unsupported rows still exit 0 and are reported. The statistics field
+  `flap_exit` is now `best_effort_pinned`, and `BackpressureController::update` no longer
+  returns a value.
 - **Replay measures lag when an operation starts, and reports it (#97).** The lag was measured when
   a row was read, which is ahead of the clock, so a target that was too slow showed no lag at all
   (200 one-second writes recorded over 2 s took 8.9 s and reported nothing). Each operation now

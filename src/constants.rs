@@ -376,13 +376,13 @@ pub const DEFAULT_REPLAY_LAG_THRESHOLD: Duration = Duration::from_secs(5);
 /// User can override via config: replay.recovery_threshold
 pub const DEFAULT_REPLAY_RECOVERY_THRESHOLD: Duration = Duration::from_secs(1);
 
-/// Maximum mode transitions per minute before graceful exit
-/// Prevents oscillation between normal and best-effort modes
+/// Maximum mode transitions per minute before the replay stays in best-effort mode
+/// Prevents oscillation between normal and best-effort modes; the replay then finishes the log
 /// User can override via config: replay.max_flaps_per_minute
 pub const DEFAULT_REPLAY_MAX_FLAPS_PER_MINUTE: u32 = 3;
 
-/// Timeout for draining in-flight operations on flap-exit
-/// After flap limit hit, wait this long for pending ops to complete
+/// How long operations already running get to finish when the replay ends early
+/// (an error without --continue-on-error, an unreadable row, a crashed task)
 /// User can override via config: replay.drain_timeout
 pub const DEFAULT_REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 

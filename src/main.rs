@@ -3464,7 +3464,7 @@ fn replay_cmd(
     use sai3_bench::oplog_merge;
     use sai3_bench::remap::RemapConfig;
     use sai3_bench::replay_streaming::{
-        replay_workload_streaming_with, ReplayOptions, ReplayRunConfig,
+        replay_workload_streaming_with, ReplayOptions, ReplayRunConfig, ReplayStopped,
     };
 
     // Dry-run mode: validate op-log file and check sort order
@@ -3649,16 +3649,37 @@ fn replay_cmd(
     };
 
     let rt = RtBuilder::new_multi_thread().enable_all().build()?;
-    let stats = rt.block_on(replay_workload_streaming_with(
+    let stats = match rt.block_on(replay_workload_streaming_with(
         config,
         ReplayOptions {
             object_order,
             max_pending,
         },
-    ))?;
+    )) {
+        Ok(stats) => stats,
+        Err(e) => {
+            // A replay that ended early: show what was done, then exit with the error (which
+            // says how many operations were not attempted)
+            if let Some(stopped) = e.downcast_ref::<ReplayStopped>() {
+                println!("\n{}", stopped.stats.summary());
+            }
+            return Err(e);
+        }
+    };
 
     // Print summary statistics (the lag statistics are always included)
     println!("\n{}", stats.summary());
+
+    // With --continue-on-error the replay ran to the end, but a failed operation is still a
+    // failure of the replay: exit non-zero, after the summary. Skipped rows (rows the replay
+    // does not support) are reported and do not change the exit status.
+    if stats.failed_operations > 0 {
+        bail!(
+            "{} of {} operations failed (see the warnings above); the replay ran to the end because of --continue-on-error",
+            stats.failed_operations,
+            stats.total_operations
+        );
+    }
 
     Ok(())
 }

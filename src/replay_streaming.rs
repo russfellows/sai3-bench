@@ -8,7 +8,7 @@
 //!
 //! When the target storage cannot sustain the recorded I/O rate, replay switches
 //! to "best-effort" mode where timing constraints are abandoned. If mode oscillation
-//! (flapping) is detected, replay exits gracefully to prevent endless cycling.
+//! (flapping) is detected, replay stays in best-effort mode and finishes the log.
 
 use anyhow::{Context, Result};
 use futures::stream::FuturesUnordered;
@@ -61,7 +61,7 @@ impl std::fmt::Display for ReplayMode {
 pub struct FlappingTracker {
     /// Timestamps of mode transitions within the current minute window
     transitions: Vec<Instant>,
-    /// Maximum transitions per minute before triggering graceful exit
+    /// Maximum transitions per minute before the replay stays in best-effort mode
     max_per_minute: u32,
 }
 
@@ -106,11 +106,11 @@ pub struct BackpressureController {
     recovery_threshold: Duration,
     /// Tracks mode transitions to detect flapping
     flap_tracker: FlappingTracker,
-    /// Drain timeout when exiting due to flapping
+    /// How long running operations get to finish when the replay ends early
     drain_timeout: Duration,
     /// Total mode transitions during this replay
     total_transitions: u64,
-    /// Whether flap limit was exceeded (triggers graceful exit)
+    /// Whether the flap limit was exceeded (the mode is then pinned to best-effort)
     flap_limit_exceeded: bool,
 }
 
@@ -161,62 +161,52 @@ impl BackpressureController {
         )
     }
 
-    /// Update mode based on current lag, returns true if should continue replay
-    pub fn update(&mut self, current_lag: Duration) -> bool {
+    /// Update the mode from the lag of an operation that has just started.
+    ///
+    /// If this would be one switch too many within a minute (`max_flaps_per_minute`), the
+    /// controller stays in best-effort mode for the rest of the replay (and says so once);
+    /// the replay does not stop.
+    pub fn update(&mut self, current_lag: Duration) {
+        if self.flap_limit_exceeded {
+            return; // pinned in best-effort mode
+        }
         let old_mode = self.mode;
+        let next = match old_mode {
+            ReplayMode::Normal if current_lag > self.lag_threshold => ReplayMode::BestEffort,
+            ReplayMode::BestEffort if current_lag < self.recovery_threshold => ReplayMode::Normal,
+            _ => return,
+        };
 
-        match self.mode {
-            ReplayMode::Normal => {
-                if current_lag > self.lag_threshold {
-                    self.mode = ReplayMode::BestEffort;
-                    self.total_transitions += 1;
-
-                    info!(
-                        "Backpressure: switching to best-effort mode (lag={:?} > threshold={:?})",
-                        current_lag, self.lag_threshold
-                    );
-
-                    if self.flap_tracker.record_transition() {
-                        warn!(
-                            "Backpressure: flap limit exceeded ({} transitions/minute), initiating graceful exit",
-                            self.flap_tracker.transition_count()
-                        );
-                        self.flap_limit_exceeded = true;
-                        return false; // Stop replay
-                    }
-                }
-            }
-            ReplayMode::BestEffort => {
-                if current_lag < self.recovery_threshold {
-                    self.mode = ReplayMode::Normal;
-                    self.total_transitions += 1;
-
-                    info!(
-                        "Backpressure: recovering to normal mode (lag={:?} < threshold={:?})",
-                        current_lag, self.recovery_threshold
-                    );
-
-                    if self.flap_tracker.record_transition() {
-                        warn!(
-                            "Backpressure: flap limit exceeded ({} transitions/minute), initiating graceful exit",
-                            self.flap_tracker.transition_count()
-                        );
-                        self.flap_limit_exceeded = true;
-                        return false; // Stop replay
-                    }
-                }
-            }
-        }
-
-        // Log mode changes
-        if old_mode != self.mode {
-            debug!(
-                "Backpressure mode changed: {} -> {} (total transitions: {})",
-                old_mode, self.mode, self.total_transitions
+        if self.flap_tracker.record_transition() {
+            self.flap_limit_exceeded = true;
+            warn!(
+                "Backpressure: more than {} mode switches in a minute ({} in the last minute); staying in best-effort mode for the rest of the log",
+                self.flap_tracker.max_per_minute,
+                self.flap_tracker.transition_count()
             );
+            if old_mode == ReplayMode::Normal {
+                self.mode = ReplayMode::BestEffort;
+                self.total_transitions += 1;
+            }
+            return;
         }
 
-        true // Continue replay
+        self.mode = next;
+        self.total_transitions += 1;
+        match next {
+            ReplayMode::BestEffort => info!(
+                "Backpressure: switching to best-effort mode (lag={:?} > threshold={:?})",
+                current_lag, self.lag_threshold
+            ),
+            ReplayMode::Normal => info!(
+                "Backpressure: recovering to normal mode (lag={:?} < threshold={:?})",
+                current_lag, self.recovery_threshold
+            ),
+        }
+        debug!(
+            "Backpressure mode changed: {} -> {} (total transitions: {})",
+            old_mode, self.mode, self.total_transitions
+        );
     }
 
     /// Get current replay mode
@@ -224,12 +214,12 @@ impl BackpressureController {
         self.mode
     }
 
-    /// Check if flap limit was exceeded
+    /// Whether the flap limit was exceeded, which keeps the replay in best-effort mode
     pub fn is_flap_limited(&self) -> bool {
         self.flap_limit_exceeded
     }
 
-    /// Get drain timeout for graceful exit
+    /// How long operations already running get to finish when the replay ends early
     pub fn drain_timeout(&self) -> Duration {
         self.drain_timeout
     }
@@ -287,8 +277,17 @@ pub struct ReplayStats {
     pub skipped_operations: u64,
     /// Backpressure statistics (v0.8.9+)
     pub mode_transitions: u64,
-    /// Whether replay exited due to flap limit
-    pub flap_exit: bool,
+    /// Whether the mode switched more than `max_flaps_per_minute` times in a minute, so that
+    /// the replay stayed in best-effort mode for the rest of the log
+    pub best_effort_pinned: bool,
+    /// Whether the replay ended before the end of the log (an error without
+    /// `--continue-on-error`, an unreadable row, a crashed task)
+    pub stopped_early: bool,
+    /// Operations of the log that were never attempted, when the replay ended early
+    pub not_attempted: u64,
+    /// Operations still running when the replay ended early, and abandoned after
+    /// `drain_timeout`
+    pub abandoned_operations: u64,
     /// Operations that started their I/O (the lag below is measured over these)
     pub operations_started: u64,
     /// Lag at the start of an operation's I/O: actual start minus scheduled start, which
@@ -332,12 +331,25 @@ impl ReplayStats {
         out.push_str(&format!("  Completed: {}\n", self.completed_operations));
         out.push_str(&format!("  Failed: {}\n", self.failed_operations));
         out.push_str(&format!("  Skipped: {}\n", self.skipped_operations));
-        match self.time_ratio() {
+        if self.not_attempted > 0 {
+            out.push_str(&format!("  Not attempted: {}\n", self.not_attempted));
+        }
+        if self.abandoned_operations > 0 {
+            out.push_str(&format!(
+                "  Abandoned (still running when the replay stopped): {}\n",
+                self.abandoned_operations
+            ));
+        }
+        match self.time_ratio().filter(|_| !self.stopped_early) {
             Some(ratio) => out.push_str(&format!(
                 "  Replay time: {} vs original {} ({:.1}%)\n",
                 fmt_duration(self.replay_time),
                 fmt_duration(self.log_span),
                 ratio * 100.0
+            )),
+            None if self.stopped_early => out.push_str(&format!(
+                "  Replay time: {} (the replay stopped early)\n",
+                fmt_duration(self.replay_time)
             )),
             None => out.push_str(&format!(
                 "  Replay time: {} (the log spans no time)\n",
@@ -359,8 +371,10 @@ impl ReplayStats {
             "  Time in best-effort mode: {}\n",
             fmt_duration(self.best_effort_time)
         ));
-        if self.flap_exit {
-            out.push_str("  Exited due to flap limit (mode oscillation detected)\n");
+        if self.best_effort_pinned {
+            out.push_str(
+                "  Stayed in best-effort mode for the rest of the log (more than max_flaps_per_minute mode switches in a minute)\n",
+            );
         }
         out
     }
@@ -378,22 +392,45 @@ fn row_error(e: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(msg)
 }
 
-/// Abort every outstanding replay task and wait for each to finish, so that a strict
-/// failure return leaves no scheduled PUT/DELETE running behind it (dropping a
-/// `JoinHandle` only detaches its task).
-async fn abort_and_drain(tasks: &mut FuturesUnordered<tokio::task::JoinHandle<Result<()>>>) {
-    for task in tasks.iter_mut() {
-        task.abort();
-    }
-    while let Some(result) = tasks.next().await {
-        // A cancelled task is expected here; any other outcome is already being reported
-        // through the error the caller returns.
-        if let Err(e) = result {
-            if !e.is_cancelled() {
-                warn!("Replay task ended abnormally while aborting: {}", e);
-            }
+/// The error of a replay that ended before the end of the log: an operation failed without
+/// `--continue-on-error`, a row could not be read, or a task crashed. It carries the statistics
+/// so far (the `replay` command prints them before it exits with an error); find it with
+/// `anyhow::Error::downcast_ref`.
+#[derive(Debug)]
+pub struct ReplayStopped {
+    /// Why the replay stopped
+    pub reason: String,
+    /// The statistics when it stopped, with `not_attempted` and `abandoned_operations`
+    pub stats: ReplayStats,
+}
+
+impl std::fmt::Display for ReplayStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}\nThe replay ended early: {} of {} operations in the log were not attempted",
+            self.reason, self.stats.not_attempted, self.stats.total_operations
+        )?;
+        if self.stats.abandoned_operations > 0 {
+            write!(
+                f,
+                " and {} still running were abandoned after drain_timeout",
+                self.stats.abandoned_operations
+            )?;
         }
+        Ok(())
     }
+}
+
+impl std::error::Error for ReplayStopped {}
+
+/// How an operation task ended, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The operation ran and succeeded
+    Done,
+    /// The replay ended early before the operation started its I/O
+    NotStarted,
 }
 
 /// Main replay orchestrator with streaming op-log processing
@@ -421,7 +458,8 @@ async fn abort_and_drain(tasks: &mut FuturesUnordered<tokio::task::JoinHandle<Re
 /// starts, including the wait for a free place and for the operations it follows):
 /// 1. If lag > lag_threshold (default 5s), switch to best-effort mode
 /// 2. If lag < recovery_threshold (default 1s), recover to normal mode
-/// 3. If mode flaps > max_flaps_per_minute (default 3), exit gracefully
+/// 3. If the mode switches more than max_flaps_per_minute (default 3) times in a minute,
+///    stay in best-effort mode and finish the log
 ///
 /// # Example
 ///
@@ -598,6 +636,8 @@ struct Shared {
     /// The current mode; operations waiting for their time stop waiting when it becomes
     /// best-effort.
     mode_tx: tokio::sync::watch::Sender<ReplayMode>,
+    /// Set when the replay ends early: operations that have not started their I/O give up.
+    stop_tx: tokio::sync::watch::Sender<bool>,
     /// One permit for each operation whose I/O may be in progress (`max_concurrent`). An
     /// operation takes it only when it is about to start its I/O, after it has waited for its
     /// time and for the operations it follows, so a waiting operation never holds a place.
@@ -611,13 +651,12 @@ struct SharedInner {
     peak_lag: Duration,
     best_effort_since: Option<Instant>,
     best_effort_time: Duration,
-    /// The controller asked to stop (flap limit)
-    stop: bool,
 }
 
 impl Shared {
     fn new(controller: BackpressureController, max_concurrent: usize) -> Self {
         let (mode_tx, _) = tokio::sync::watch::channel(controller.mode());
+        let (stop_tx, _) = tokio::sync::watch::channel(false);
         Self {
             inner: std::sync::Mutex::new(SharedInner {
                 controller,
@@ -626,9 +665,9 @@ impl Shared {
                 peak_lag: Duration::ZERO,
                 best_effort_since: None,
                 best_effort_time: Duration::ZERO,
-                stop: false,
             }),
             mode_tx,
+            stop_tx,
             permits: tokio::sync::Semaphore::new(max_concurrent),
         }
     }
@@ -648,9 +687,7 @@ impl Shared {
             g.peak_lag = lag;
         }
         let before = g.controller.mode();
-        if !g.controller.update(lag) {
-            g.stop = true;
-        }
+        g.controller.update(lag);
         let after = g.controller.mode();
         if before != after {
             match after {
@@ -665,10 +702,6 @@ impl Shared {
         }
     }
 
-    fn stop_requested(&self) -> bool {
-        self.lock().stop
-    }
-
     fn drain_timeout(&self) -> Duration {
         self.lock().controller.drain_timeout()
     }
@@ -680,6 +713,7 @@ impl Shared {
             g.best_effort_time += since.elapsed();
         }
         stats.mode_transitions = g.controller.total_transitions();
+        stats.best_effort_pinned = g.controller.is_flap_limited();
         stats.operations_started = g.started;
         stats.peak_lag = g.peak_lag;
         stats.mean_lag = match g.started {
@@ -690,6 +724,69 @@ impl Shared {
     }
 }
 
+type Tasks = FuturesUnordered<tokio::task::JoinHandle<Result<Outcome>>>;
+
+/// End the replay early because of `reason`.
+///
+/// Operations that have not started their I/O give up at once (they are not attempted);
+/// operations already running get `drain_timeout` to finish, then are abandoned. The rest of
+/// the log is counted (not read into memory) so that the error can say how many operations
+/// were not attempted. Returns the error to return from the replay: a [`ReplayStopped`].
+async fn stop_early(
+    reason: anyhow::Error,
+    tasks: &mut Tasks,
+    shared: &Shared,
+    rest: impl Iterator<Item = Result<OpLogEntry>>,
+    mut stats: ReplayStats,
+    started_at: Option<Instant>,
+) -> anyhow::Error {
+    let reason = format!("{reason:#}");
+    warn!("Replay stopping early: {reason}");
+    shared.stop_tx.send_replace(true);
+
+    // Let the operations that are running finish, for at most drain_timeout
+    let deadline = Instant::now() + shared.drain_timeout();
+    while !tasks.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, tasks.next()).await {
+            Ok(Some(result)) => {
+                // The replay is ending anyway: further failures are only reported
+                let _ = handle_task_result(result, &mut stats, true);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if !tasks.is_empty() {
+        warn!(
+            "Replay stopping: {} operations still running after drain_timeout ({:?}) are abandoned",
+            tasks.len(),
+            shared.drain_timeout()
+        );
+        for task in tasks.iter_mut() {
+            task.abort();
+        }
+        while let Some(result) = tasks.next().await {
+            let _ = handle_task_result(result, &mut stats, true);
+        }
+    }
+
+    // Count the rest of the log: those operations were not attempted
+    for row in rest {
+        match row {
+            Ok(_) => stats.total_operations += 1,
+            Err(_) => stats.skipped_operations += 1,
+        }
+    }
+    stats.not_attempted = stats
+        .total_operations
+        .saturating_sub(stats.completed_operations + stats.failed_operations)
+        .saturating_sub(stats.abandoned_operations);
+    stats.stopped_early = true;
+    shared.finish(&mut stats);
+    stats.replay_time = started_at.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+    anyhow::Error::new(ReplayStopped { reason, stats })
+}
+
 /// The replay itself, against any [`OperationExecutor`].
 ///
 /// The reader submits one task for each row, at most `max_pending` unfinished at a time. A
@@ -697,6 +794,8 @@ impl Shared {
 /// the operations it follows, then takes one of `max_concurrent` places, measures its lag
 /// and runs its I/O. A task holds no place while it waits, and everything it waits for was
 /// submitted before it (the log order), so the waits cannot form a cycle.
+///
+/// If the replay ends early (see [`ReplayStopped`]) it returns that error.
 async fn replay_engine(
     config: ReplayRunConfig,
     options: ReplayOptions,
@@ -711,7 +810,7 @@ async fn replay_engine(
         .context("Failed to open streaming op-log reader")?;
 
     let mut stats = ReplayStats::default();
-    let mut tasks = FuturesUnordered::new();
+    let mut tasks: Tasks = FuturesUnordered::new();
     let max_concurrent = config
         .max_concurrent
         .unwrap_or(crate::constants::DEFAULT_REPLAY_MAX_CONCURRENT)
@@ -741,7 +840,15 @@ async fn replay_engine(
                 warn!("Skipping unreadable or unsupported op-log row: {:#}", e);
                 stats.skipped_operations += 1;
                 if !config.continue_on_error {
-                    return Err(row_error(e));
+                    return Err(stop_early(
+                        row_error(e),
+                        &mut tasks,
+                        &shared,
+                        stream_iter,
+                        stats,
+                        None,
+                    )
+                    .await);
                 }
             }
             None => {
@@ -784,136 +891,117 @@ async fn replay_engine(
     // Track previous timestamp for order validation
     let mut prev_time = first_time;
 
-    // Stream remaining operations
-    for entry_result in stream_iter {
-        // Take the results of operations that have finished, so that a strict failure is
-        // noticed while the log is still being read
-        while let Some(Some(result)) = tasks.next().now_or_never() {
-            if let Err(e) = handle_task_result(result, &mut stats, config.continue_on_error) {
-                abort_and_drain(&mut tasks).await;
-                return Err(e);
-            }
-        }
-
-        let entry = match entry_result {
-            Ok(e) => e,
-            Err(e) => {
-                warn!("Skipping unreadable or unsupported op-log row: {:#}", e);
-                stats.skipped_operations += 1;
-                if !config.continue_on_error {
-                    abort_and_drain(&mut tasks).await;
-                    return Err(row_error(e));
-                }
-                continue;
-            }
-        };
-
-        stats.total_operations += 1;
-
-        // Validate chronological order
-        if entry.start < prev_time {
-            let time_delta = prev_time.signed_duration_since(entry.start);
-            warn!(
-                "Out-of-order op-log entry detected during replay: operation #{} has start={}, previous={} (went back by {:?})",
-                stats.total_operations,
-                entry.start,
-                prev_time,
-                time_delta
-            );
-            // Continue anyway - we'll execute immediately (delay will be negative/zero)
-        }
-        prev_time = entry.start;
-        last_end = last_end.max(recorded_end(entry.start, entry.duration_ns));
-
-        // Calculate absolute delay from first operation
-        let elapsed = entry.start.signed_duration_since(first_time);
-        let delay = match elapsed.to_std() {
-            Ok(d) => Duration::from_secs_f64(d.as_secs_f64() / config.speed),
-            Err(_) => {
-                warn!("Negative timestamp offset detected, using zero delay");
-                Duration::ZERO
-            }
-        };
-
-        if shared.stop_requested() {
-            // Flap limit exceeded - initiate graceful exit
-            warn!(
-                "Backpressure: flap limit exceeded after {} ops, draining {} in-flight tasks (timeout: {:?})",
-                stats.total_operations,
-                tasks.len(),
-                shared.drain_timeout()
-            );
-
-            // Drain with timeout
-            let drain_timeout = shared.drain_timeout();
-            let drain_start = Instant::now();
-            while !tasks.is_empty() && drain_start.elapsed() < drain_timeout {
-                if let Ok(Some(result)) =
-                    tokio::time::timeout(Duration::from_millis(100), tasks.next()).await
-                {
-                    handle_task_result(result, &mut stats, true)?; // Always continue on error during drain
+    // Stream remaining operations. `stopped` is why the replay ends early, if it does.
+    let stopped: Option<anyhow::Error> = 'run: {
+        for entry_result in stream_iter.by_ref() {
+            // Take the results of operations that have finished, so that a failure is
+            // noticed while the log is still being read
+            while let Some(Some(result)) = tasks.next().now_or_never() {
+                if let Err(e) = handle_task_result(result, &mut stats, config.continue_on_error) {
+                    break 'run Some(e);
                 }
             }
 
-            if !tasks.is_empty() {
+            let entry = match entry_result {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("Skipping unreadable or unsupported op-log row: {:#}", e);
+                    stats.skipped_operations += 1;
+                    if !config.continue_on_error {
+                        break 'run Some(row_error(e));
+                    }
+                    continue;
+                }
+            };
+
+            stats.total_operations += 1;
+
+            // Validate chronological order
+            if entry.start < prev_time {
+                let time_delta = prev_time.signed_duration_since(entry.start);
                 warn!(
-                    "Backpressure: drain timeout reached, {} tasks still in-flight (abandoned)",
-                    tasks.len()
+                    "Out-of-order op-log entry detected during replay: operation #{} has start={}, previous={} (went back by {:?})",
+                    stats.total_operations,
+                    entry.start,
+                    prev_time,
+                    time_delta
+                );
+                // Continue anyway - we'll execute immediately (delay will be negative/zero)
+            }
+            prev_time = entry.start;
+            last_end = last_end.max(recorded_end(entry.start, entry.duration_ns));
+
+            // Calculate absolute delay from first operation
+            let elapsed = entry.start.signed_duration_since(first_time);
+            let delay = match elapsed.to_std() {
+                Ok(d) => Duration::from_secs_f64(d.as_secs_f64() / config.speed),
+                Err(_) => {
+                    warn!("Negative timestamp offset detected, using zero delay");
+                    Duration::ZERO
+                }
+            };
+
+            // Spawn the operation; it measures its own lag when its I/O starts
+            let uri = destination_uri(&entry, remap_engine.as_ref(), config.target_uri.as_deref());
+            let gate = order
+                .as_mut()
+                .map(|o| o.gate(&entry, order_key(&entry, &uri)));
+            tasks.push(spawn_operation(
+                entry,
+                uri,
+                replay_epoch,
+                delay,
+                shared.clone(),
+                executor.clone(),
+                gate,
+            ));
+
+            // Bound how far the reader runs ahead (memory only; not a concurrency limit)
+            while tasks.len() >= max_pending {
+                if let Some(result) = tasks.next().await {
+                    if let Err(e) = handle_task_result(result, &mut stats, config.continue_on_error)
+                    {
+                        break 'run Some(e);
+                    }
+                }
+            }
+
+            // Log progress periodically
+            if stats.total_operations % 1000 == 0 {
+                debug!(
+                    "Progress: {} operations processed, {} tasks pending, mode={}",
+                    stats.total_operations,
+                    tasks.len(),
+                    *shared.mode_tx.borrow()
                 );
             }
-
-            stats.flap_exit = true;
-            break;
         }
 
-        // Spawn the operation; it measures its own lag when its I/O starts
-        let uri = destination_uri(&entry, remap_engine.as_ref(), config.target_uri.as_deref());
-        let gate = order
-            .as_mut()
-            .map(|o| o.gate(&entry, order_key(&entry, &uri)));
-        tasks.push(spawn_operation(
-            entry,
-            uri,
-            replay_epoch,
-            delay,
-            shared.clone(),
-            executor.clone(),
-            gate,
-        ));
+        info!(
+            "Finished streaming {} operations, waiting for {} remaining tasks",
+            stats.total_operations,
+            tasks.len()
+        );
 
-        // Bound how far the reader runs ahead (memory only; not a concurrency limit)
-        while tasks.len() >= max_pending {
-            if let Some(result) = tasks.next().await {
-                if let Err(e) = handle_task_result(result, &mut stats, config.continue_on_error) {
-                    abort_and_drain(&mut tasks).await;
-                    return Err(e);
-                }
+        // Wait for all remaining tasks to complete
+        while let Some(result) = tasks.next().await {
+            if let Err(e) = handle_task_result(result, &mut stats, config.continue_on_error) {
+                break 'run Some(e);
             }
         }
+        None
+    };
 
-        // Log progress periodically
-        if stats.total_operations % 1000 == 0 {
-            debug!(
-                "Progress: {} operations processed, {} tasks pending, mode={}",
-                stats.total_operations,
-                tasks.len(),
-                *shared.mode_tx.borrow()
-            );
-        }
-    }
-
-    info!(
-        "Finished streaming {} operations, waiting for {} remaining tasks",
-        stats.total_operations,
-        tasks.len()
-    );
-
-    // Wait for all remaining tasks to complete
-    while let Some(result) = tasks.next().await {
-        if let Err(e) = handle_task_result(result, &mut stats, config.continue_on_error) {
-            abort_and_drain(&mut tasks).await;
-            return Err(e);
-        }
+    if let Some(reason) = stopped {
+        return Err(stop_early(
+            reason,
+            &mut tasks,
+            &shared,
+            stream_iter,
+            stats,
+            Some(replay_epoch),
+        )
+        .await);
     }
 
     // Record the lag and backpressure statistics
@@ -932,14 +1020,14 @@ async fn replay_engine(
         stats.skipped_operations
     );
     info!(
-        "Replay time {:?} vs original {:?}; lag at start: mean {:?}, peak {:?}; {} mode transitions, best_effort_time={:?}, flap_exit={}",
+        "Replay time {:?} vs original {:?}; lag at start: mean {:?}, peak {:?}; {} mode transitions, best_effort_time={:?}, best_effort_pinned={}",
         stats.replay_time,
         stats.log_span,
         stats.mean_lag,
         stats.peak_lag,
         stats.mode_transitions,
         stats.best_effort_time,
-        stats.flap_exit
+        stats.best_effort_pinned
     );
 
     Ok(stats)
@@ -954,8 +1042,21 @@ fn order_key(entry: &OpLogEntry, uri: &Result<String>) -> String {
     }
 }
 
+/// Wait for `fut` unless the replay ends early first (then `None`).
+async fn unless_stopped<F: std::future::Future>(
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    fut: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => None,
+        out = fut => Some(out),
+    }
+}
+
 /// Spawn a single operation: it waits for its scheduled time, for the operations it follows
-/// and for a free place, then runs. See [`replay_engine`].
+/// and for a free place, then runs. See [`replay_engine`]. If the replay ends early before
+/// its I/O has started, it gives up ([`Outcome::NotStarted`]).
 fn spawn_operation(
     entry: OpLogEntry,
     uri: Result<String>,
@@ -964,9 +1065,19 @@ fn spawn_operation(
     shared: Arc<Shared>,
     executor: Arc<dyn OperationExecutor>,
     gate: Option<OrderGate>,
-) -> tokio::task::JoinHandle<Result<()>> {
+) -> tokio::task::JoinHandle<Result<Outcome>> {
     tokio::spawn(async move {
         let target_time = replay_epoch + delay;
+        let mut stop = shared.stop_tx.subscribe();
+
+        // Order per object (only with ReplayOptions::object_order): what this operation must
+        // wait for, and the signal it gives when it ends. A sender that is gone counts as
+        // finished, so a failed or aborted operation never holds up the ones behind it.
+        // `_done` is dropped (and signals) when this task ends, however it ends.
+        let (waits, _done) = match gate {
+            Some(gate) => (gate.waits, Some(gate.done)),
+            None => (Vec::new(), None),
+        };
 
         // Wait for the scheduled time on the shared precise timer (one thread serves all
         // waiting operations, so they use no blocking-pool threads), unless the replay is in
@@ -974,51 +1085,59 @@ fn spawn_operation(
         // when the mode changes.
         let mut mode = shared.mode_tx.subscribe();
         if *mode.borrow_and_update() == ReplayMode::Normal && target_time > Instant::now() {
-            tokio::select! {
-                _ = PreciseTimer::global().sleep_until(target_time) => {}
-                _ = mode.wait_for(|m| *m == ReplayMode::BestEffort) => {}
+            let waited = unless_stopped(&mut stop, async {
+                tokio::select! {
+                    _ = PreciseTimer::global().sleep_until(target_time) => {}
+                    _ = mode.wait_for(|m| *m == ReplayMode::BestEffort) => {}
+                }
+            })
+            .await;
+            if waited.is_none() {
+                return Ok(Outcome::NotStarted);
             }
         }
 
-        // Order per object (only with ReplayOptions::object_order): wait for the operations
-        // this one must follow. A sender that is gone counts as finished, so a failed or
-        // aborted operation never holds up the ones behind it. `_done` is dropped (and
-        // signals) when this task ends.
-        let _done = match gate {
-            Some(gate) => {
-                for mut wait in gate.waits {
-                    let _ = wait.wait_for(|finished| *finished).await;
-                }
-                Some(gate.done)
+        // Wait for the operations this one must follow
+        for mut wait in waits {
+            if unless_stopped(&mut stop, wait.wait_for(|finished| *finished))
+                .await
+                .is_none()
+            {
+                return Ok(Outcome::NotStarted);
             }
-            None => None,
-        };
+        }
 
         let uri = uri?;
 
         // Take a place only now: operations that wait for their time or for other
         // operations do not use up `max_concurrent`.
-        let _place = shared.permits.acquire().await.ok();
+        let Some(place) = unless_stopped(&mut stop, shared.permits.acquire()).await else {
+            return Ok(Outcome::NotStarted);
+        };
+        let _place = place.ok();
 
         // The lag of this operation: when its I/O starts against when it was scheduled,
         // including all the waiting above
         shared.record_start(Instant::now().saturating_duration_since(target_time));
 
         debug!("Executing {:?} on {}", entry.op, uri);
-        executor.execute(&entry, &uri).await
+        executor.execute(&entry, &uri).await?;
+        Ok(Outcome::Done)
     })
 }
 
 /// Handle task result and update statistics
 fn handle_task_result(
-    result: Result<Result<()>, tokio::task::JoinError>,
+    result: Result<Result<Outcome>, tokio::task::JoinError>,
     stats: &mut ReplayStats,
     continue_on_error: bool,
 ) -> Result<()> {
     match result {
-        Ok(Ok(())) => {
+        Ok(Ok(Outcome::Done)) => {
             stats.completed_operations += 1;
         }
+        // Gave up because the replay ended early: counted as not attempted by the caller
+        Ok(Ok(Outcome::NotStarted)) => {}
         Ok(Err(e)) => {
             stats.failed_operations += 1;
             if continue_on_error {
@@ -1027,12 +1146,16 @@ fn handle_task_result(
                 return Err(e).context("Operation failed");
             }
         }
+        // Aborted after drain_timeout, while running
+        Err(e) if e.is_cancelled() => {
+            stats.abandoned_operations += 1;
+        }
         Err(e) => {
             stats.failed_operations += 1;
             if continue_on_error {
                 warn!("Task panicked (continuing): {}", e);
             } else {
-                return Err(e.into());
+                return Err(anyhow::Error::new(e).context("An operation task crashed"));
             }
         }
     }
@@ -1166,12 +1289,12 @@ mod tests {
         );
 
         // Low lag - should stay in Normal mode
-        assert!(controller.update(Duration::from_secs(2)));
+        controller.update(Duration::from_secs(2));
         assert_eq!(controller.mode(), ReplayMode::Normal);
         assert_eq!(controller.total_transitions(), 0);
 
         // High lag - should switch to BestEffort
-        assert!(controller.update(Duration::from_secs(6)));
+        controller.update(Duration::from_secs(6));
         assert_eq!(controller.mode(), ReplayMode::BestEffort);
         assert_eq!(controller.total_transitions(), 1);
     }
@@ -1199,8 +1322,10 @@ mod tests {
         assert_eq!(controller.total_transitions(), 2);
     }
 
+    /// After more switches than `max_flaps_per_minute` in a minute the controller stays in
+    /// best-effort mode, however low the lag gets afterwards.
     #[test]
-    fn test_backpressure_controller_flap_exit() {
+    fn test_backpressure_controller_stays_in_best_effort_after_the_flap_limit() {
         let mut controller = BackpressureController::new(
             Duration::from_secs(5),
             Duration::from_secs(1),
@@ -1209,17 +1334,41 @@ mod tests {
         );
 
         // First cycle: Normal -> BestEffort
-        assert!(controller.update(Duration::from_secs(6)));
+        controller.update(Duration::from_secs(6));
         assert_eq!(controller.mode(), ReplayMode::BestEffort);
 
         // Second transition: BestEffort -> Normal
-        assert!(controller.update(Duration::from_millis(500)));
+        controller.update(Duration::from_millis(500));
         assert_eq!(controller.mode(), ReplayMode::Normal);
+        assert!(!controller.is_flap_limited());
 
-        // Third transition should trigger flap exit
-        let should_continue = controller.update(Duration::from_secs(6));
-        assert!(!should_continue);
+        // The third switch is one too many: best-effort for good
+        controller.update(Duration::from_secs(6));
         assert!(controller.is_flap_limited());
+        assert_eq!(controller.mode(), ReplayMode::BestEffort);
+        assert_eq!(controller.total_transitions(), 3);
+
+        // No lag brings it back
+        controller.update(Duration::ZERO);
+        controller.update(Duration::ZERO);
+        assert_eq!(controller.mode(), ReplayMode::BestEffort);
+        assert_eq!(controller.total_transitions(), 3);
+    }
+
+    /// The switch that exceeds the limit may be the one back to normal mode: it is not made.
+    #[test]
+    fn test_backpressure_controller_the_switch_back_over_the_limit_is_not_made() {
+        let mut controller = BackpressureController::new(
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            1,
+            Duration::from_secs(10),
+        );
+        controller.update(Duration::from_secs(6)); // transition 1: best-effort
+        controller.update(Duration::ZERO); // transition 2 would exceed the limit
+        assert!(controller.is_flap_limited());
+        assert_eq!(controller.mode(), ReplayMode::BestEffort);
+        assert_eq!(controller.total_transitions(), 1);
     }
 
     #[test]
@@ -1246,7 +1395,9 @@ mod tests {
         assert_eq!(stats.failed_operations, 0);
         assert_eq!(stats.skipped_operations, 0);
         assert_eq!(stats.mode_transitions, 0);
-        assert!(!stats.flap_exit);
+        assert!(!stats.best_effort_pinned);
+        assert!(!stats.stopped_early);
+        assert_eq!(stats.not_attempted, 0);
         assert_eq!(stats.peak_lag, Duration::ZERO);
         assert_eq!(stats.best_effort_time, Duration::ZERO);
     }
@@ -1425,6 +1576,9 @@ mod tests {
     // Order of dependent operations, against a store with delays (no files)
     // ==========================================================================
 
+    /// An operation with this `bytes` makes the fake store panic (a crashed task).
+    const CRASH: u64 = 999_999;
+
     /// One operation the fake store saw.
     #[derive(Debug, Clone)]
     struct Seen {
@@ -1495,6 +1649,9 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
             Box::pin(async move {
                 let started = Instant::now();
+                if entry.bytes == CRASH {
+                    panic!("the store crashed");
+                }
                 let result = match entry.op {
                     OpType::PUT => {
                         let _turn = match &self.write_lock {
@@ -2098,6 +2255,338 @@ mod tests {
             stats.replay_time
         );
         assert!(stats.mode_transitions >= 1);
+    }
+
+    // ==========================================================================
+    // Stopping early, and staying in best-effort mode
+    // ==========================================================================
+
+    /// Capture what the tracing macros write while `f` runs on this thread.
+    fn captured_log(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = sink.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_controller_says_once_that_it_stays_in_best_effort_mode() {
+        let log = captured_log(|| {
+            let mut controller = BackpressureController::new(
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                1,
+                Duration::from_secs(10),
+            );
+            controller.update(Duration::from_secs(6));
+            for _ in 0..50 {
+                controller.update(Duration::ZERO);
+                controller.update(Duration::from_secs(9));
+            }
+            assert!(controller.is_flap_limited());
+        });
+        assert_eq!(
+            log.matches("staying in best-effort mode").count(),
+            1,
+            "{log}"
+        );
+    }
+
+    /// The `stop` log of the issue in small, run with room for one operation (max_concurrent 1
+    /// and `one_pending`) so that
+    /// the sequence is the same every time: a slow write, then an operation that starts late
+    /// (best-effort mode), then one that is due much later and starts at once (back to normal
+    /// mode); two rounds make four switches, which is one more than allowed. Then 30 small
+    /// writes and one due after 30 s.
+    fn flapping_rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for round in 0..2 {
+            let t = 1000.0 * round as f64;
+            rows.push(row(t, "PUT", &format!("slow{round}"), 80, Some(5.0)));
+            rows.push(row(t + 10.0, "PUT", &format!("late{round}"), 1, Some(5.0)));
+            rows.push(row(
+                t + 500.0,
+                "PUT",
+                &format!("quiet{round}"),
+                1,
+                Some(5.0),
+            ));
+        }
+        for i in 0..30 {
+            rows.push(row(
+                2000.0 + 5.0 * i as f64,
+                "PUT",
+                &format!("rest{i}"),
+                1,
+                Some(1.0),
+            ));
+        }
+        rows.push(row(30_000.0, "PUT", "far", 1, Some(1.0)));
+        rows
+    }
+
+    fn flapping_config(c: &mut ReplayRunConfig) {
+        c.max_concurrent = Some(1);
+        c.backpressure = Some(crate::config::ReplayConfig {
+            lag_threshold: Duration::from_millis(30),
+            recovery_threshold: Duration::from_millis(10),
+            max_flaps_per_minute: 3,
+            ..crate::config::ReplayConfig::default()
+        });
+    }
+
+    fn one_pending() -> ReplayOptions {
+        ReplayOptions {
+            object_order: true,
+            max_pending: 1,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_too_many_mode_switches_the_replay_stays_in_best_effort_mode_and_finishes_the_log(
+    ) {
+        let store = FakeStore::new(1);
+        let rows = flapping_rows();
+        let stats = replay_with(&store, &rows, one_pending(), flapping_config)
+            .await
+            .expect("the replay must not stop at the flap limit");
+        assert_eq!(stats.total_operations, rows.len() as u64);
+        assert_eq!(stats.completed_operations, rows.len() as u64);
+        assert_eq!(stats.not_attempted, 0);
+        assert!(stats.best_effort_pinned, "{stats:?}");
+        assert!(!stats.stopped_early);
+        assert_eq!(stats.mode_transitions, 3, "{stats:?}");
+        assert!(stats.summary().contains("Stayed in best-effort mode"));
+        // pinned in best-effort mode, the operation due after 30 s did not wait for its time
+        assert!(
+            stats.replay_time < Duration::from_secs(10),
+            "the last operation, due after 30 s, waited for its time: {:?}",
+            stats.replay_time
+        );
+    }
+
+    /// The control: with the limit not reached, normal mode comes back and the last
+    /// operation waits for its time (shortened here to 1.5 s after the rest).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn below_the_flap_limit_normal_mode_comes_back_and_timing_is_kept() {
+        let store = FakeStore::new(1);
+        let mut rows = flapping_rows();
+        rows.pop();
+        rows.push(row(3500.0, "PUT", "last", 1, Some(1.0)));
+        let stats = replay_with(&store, &rows, one_pending(), |c| {
+            c.max_concurrent = Some(1);
+            c.backpressure = Some(crate::config::ReplayConfig {
+                lag_threshold: Duration::from_millis(30),
+                recovery_threshold: Duration::from_millis(10),
+                max_flaps_per_minute: 100,
+                ..crate::config::ReplayConfig::default()
+            })
+        })
+        .await
+        .unwrap();
+        assert!(!stats.best_effort_pinned);
+        assert_eq!(stats.mode_transitions, 4);
+        assert!(
+            stats.replay_time >= Duration::from_millis(3000),
+            "{:?}",
+            stats.replay_time
+        );
+    }
+
+    fn downcast_stopped(e: &anyhow::Error) -> &ReplayStopped {
+        e.downcast_ref::<ReplayStopped>()
+            .unwrap_or_else(|| panic!("not a ReplayStopped: {e:#}"))
+    }
+
+    /// An operation fails (the read of an object nobody wrote) without --continue-on-error:
+    /// the replay ends early with an error that says how many operations were not attempted,
+    /// and the ones due later do not run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_operation_ends_the_replay_with_the_count_of_operations_not_attempted() {
+        let store = FakeStore::new(1);
+        let mut rows = vec![
+            row(0.0, "PUT", "a", 1, Some(1.0)),
+            row(10.0, "PUT", "b", 1, Some(1.0)),
+            row(20.0, "PUT", "c", 1, Some(1.0)),
+            row(30.0, "GET", "missing", 0, Some(1.0)),
+        ];
+        for i in 0..5 {
+            rows.push(row(
+                3000.0 + i as f64,
+                "PUT",
+                &format!("later{i}"),
+                1,
+                Some(1.0),
+            ));
+        }
+        // room for two pending operations only: most of the log is not even read when the
+        // operation fails, and is counted afterwards
+        let options = ReplayOptions {
+            object_order: true,
+            max_pending: 2,
+        };
+        let err = replay_with(&store, &rows, options, |_| {})
+            .await
+            .expect_err("a strict replay must stop at the failed operation");
+        let stopped = downcast_stopped(&err);
+        let stats = &stopped.stats;
+        assert!(stats.stopped_early);
+        assert_eq!(stats.total_operations, 9, "the whole log is counted");
+        assert_eq!(stats.completed_operations, 3);
+        assert_eq!(stats.failed_operations, 1);
+        assert_eq!(stats.not_attempted, 5);
+        let shown = err.to_string();
+        assert!(shown.contains("5 of 9 operations"), "{shown}");
+        assert!(shown.contains("not attempted"), "{shown}");
+        assert!(shown.contains("not found"), "the reason is shown: {shown}");
+        assert!(store.all(OpType::PUT, "/later0").is_empty());
+        assert!(stats.summary().contains("Not attempted: 5"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unreadable_row_ends_the_replay_and_the_rest_of_the_log_is_counted() {
+        let store = FakeStore::new(1);
+        let rows = [
+            row(0.0, "PUT", "a", 1, Some(1.0)),
+            row(10.0, "PUT", "b", 1, Some(1.0)),
+            // not an operation the replay supports
+            row(20.0, "DELETE_PREFIX", "dir", 0, Some(1.0)),
+            row(3000.0, "PUT", "c", 1, Some(1.0)),
+            row(3010.0, "PUT", "d", 1, Some(1.0)),
+            row(3020.0, "PUT", "e", 1, Some(1.0)),
+        ];
+        let err = replay_on(&store, &rows, true, |_| {})
+            .await
+            .expect_err("a strict replay must stop at an unsupported row");
+        let stopped = downcast_stopped(&err);
+        let stats = &stopped.stats;
+        assert_eq!(stats.total_operations, 5, "five rows are operations");
+        assert_eq!(stats.skipped_operations, 1);
+        assert!(stats.not_attempted >= 3, "{stats:?}");
+        assert_eq!(
+            stats.not_attempted + stats.completed_operations + stats.failed_operations,
+            5
+        );
+        assert!(err.to_string().contains("DELETE_PREFIX"));
+        assert!(store.all(OpType::PUT, "/c").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unreadable_first_row_also_reports_the_operations_not_attempted() {
+        let store = FakeStore::new(1);
+        let rows = [
+            row(0.0, "DELETE_PREFIX", "dir", 0, Some(1.0)),
+            row(10.0, "PUT", "a", 1, Some(1.0)),
+            row(20.0, "PUT", "b", 1, Some(1.0)),
+        ];
+        let err = replay_on(&store, &rows, true, |_| {}).await.unwrap_err();
+        let stats = &downcast_stopped(&err).stats;
+        assert_eq!(stats.not_attempted, 2);
+        assert_eq!(stats.total_operations, 2);
+        assert!(store.seen().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crashed_task_ends_the_replay_unless_it_continues_on_error() {
+        let store = FakeStore::new(1);
+        let rows = [
+            row(0.0, "PUT", "a", 1, Some(1.0)),
+            row(10.0, "PUT", "crash", CRASH, Some(1.0)),
+            row(3000.0, "PUT", "b", 1, Some(1.0)),
+        ];
+        let err = replay_on(&store, &rows, true, |_| {}).await.unwrap_err();
+        let stats = &downcast_stopped(&err).stats;
+        assert_eq!(stats.failed_operations, 1);
+        assert_eq!(stats.not_attempted, 1);
+        assert!(err.to_string().contains("crashed"), "{err:#}");
+
+        let store = FakeStore::new(1);
+        let stats = replay_on(&store, &rows, true, |c| c.continue_on_error = true)
+            .await
+            .unwrap();
+        assert_eq!(stats.failed_operations, 1);
+        assert_eq!(stats.completed_operations, 2);
+    }
+
+    /// `drain_timeout` is how long an early end waits for operations that are running. A write
+    /// that takes 400 ms is running when another operation fails: with a drain_timeout of 5 s
+    /// it finishes, with one of 20 ms it is abandoned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drain_timeout_is_how_long_running_operations_get_when_the_replay_ends_early() {
+        let rows = [
+            row(0.0, "PUT", "slow", 400, Some(1.0)),
+            row(20.0, "GET", "missing", 0, Some(1.0)),
+            row(3000.0, "PUT", "later", 1, Some(1.0)),
+        ];
+        let with_drain = |drain: Duration| {
+            move |c: &mut ReplayRunConfig| {
+                c.backpressure = Some(crate::config::ReplayConfig {
+                    drain_timeout: drain,
+                    ..crate::config::ReplayConfig::default()
+                })
+            }
+        };
+
+        let store = FakeStore::new(1);
+        let err = replay_on(&store, &rows, true, with_drain(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        let stats = &downcast_stopped(&err).stats;
+        assert_eq!(stats.abandoned_operations, 0);
+        assert_eq!(stats.completed_operations, 1, "the running write finished");
+        assert_eq!(stats.not_attempted, 1);
+        assert_eq!(store.all(OpType::PUT, "/slow").len(), 1);
+
+        let store = FakeStore::new(1);
+        let err = replay_on(&store, &rows, true, with_drain(Duration::from_millis(20)))
+            .await
+            .unwrap_err();
+        let stats = &downcast_stopped(&err).stats;
+        assert_eq!(stats.abandoned_operations, 1, "{stats:?}");
+        assert_eq!(stats.completed_operations, 0);
+        assert!(err.to_string().contains("abandoned"), "{err:#}");
+        assert!(
+            store.all(OpType::PUT, "/slow").is_empty(),
+            "it never finished"
+        );
+    }
+
+    /// With --continue-on-error the replay runs to the end and reports failures in the stats
+    /// (the command then exits non-zero).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn with_continue_on_error_the_replay_runs_to_the_end() {
+        let store = FakeStore::new(1);
+        let rows = [
+            row(0.0, "GET", "missing", 0, Some(1.0)),
+            row(10.0, "PUT", "a", 1, Some(1.0)),
+        ];
+        let stats = replay_on(&store, &rows, true, |c| c.continue_on_error = true)
+            .await
+            .unwrap();
+        assert_eq!(stats.failed_operations, 1);
+        assert_eq!(stats.completed_operations, 1);
+        assert!(!stats.stopped_early);
     }
 
     #[test]
