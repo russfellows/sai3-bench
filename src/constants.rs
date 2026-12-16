@@ -391,6 +391,49 @@ pub const DEFAULT_REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REPLAY_MAX_CONCURRENT: usize = 1000;
 
 // =============================================================================
+// Engine Replay Defaults
+// =============================================================================
+
+/// Reads in flight at once per engine, shared by all loads of the engine
+pub const DEFAULT_ENGINE_READS: usize = 4;
+
+/// Writes in flight at once per engine
+pub const DEFAULT_ENGINE_WRITES: usize = 4;
+
+/// Alignment of the data buffers of engine replay (one page; also what O_DIRECT wants)
+pub const ENGINE_BUFFER_ALIGN: usize = 4096;
+
+/// Read buffers kept for reuse are bounded to this many bytes in total; a buffer that
+/// would take the pool above it is freed instead.
+pub const ENGINE_READ_POOL_MAX_IDLE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Bytes of write buffers that exist at once (being prepared, prepared, or being written),
+/// for all engines together. A single write larger than this is still allowed, alone.
+pub const ENGINE_WRITE_BUFFER_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Writes per engine whose data is prepared ahead of the time they are due
+pub const ENGINE_WRITE_PREP_AHEAD: usize = 4;
+
+/// Background threads that fill write buffers
+pub const ENGINE_WRITE_PREP_THREADS: usize = 2;
+
+/// Buffer for the replay log (written off the hot path)
+pub const ENGINE_LOG_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// A load of more than this many reads is a "large load" in the report
+pub const DEFAULT_REPORT_LARGE_LOAD_READS: usize = 100;
+
+/// Load times above these (in seconds) are counted in the report
+pub const DEFAULT_REPORT_SLOW_LOAD_SECS: [f64; 3] = [0.5, 1.0, 2.0];
+
+/// Interval of the write backlog sample series of the report, in seconds
+pub const DEFAULT_REPORT_BACKLOG_SAMPLE_SECS: u64 = 10;
+
+/// The step between the starting points of consecutive engines is this fraction of the number
+/// of minutes in the range (the golden ratio conjugate), moved to the nearest coprime number
+pub const ENGINE_START_STEP_FRACTION: f64 = 0.618_033_988_749_894_9;
+
+// =============================================================================
 // Sleep Durations (polling, monitoring, rate limiting)
 // =============================================================================
 

@@ -425,7 +425,7 @@ impl OrderState {
         let key = format!("{}{}", entry.endpoint, entry.file);
         let waits = self.tracker.register(key, is_write, rx, |h| !*h.borrow());
         self.registered += 1;
-        if self.registered % ORDER_PRUNE_INTERVAL == 0 {
+        if self.registered.is_multiple_of(ORDER_PRUNE_INTERVAL) {
             self.tracker.prune(|h| !*h.borrow());
         }
         OrderGate {

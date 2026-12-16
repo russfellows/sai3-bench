@@ -1,0 +1,420 @@
+//! Engine replay on real storage (`file://` and `direct://` under the build's target directory).
+//! The traces are made up.
+
+use sai3_bench::engine_replay::core::Timing;
+use sai3_bench::engine_replay::real_driver::{
+    engine_folder, run_real, verify_start_state, EngineSetup, RealParams,
+};
+use sai3_bench::engine_replay::start::StartRange;
+use sai3_bench::engine_replay::store::{EngineStore, S3dlioStore};
+use sai3_bench::engine_replay::trace::{load_trace, objects_present_at, Trace, TraceOptions};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const SEC: i64 = 1_000_000_000;
+const MS: i64 = 1_000_000;
+
+fn scratch() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new().tempdir_in(root).unwrap()
+}
+
+/// Write a trace file from rows `(op, thread, object, start_ns, end_ns, bytes)`.
+fn write_trace(path: &Path, rows: &[(&str, u32, &str, i64, i64, u64)]) {
+    let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+    let mut text = String::from(
+        "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+    );
+    for (i, (op, thread, object, s, e, bytes)) in rows.iter().enumerate() {
+        let st = base + chrono::Duration::nanoseconds(*s);
+        let en = base + chrono::Duration::nanoseconds(*e);
+        text.push_str(&format!(
+            "{i}\t{thread}\t{op}\tc\t1\t{bytes}\tfile://\t{object}\t\t{}\t\t{}\t{}\n",
+            st.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            en.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            e - s
+        ));
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+fn trace(path: &Path) -> Arc<Trace> {
+    Arc::new(
+        load_trace(
+            path,
+            TraceOptions {
+                continue_on_error: false,
+                require_load_numbers: true,
+            },
+        )
+        .unwrap(),
+    )
+}
+
+/// Make the objects present at each engine's starting point exist, with their sizes (what a
+/// prefill does), by plain file writes.
+fn make_start_state(t: &Trace, root: &Path, engines: &[EngineSetup]) {
+    for e in engines {
+        let folder = root.join(format!("engine-{:04}", e.number));
+        std::fs::create_dir_all(&folder).unwrap();
+        for o in objects_present_at(t, e.start_point_ns) {
+            std::fs::write(folder.join(&o.name), vec![7u8; o.bytes as usize]).unwrap();
+        }
+    }
+}
+
+fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing) -> RealParams {
+    RealParams {
+        trace: Arc::clone(t),
+        engines: engines.to_vec(),
+        timing,
+        reads: 4,
+        writes: 4,
+        stop_issuing_at: None,
+        target: target.to_string(),
+        continue_on_error: false,
+        log_path: None,
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A trace of three minutes: objects written early, loads of reads at 61 s and 121 s, writes and
+/// deletes among them.
+fn three_minute_trace(path: &Path, sizes: [u64; 3]) {
+    write_trace(
+        path,
+        &[
+            ("PUT", 0, "a", 0, 2 * MS, sizes[0]),
+            ("PUT", 0, "b", 10 * MS, 12 * MS, sizes[1]),
+            ("PUT", 0, "gone", 20 * MS, 22 * MS, sizes[2]),
+            // minute 1
+            ("GET", 1, "a", 61 * SEC, 61 * SEC + 3 * MS, sizes[0]),
+            ("GET", 1, "b", 61 * SEC, 61 * SEC + 4 * MS, sizes[1]),
+            (
+                "PUT",
+                0,
+                "c",
+                61 * SEC + 6 * MS,
+                61 * SEC + 8 * MS,
+                sizes[0],
+            ),
+            (
+                "DELETE",
+                0,
+                "gone",
+                61 * SEC + 9 * MS,
+                61 * SEC + 10 * MS,
+                0,
+            ),
+            (
+                "GET",
+                2,
+                "a",
+                61 * SEC + 50 * MS,
+                61 * SEC + 52 * MS,
+                sizes[0],
+            ),
+            // minute 2
+            ("GET", 3, "c", 121 * SEC, 121 * SEC + 3 * MS, sizes[0]),
+            (
+                "PUT",
+                0,
+                "b",
+                121 * SEC + 5 * MS,
+                121 * SEC + 8 * MS,
+                sizes[2],
+            ),
+            (
+                "GET",
+                4,
+                "b",
+                121 * SEC + 30 * MS,
+                121 * SEC + 33 * MS,
+                sizes[2],
+            ),
+            (
+                "DELETE",
+                0,
+                "a",
+                121 * SEC + 40 * MS,
+                121 * SEC + 41 * MS,
+                0,
+            ),
+        ],
+    );
+}
+
+fn list_dir(folder: &Path) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = std::fs::read_dir(folder)
+        .map(|rd| {
+            rd.map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().to_string(),
+                    e.metadata().unwrap().len(),
+                )
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Two engines at different minutes of the trace, each in its own folder, on `scheme://`.
+fn two_engines_from_the_middle(scheme: &str, sizes: [u64; 3]) {
+    let dir = scratch();
+    let tracefile = dir.path().join("trace.tsv");
+    three_minute_trace(&tracefile, sizes);
+    let t = trace(&tracefile);
+    let range = StartRange::new(Duration::from_secs(60), Duration::from_secs(120)).unwrap();
+    let engines: Vec<EngineSetup> = (1..=2)
+        .map(|n| EngineSetup {
+            number: n,
+            start_point_ns: range.start_ns_of(u64::from(n - 1)),
+        })
+        .collect();
+    assert_eq!(engines[0].start_point_ns, 60 * SEC);
+    assert_eq!(engines[1].start_point_ns, 120 * SEC);
+    let root = dir.path().join("data");
+    make_start_state(&t, &root, &engines);
+    let target = format!("{scheme}://{}", root.display());
+    let rt = runtime();
+    let store = Arc::new(S3dlioStore::new());
+    let outcome = rt
+        .block_on(async {
+            verify_start_state(store.as_ref(), &t, &target, &engines).await?;
+            let mut p = params(&t, &engines, &target, Timing::Paced);
+            // Paced, engine 1 would wait a recorded minute for the loads of minute 2.
+            p.stop_issuing_at = Some(Duration::from_secs(3));
+            run_real(p, Arc::clone(&store) as Arc<dyn EngineStore>).await
+        })
+        .unwrap();
+    assert_eq!(outcome.error, None);
+    for run in &outcome.runs {
+        assert!(run.ops.iter().all(|o| o.error.is_none()), "{:?}", run.ops);
+    }
+    // engine 1 replays from minute 1: 3 reads, 1 write, 1 delete; the loads of minute 2 follow a
+    // recorded minute later, after the 3 s at which issuing stops
+    let e1 = &outcome.runs[0];
+    let e2 = &outcome.runs[1];
+    assert_eq!(e1.ops.len(), 5);
+    assert_eq!(e2.ops.len(), 4, "engine 2: 2 reads, 1 write, 1 delete");
+    // the folders hold what the trace leaves: engine 2 ends with c, b (rewritten), without a
+    let f2 = root.join("engine-0002");
+    let names: Vec<String> = list_dir(&f2).into_iter().map(|x| x.0).collect();
+    assert_eq!(names, vec!["b".to_string(), "c".to_string()]);
+    // written objects have the size of the trace and real data (not all one byte)
+    let b = std::fs::read(f2.join("b")).unwrap();
+    assert_eq!(b.len() as u64, sizes[2]);
+    assert!(b.windows(2).any(|w| w[0] != w[1]));
+}
+
+#[test]
+fn two_engines_replay_from_different_minutes_on_file() {
+    two_engines_from_the_middle("file", [8192, 4096, 100]);
+}
+
+#[test]
+fn two_engines_replay_from_different_minutes_on_direct() {
+    two_engines_from_the_middle("direct", [8192, 4096, 12288]);
+}
+
+fn setup_one_engine_at_minute_one() -> (tempfile::TempDir, Arc<Trace>, Vec<EngineSetup>, PathBuf) {
+    let dir = scratch();
+    let tracefile = dir.path().join("trace.tsv");
+    three_minute_trace(&tracefile, [8192, 4096, 100]);
+    let t = trace(&tracefile);
+    let engines = vec![EngineSetup {
+        number: 1,
+        start_point_ns: 60 * SEC,
+    }];
+    let root = dir.path().join("data");
+    make_start_state(&t, &root, &engines);
+    (dir, t, engines, root)
+}
+
+fn verify(t: &Trace, root: &Path, engines: &[EngineSetup]) -> anyhow::Result<()> {
+    let target = format!("file://{}", root.display());
+    let store = S3dlioStore::new();
+    runtime().block_on(verify_start_state(&store, t, &target, engines))
+}
+
+#[test]
+fn the_start_state_check_passes_when_the_folder_holds_exactly_the_expected_objects() {
+    let (_d, t, engines, root) = setup_one_engine_at_minute_one();
+    verify(&t, &root, &engines).unwrap();
+}
+
+#[test]
+fn the_start_state_check_stops_for_a_missing_object() {
+    let (_d, t, engines, root) = setup_one_engine_at_minute_one();
+    std::fs::remove_file(root.join("engine-0001/b")).unwrap();
+    let e = verify(&t, &root, &engines).unwrap_err().to_string();
+    assert!(
+        e.contains("engine 0001") && e.contains("1 of the 3") && e.contains("'b'"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_start_state_check_stops_for_an_object_of_the_wrong_size() {
+    let (_d, t, engines, root) = setup_one_engine_at_minute_one();
+    std::fs::write(root.join("engine-0001/a"), vec![1u8; 10]).unwrap();
+    let e = verify(&t, &root, &engines).unwrap_err().to_string();
+    assert!(
+        e.contains("wrong size") && e.contains("'a'") && e.contains("10 bytes"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_start_state_check_stops_for_an_unexpected_object() {
+    let (_d, t, engines, root) = setup_one_engine_at_minute_one();
+    std::fs::write(root.join("engine-0001/stray"), b"x").unwrap();
+    let e = verify(&t, &root, &engines).unwrap_err().to_string();
+    assert!(
+        e.contains("not present at its starting point") && e.contains("'stray'"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_missing_folder_is_fine_when_nothing_is_expected() {
+    let dir = scratch();
+    let tracefile = dir.path().join("trace.tsv");
+    three_minute_trace(&tracefile, [8192, 4096, 100]);
+    let t = trace(&tracefile);
+    // at the very start nothing is present yet
+    let engines = vec![EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    verify(&t, &dir.path().join("no-such-root"), &engines).unwrap();
+}
+
+/// The first failed operation stops the replay and nothing is left running: a read of an object
+/// that does not exist fails, and a write due much later is never issued.
+#[test]
+fn the_first_failed_operation_stops_the_replay() {
+    let dir = scratch();
+    let tracefile = dir.path().join("trace.tsv");
+    write_trace(
+        &tracefile,
+        &[
+            ("GET", 1, "missing", 0, 2 * MS, 64),
+            ("PUT", 0, "late", 30 * SEC, 30 * SEC + MS, 64),
+        ],
+    );
+    let t = trace(&tracefile);
+    let engines = vec![EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(root.join("engine-0001")).unwrap();
+    let target = format!("file://{}", root.display());
+    let started = std::time::Instant::now();
+    let store = Arc::new(S3dlioStore::new());
+    let outcome = runtime()
+        .block_on(run_real(
+            params(&t, &engines, &target, Timing::Recorded),
+            store as Arc<dyn EngineStore>,
+        ))
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it did not stop"
+    );
+    let err = outcome.error.expect("the failure is reported");
+    assert!(
+        err.contains("engine 0001") && err.contains("GET") && err.contains("missing"),
+        "{err}"
+    );
+    assert!(!root.join("engine-0001/late").exists());
+}
+
+/// With --continue-on-error the failure is recorded and the replay goes on.
+#[test]
+fn with_continue_on_error_the_replay_goes_on() {
+    let dir = scratch();
+    let tracefile = dir.path().join("trace.tsv");
+    write_trace(
+        &tracefile,
+        &[
+            ("GET", 1, "missing", 0, 2 * MS, 64),
+            ("PUT", 0, "later", 50 * MS, 51 * MS, 64),
+        ],
+    );
+    let t = trace(&tracefile);
+    let engines = vec![EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(root.join("engine-0001")).unwrap();
+    let target = format!("file://{}", root.display());
+    let mut p = params(&t, &engines, &target, Timing::Recorded);
+    p.continue_on_error = true;
+    let outcome = runtime()
+        .block_on(run_real(
+            p,
+            Arc::new(S3dlioStore::new()) as Arc<dyn EngineStore>,
+        ))
+        .unwrap();
+    assert_eq!(outcome.error, None);
+    let ops = &outcome.runs[0].ops;
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops.iter().filter(|o| o.error.is_some()).count(), 1);
+    assert!(root.join("engine-0001/later").exists());
+}
+
+/// The replay log has a row per operation with times in ns, written off the hot path.
+#[test]
+fn the_replay_log_is_written() {
+    let dir = scratch();
+    let tracefile = dir.path().join("trace.tsv");
+    write_trace(
+        &tracefile,
+        &[
+            ("PUT", 0, "x", 0, MS, 4096),
+            ("PUT", 0, "y", 5 * MS, 6 * MS, 4096),
+        ],
+    );
+    let t = trace(&tracefile);
+    let engines = vec![EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    let root = dir.path().join("data");
+    let log = dir.path().join("replay.tsv.zst");
+    let mut p = params(
+        &t,
+        &engines,
+        &format!("file://{}", root.display()),
+        Timing::Recorded,
+    );
+    p.log_path = Some(log.clone());
+    runtime()
+        .block_on(run_real(
+            p,
+            Arc::new(S3dlioStore::new()) as Arc<dyn EngineStore>,
+        ))
+        .unwrap();
+    let text =
+        String::from_utf8(zstd::decode_all(std::fs::File::open(&log).unwrap()).unwrap()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("engine\tidx\top"));
+    assert!(lines[1].contains("\tPUT\t"));
+    assert_eq!(engine_folder("file:///t/", 7), "file:///t/engine-0007");
+}

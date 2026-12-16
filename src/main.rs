@@ -276,6 +276,10 @@ enum Commands {
         /// earlier operations on it; reads may overlap, a failed operation counts as finished
         #[arg(long)]
         object_order: bool,
+
+        /// Engine replay (--engines N or --simulate MODE): see "Engine replay" in docs/USAGE.md
+        #[command(flatten)]
+        engine: sai3_bench::engine_replay::cli::EngineReplayArgs,
     },
     /// Internal: Child worker process (multi-process mode)
     ///
@@ -701,16 +705,18 @@ fn main() -> Result<()> {
             continue_on_error,
             dry_run,
             object_order,
-        } => replay_cmd(
+            engine,
+        } => replay_cmd(ReplayCmdArgs {
             op_log,
             target,
             remap,
-            config,
+            config_path: config,
             speed,
             continue_on_error,
             dry_run,
             object_order,
-        )?,
+            engine,
+        })?,
         Commands::InternalWorker { worker_id, op_log } => {
             // This is a child worker process - read config from stdin, run workload, output to stdout
             use std::io::{self, Read, Write};
@@ -3430,7 +3436,8 @@ fn run_workload(
 // -----------------------------------------------------------------------------
 // replay_cmd: Replay workload from op-log file (STREAMING v0.5.0+)
 // -----------------------------------------------------------------------------
-fn replay_cmd(
+/// The options of the `replay` command.
+struct ReplayCmdArgs {
     op_log: std::path::PathBuf,
     target: Option<String>,
     remap: Option<std::path::PathBuf>,
@@ -3439,13 +3446,47 @@ fn replay_cmd(
     continue_on_error: bool,
     dry_run: bool,
     object_order: bool,
-) -> Result<()> {
+    engine: sai3_bench::engine_replay::cli::EngineReplayArgs,
+}
+
+fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
+    let ReplayCmdArgs {
+        op_log,
+        target,
+        remap,
+        config_path,
+        speed,
+        continue_on_error,
+        dry_run,
+        object_order,
+        engine,
+    } = args;
     use sai3_bench::config::ReplayConfig;
     use sai3_bench::oplog_merge;
     use sai3_bench::remap::RemapConfig;
     use sai3_bench::replay_streaming::{
         replay_workload_streaming_with, ReplayOptions, ReplayRunConfig,
     };
+
+    // Engine replay (--engines, --simulate) is a separate mode with its own options.
+    if engine.is_engine_replay() {
+        if remap.is_some() || config_path.is_some() || object_order || speed != 1.0 {
+            bail!("engine replay does not use --remap, --config, --speed or --object-order (it keeps the object order itself)");
+        }
+        if let Some(ref uri) = target {
+            validate_uri(uri)?;
+        }
+        return sai3_bench::engine_replay::cli::run(
+            op_log,
+            target,
+            continue_on_error,
+            dry_run,
+            &engine,
+        );
+    }
+    if let Some(option) = engine.stray_option() {
+        bail!("{option} is an option of engine replay: add --engines N (or --simulate MODE)");
+    }
 
     // Dry-run mode: validate op-log file and check sort order
     if dry_run {

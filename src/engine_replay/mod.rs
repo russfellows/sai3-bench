@@ -1,0 +1,93 @@
+//! Engine replay.
+//!
+//! An *engine* models an inference engine that loads cached data before it computes: it reads
+//! the objects of a *load* (all the GETs with one load number) in parallel with a small number of
+//! reads at once, and the next load starts when the previous one has ended (as in the recording),
+//! not at a fixed time. Writes and deletes follow the engine's loads. Several engines replay the
+//! same trace, each in its own folder and from its own starting point.
+//!
+//! * [`core`]: the rules as a pure state machine, [`core::EngineCore`];
+//! * [`trace`]: the trace in memory;
+//! * [`start`]: starting points of the engines;
+//! * [`virtual_driver`]: the rules on a simulated store and clock;
+//! * [`report`]: the report and the replay log;
+//! * the real driver, buffers and storage are in [`real_driver`], [`buffers`] and [`store`].
+
+pub mod buffers;
+pub mod cli;
+pub mod core;
+pub mod real_driver;
+pub mod report;
+pub mod start;
+pub mod store;
+pub mod trace;
+pub mod virtual_driver;
+
+use trace::OpKind;
+
+/// What happened to one operation. Times are ns since the engine started replaying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpRecord {
+    pub engine: u32,
+    /// `idx` of the trace row
+    pub idx: u64,
+    pub kind: OpKind,
+    /// Load number of the trace (0: none)
+    pub load: u32,
+    pub due_ns: i64,
+    /// When the object became ready (0 if the operation waited for nothing)
+    pub ready_ns: i64,
+    /// The latest of due, ready and the time its slot became free
+    pub could_start_ns: i64,
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub bytes: u64,
+    /// The error, if the operation failed
+    pub error: Option<String>,
+}
+
+/// A load as it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadRecord {
+    pub engine: u32,
+    /// Load number of the trace
+    pub number: u32,
+    pub reads: u32,
+    /// Actual start (the moment the reads were due), ns since the engine started
+    pub start_ns: i64,
+    /// Recorded start relative to the engine's starting point
+    pub recorded_start_ns: i64,
+    /// Actual end (end of the last read), when all its reads ended
+    pub end_ns: Option<i64>,
+}
+
+/// A write that was due but never started (issuing stopped first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnstartedWrite {
+    pub engine: u32,
+    pub idx: u64,
+    pub due_ns: i64,
+    pub bytes: u64,
+}
+
+/// Everything one engine did.
+#[derive(Debug, Clone, Default)]
+pub struct EngineRun {
+    pub engine: u32,
+    /// The engine's starting point, ns since the start of the trace
+    pub start_point_ns: i64,
+    pub ops: Vec<OpRecord>,
+    pub loads: Vec<LoadRecord>,
+    pub unstarted_writes: Vec<UnstartedWrite>,
+    /// Time of the last event (an operation ending), ns since the engine started
+    pub end_ns: i64,
+    /// Operations the engine was to replay
+    pub planned_ops: u64,
+    /// Operations of the trace that are before the starting point and not replayed
+    pub skipped_before_start: u64,
+    /// Loads left out because they began before the starting point
+    pub excluded_loads: u64,
+}
+
+#[cfg(test)]
+mod rules_tests;
