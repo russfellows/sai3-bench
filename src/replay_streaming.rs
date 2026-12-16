@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 // Use s3dlio-oplog types instead of our own
 pub use s3dlio_oplog::{OpLogEntry, OpLogStreamReader, OpType};
 
+use crate::precise_timer::PreciseTimer;
 use crate::remap::{RemapConfig, RemapEngine};
 use crate::workload::{
     delete_object_cached_simple,
@@ -634,13 +635,11 @@ fn spawn_operation(
             let target_time = replay_epoch + delay;
             let now = Instant::now();
 
-            // Sleep until target time (microsecond precision via std::thread::sleep)
+            // Wait until the target time on the shared precise timer: one thread serves all
+            // waiting operations, so they use no blocking-pool threads and a waiting
+            // operation never holds up one that is due.
             if target_time > now {
-                let sleep_dur = target_time - now;
-                tokio::task::spawn_blocking(move || {
-                    std::thread::sleep(sleep_dur);
-                })
-                .await?;
+                PreciseTimer::global().sleep_until(target_time).await;
             }
         }
         // In BestEffort mode, skip timing and execute immediately
@@ -907,6 +906,71 @@ mod tests {
         assert!(!stats.flap_exit);
         assert_eq!(stats.peak_lag, Duration::ZERO);
         assert_eq!(stats.best_effort_time, Duration::ZERO);
+    }
+
+    /// A scratch directory under the build's target directory.
+    fn scratch_dir() -> tempfile::TempDir {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::Builder::new().tempdir_in(root).unwrap()
+    }
+
+    /// Operations that wait for a far time must not hold up one that is due soon: with one
+    /// blocking-pool thread per waiting operation, 600 waiters take every one of the 512
+    /// threads of the pool and the operation due after 300 ms never starts.
+    #[test]
+    fn many_waiting_operations_do_not_delay_one_that_is_due() {
+        let dir = scratch_dir();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+        let row = |idx: usize, offset_ms: i64, name: &str| {
+            let start = base + chrono::Duration::milliseconds(offset_ms);
+            format!(
+                "{idx}\t0\tPUT\tc\t1\t16\tfile://\t{}/{name}\t\t{}\t\t\t1000",
+                data_dir.display(),
+                start.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            )
+        };
+        let mut text = String::from(
+            "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+        );
+        text.push_str(&row(0, 0, "first.bin"));
+        text.push('\n');
+        for i in 0..600 {
+            text.push_str(&row(i + 1, 3_600_000, &format!("far-{i}.bin")));
+            text.push('\n');
+        }
+        // Out of order on purpose: it is read after the waiting ones, and is due 300 ms in.
+        text.push_str(&row(601, 300, "soon.bin"));
+        text.push('\n');
+        let log = dir.path().join("trace.tsv");
+        std::fs::write(&log, text).unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = ReplayRunConfig {
+            op_log_path: log,
+            ..ReplayRunConfig::default()
+        };
+        let replay = rt.spawn(replay_workload_streaming(config));
+        let soon = data_dir.join("soon.bin");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !soon.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let created = soon.exists();
+        replay.abort();
+        // Waiters are still pending (an hour out); do not wait for them.
+        rt.shutdown_background();
+        assert!(
+            created,
+            "the operation due after 300 ms did not run within 10 s"
+        );
+        assert!(!data_dir.join("far-0.bin").exists());
     }
 
     #[test]

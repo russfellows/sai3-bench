@@ -29,6 +29,7 @@ pub mod oplog_merge; // Op-log merging for multi-worker execution (v0.7.3+)
 pub mod oplog_session; // One op-log session per long-lived process (agent) (v0.9.0)
 pub mod perf_log; // Performance log for time-series metrics (v0.8.15+)
 pub mod populate_ledger; // Always-on prepare object count/size ledger (v0.8.90+)
+pub mod precise_timer; // One shared precise timer for replay
 pub mod preflight; // Pre-flight validation for filesystem and object storage (v0.8.23+)
 pub mod prepare; // Prepare phase: object pre-population and directory trees (v0.7.2+)
 pub mod rate_controller; // I/O rate control (v0.7.1+)
