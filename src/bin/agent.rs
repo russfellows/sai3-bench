@@ -2819,8 +2819,10 @@ impl Agent for AgentSvc {
                                         } else {
                                             // Unexpected state or duplicate START
                                             let agent_id = control_msg.agent_id.clone();
-                                            reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, format!(
-                                                "Agent is busy (state {:?}): an earlier job is still running on it.", current_state)).await;
+                                            // Not reject_job: the state and its error text belong to the job that is running.
+                                            let reason = format!("Agent is busy (state {:?}): an earlier job is still running on it.", current_state);
+                                            error!("Control reader: rejecting job: {}", reason);
+                                            let _ = tx_stats_for_control.send(error_stats(&agent_id, reason)).await;
                                             return;
                                         }
                                     }
