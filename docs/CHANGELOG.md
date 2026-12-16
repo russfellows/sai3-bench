@@ -122,6 +122,16 @@ All notable changes to sai3-bench are documented in this file.
   10 s "start countdown" before its first barrier release when the job uses stages (the countdown only
   matters for the legacy format); a 2 s job takes about 10 s less than before. `--start-delay` has no effect on
   stage runs.
+- **An agent no longer stays "busy" for ever, and a connection can only act on its own job.** Every job the agent
+  accepts now gets a number, kept with the agent's state, and a task may change the state, set the error text or
+  send an abort only while its own job is the current one (checked under the same lock as the change). This fixes
+  four faults: (1) a controller that left while the agent was still validating its job (before READY could be
+  sent) left the agent refusing every later job until it was restarted; (2) a failed job's leftover task, waking
+  up 5 s later, marked the next job failed, and a failed job kept the agent busy for those 5 s while its
+  connection stayed open (it is released at once now); (3) GOODBYE, RESET, ABORT, a barrier release or the
+  clean-up after a closed stream, coming from a connection that does not own the running job (an old controller,
+  or one whose job was refused), stopped or reset another controller's job. The separate abort call still works
+  on whatever is running.
 - **No endless waits.** New limits (see `docs/USAGE.md`, "Distributed runs: what is waited for"): the ping
   (5 s), the pre-flight validation and the opening of the workload stream (`distributed.agent_ready_timeout`),
   an agent that closes its stream without finishing, and an accepted agent that stays silent for 600 s

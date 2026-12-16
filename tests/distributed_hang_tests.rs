@@ -53,6 +53,10 @@ impl Agent {
 
     /// Spawn an agent on `port` without waiting for it.
     fn spawn_on(work: &Path, id: &str, port: u16, attempt: u32) -> Agent {
+        Agent::spawn_env(work, id, port, attempt, &[])
+    }
+
+    fn spawn_env(work: &Path, id: &str, port: u16, attempt: u32, env: &[(&str, &str)]) -> Agent {
         std::fs::create_dir_all(work).unwrap();
         let tmp = work.join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
@@ -63,6 +67,7 @@ impl Agent {
             .args(["--listen", &format!("127.0.0.1:{port}"), "-v"])
             .current_dir(work)
             .env("TMPDIR", &tmp)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -1034,4 +1039,251 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
             panic!("round {round}: {e}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Which connection may act on which job
+// ---------------------------------------------------------------------------------------
+
+mod raw {
+    use sai3_bench::pb::iobench::agent_client::AgentClient;
+    use sai3_bench::pb::iobench::control_message::Command;
+    use sai3_bench::pb::iobench::{ControlMessage, LiveStats};
+    use std::time::Duration;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    /// A hand-made controller connection to an agent (one `ExecuteWorkload` stream).
+    pub struct Conn {
+        rt: tokio::runtime::Runtime,
+        tx: Option<tokio::sync::mpsc::Sender<ControlMessage>>,
+        rx: Option<tonic::Streaming<LiveStats>>,
+    }
+
+    impl Conn {
+        pub fn open(addr: &str) -> Conn {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let addr = format!("http://{addr}");
+            let stream = rt.block_on(async move {
+                let mut client = AgentClient::connect(addr).await.expect("connect");
+                client
+                    .execute_workload(ReceiverStream::new(rx))
+                    .await
+                    .expect("open stream")
+                    .into_inner()
+            });
+            Conn {
+                rt,
+                tx: Some(tx),
+                rx: Some(stream),
+            }
+        }
+
+        pub fn send(&self, command: Command, agent_id: &str, config_yaml: &str) {
+            let msg = ControlMessage {
+                command: command as i32,
+                agent_id: agent_id.to_string(),
+                config_yaml: config_yaml.to_string(),
+                shared_storage: true,
+                num_agents: 1,
+                ..Default::default()
+            };
+            let tx = self.tx.as_ref().unwrap().clone();
+            self.rt.block_on(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
+
+        /// The next message, or None after `limit` / at the end of the stream.
+        pub fn next(&mut self, limit: Duration) -> Option<LiveStats> {
+            let rx = self.rx.as_mut().unwrap();
+            self.rt.block_on(async {
+                match tokio::time::timeout(limit, rx.message()).await {
+                    Ok(Ok(m)) => m,
+                    _ => None,
+                }
+            })
+        }
+
+        /// Messages until one has `status`; None if the stream ends or `limit` passes first.
+        pub fn until_status(&mut self, status: i32, limit: Duration) -> Option<LiveStats> {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < limit {
+                match self.next(Duration::from_millis(500)) {
+                    Some(m) if m.status == status => return Some(m),
+                    Some(_) => {}
+                    None => {
+                        if t0.elapsed() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        /// Close the stream (the controller "went away").
+        pub fn close(mut self) {
+            self.tx = None;
+            self.rx = None;
+        }
+    }
+}
+
+fn cfg_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Many empty files make the agent's validation of `file://.../prepared-*.dat` slow.
+fn make_many_objects(dir: &Path, n: usize) {
+    for i in 0..n {
+        std::fs::File::create(dir.join(format!("prepared-{i:08}.dat"))).unwrap();
+    }
+}
+
+/// A controller that goes away while the agent is still validating its job must not leave the
+/// agent "busy" for ever.
+#[test]
+fn agent_is_free_again_when_the_controller_leaves_during_validation() {
+    use raw::Conn;
+    use sai3_bench::pb::iobench::control_message::Command;
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let big = work.join("big");
+    std::fs::create_dir(&big).unwrap();
+    make_many_objects(&big, 150_000);
+    let small = work.join("small");
+    std::fs::create_dir(&small).unwrap();
+    make_objects(&small);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    // A job whose validation lists 150 000 files.
+    let cfg = write_cfg(&work.join("slow.yaml"), &[&agent], &big, Barrier::None, &exec(1, 1));
+    let yaml = cfg_text(&cfg).replace(
+        "path: \"prepared-*.dat\"",
+        &format!("path: \"file://{}/prepared-*.dat\"", big.display()),
+    );
+    let conn = Conn::open(&agent.address());
+    conn.send(Command::Start, "agent-1", &yaml);
+    std::thread::sleep(Duration::from_millis(30));
+    conn.close(); // the controller leaves while the agent validates
+
+    // Give the validation time to end, then a normal job must be accepted.
+    std::thread::sleep(Duration::from_secs(4));
+    let cfg2 = write_cfg(&work.join("ok.yaml"), &[&agent], &small, Barrier::Enabled, &exec(1, 1));
+    let out = run_job(&cfg2, "after-validation", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    assert!(
+        !agent.agent_log().contains("Agent is busy"),
+        "agent stayed busy:\n{}",
+        agent.agent_log()
+    );
+}
+
+/// An execute stage over data that is not there: the job fails at run time.
+fn failing_job_yaml(work: &Path, agent: &Agent, empty: &Path) -> String {
+    let cfg = write_cfg(&work.join("fail.yaml"), &[agent], empty, Barrier::None, &exec(1, 1));
+    cfg_text(&cfg)
+}
+
+/// A job that failed gives the agent back at once; the next job does not have to wait for
+/// the old connection to be flushed or closed.
+#[test]
+fn agent_accepts_a_job_while_the_connection_of_a_failed_job_is_still_open() {
+    use raw::Conn;
+    use sai3_bench::pb::iobench::control_message::Command;
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let empty = work.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    let mut a = Conn::open(&agent.address());
+    a.send(Command::Start, "agent-1", &failing_job_yaml(work, &agent, &empty));
+    let err = a.until_status(3, Duration::from_secs(30));
+    assert!(err.is_some(), "job A must fail:\n{}", agent.agent_log());
+    // Connection A stays open. Job B must be accepted at once.
+    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 1));
+    let out = run_job(&cfg, "b-after-failed", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    assert!(!agent.agent_log().contains("Agent is busy"), "{}", agent.agent_log());
+    a.close();
+}
+
+/// What a failed job leaves behind (its stats writer wakes up 5 s later) must not mark the
+/// next job failed.
+#[test]
+fn a_failed_job_does_not_fail_the_job_that_follows_it() {
+    use raw::Conn;
+    use sai3_bench::pb::iobench::control_message::Command;
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let empty = work.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    let mut a = Conn::open(&agent.address());
+    a.send(Command::Start, "agent-1", &failing_job_yaml(work, &agent, &empty));
+    assert!(a.until_status(3, Duration::from_secs(30)).is_some(), "job A must fail");
+    a.close();
+
+    // Job B runs for longer than A's 5 s flush delay.
+    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 9));
+    let out = run_job(&cfg, "b-long", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+}
+
+/// A connection that has no job (or only some other connection's job) must not stop,
+/// reset or release the job that is running.
+#[test]
+fn a_connection_without_a_job_cannot_stop_the_running_job() {
+    use raw::Conn;
+    use sai3_bench::pb::iobench::control_message::Command;
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 8));
+    let ctl = Ctl::spawn(
+        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &ctl_cwd(&agent, "running"),
+    );
+    let t0 = Instant::now();
+    while !agent.agent_log().contains("Executing EXECUTE stage") {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{}", agent.agent_log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A stranger: no job of its own.
+    let mut c = Conn::open(&agent.address());
+    c.send(Command::Reset, "agent-1", "");
+    c.send(Command::Goodbye, "agent-1", "");
+    let _ = c.next(Duration::from_millis(500));
+    c.close();
+    // A second stranger whose START is refused (the agent is busy) and then goes away.
+    let mut d = Conn::open(&agent.address());
+    d.send(Command::Start, "agent-1", &cfg_text(&cfg));
+    let refused = d.until_status(3, Duration::from_secs(10)).expect("a refusal");
+    assert!(
+        refused.error_message.contains("busy"),
+        "the stranger's job must be refused as busy, not accepted: {}\n{}",
+        refused.error_message,
+        agent.agent_log()
+    );
+    d.close();
+
+    let out = ctl.finish(Duration::from_secs(90), || agent_logs(&[&agent]));
+    assert_job_ok(&out, &[&agent]);
 }

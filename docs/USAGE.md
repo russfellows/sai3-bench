@@ -968,7 +968,7 @@ the length of the work**: a stage of any length is fine while its agent keeps re
 | Dead connection (either side) | keepalive PING interval + timeout (30 s + 10 s) | `distributed.grpc_keepalive_*` (agent: `AGENT_GRPC_KEEPALIVE_*`) |
 | Agent at a stage barrier waiting for the release | `agent_barrier_timeout` (120 s) x 6 tries | stage `barrier:` settings |
 
-An agent refuses a job that arrives while another job is running on it, and says so. A finished job does not
+An agent refuses a job that arrives while another job is running on it, and says so. Only the connection that started a job can stop, reset or release it (GOODBYE, RESET, ABORT, barrier releases, closing the stream); the separate abort call works on whatever runs. A finished job does not
 block the next one.
 
 For complete timeout documentation including best practices, timeout hierarchy, and troubleshooting, see **[CONFIG_SYNTAX.md § Timeout Configuration](CONFIG_SYNTAX.md#timeout-configuration)**.
