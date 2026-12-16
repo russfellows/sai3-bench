@@ -959,6 +959,7 @@ the length of the work**: a stage of any length is fine while its agent keeps re
 
 | Waiting for | Limit | Setting |
 |---|---|---|
+| Connecting to an agent | 5 s per try, 3 more tries after 0.5 s, 1 s, 2 s | constant `CONTROLLER_CONNECTION_RETRIES` |
 | Agent answers ping | 5 s | constant `CONTROLLER_PING_TIMEOUT_SECS` |
 | Agent answers pre-flight validation; accepts the job stream; sends READY | `agent_ready_timeout` (120 s) | `distributed.agent_ready_timeout` |
 | All agents READY or ERROR | the larger of 30 s + 5 s per agent and `agent_ready_timeout` + 10 s | constants `CONTROLLER_STARTUP_*` |

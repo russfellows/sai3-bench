@@ -43,46 +43,58 @@ impl Agent {
         // A free port can be taken by another test between our probe and the agent's bind;
         // the agent then exits at once, so try again with another port.
         for attempt in 0..5 {
-            let port = free_port();
-            let tmp = work.join("tmp");
-            std::fs::create_dir_all(&tmp).unwrap();
-            let log = work.join(format!("agent-{attempt}.log"));
-            let out = std::fs::File::create(&log).unwrap();
-            let err = out.try_clone().unwrap();
-            let child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
-                .args(["--listen", &format!("127.0.0.1:{port}"), "-v"])
-                .current_dir(work)
-                .env("TMPDIR", &tmp)
-                .stdin(Stdio::null())
-                .stdout(out)
-                .stderr(err)
-                .spawn()
-                .expect("spawn sai3bench-agent");
-            let mut agent = Agent {
-                child: Some(child),
-                port,
-                id: id.to_string(),
-                work: work.to_path_buf(),
-                log,
-            };
-            let t0 = Instant::now();
-            loop {
-                if let Some(status) = agent.child.as_mut().unwrap().try_wait().unwrap() {
-                    eprintln!("agent exited early ({status}), new port\n{}", agent.agent_log());
-                    break;
-                }
-                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    return agent;
-                }
-                assert!(
-                    t0.elapsed() < Duration::from_secs(20),
-                    "agent did not listen\n{}",
-                    agent.agent_log()
-                );
-                std::thread::sleep(Duration::from_millis(50));
+            let mut agent = Agent::spawn_on(work, id, free_port(), attempt);
+            if agent.wait_listening() {
+                return agent;
             }
         }
         panic!("no agent could be started");
+    }
+
+    /// Spawn an agent on `port` without waiting for it.
+    fn spawn_on(work: &Path, id: &str, port: u16, attempt: u32) -> Agent {
+        std::fs::create_dir_all(work).unwrap();
+        let tmp = work.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log = work.join(format!("agent-{attempt}.log"));
+        let out = std::fs::File::create(&log).unwrap();
+        let err = out.try_clone().unwrap();
+        let child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
+            .args(["--listen", &format!("127.0.0.1:{port}"), "-v"])
+            .current_dir(work)
+            .env("TMPDIR", &tmp)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .expect("spawn sai3bench-agent");
+        Agent {
+            child: Some(child),
+            port,
+            id: id.to_string(),
+            work: work.to_path_buf(),
+            log,
+        }
+    }
+
+    /// True once the agent accepts connections; false if it exited first (port taken).
+    fn wait_listening(&mut self) -> bool {
+        let t0 = Instant::now();
+        loop {
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                eprintln!("agent exited early ({status}), new port\n{}", self.agent_log());
+                return false;
+            }
+            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+                return true;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "agent did not listen\n{}",
+                self.agent_log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn address(&self) -> String {
@@ -951,4 +963,75 @@ fn a_short_job_is_not_held_back_by_a_start_countdown() {
     let took = t0.elapsed();
     assert_job_ok(&out, &[&agent]);
     assert!(took < Duration::from_secs(9), "a 1 s job took {took:?}");
+}
+
+/// The controller may be started a moment before its agent is accepting connections. It
+/// must keep trying for a few seconds instead of failing at once with "transport error".
+#[test]
+fn controller_started_just_before_its_agent_waits_for_it() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let port = free_port();
+    let spec = vec![(format!("127.0.0.1:{port}"), "agent-1".to_string())];
+    let cfg = write_cfg_for(&work.join("job.yaml"), &spec, &data, Barrier::Enabled, &exec(1, 1), "");
+    let ctl = Ctl::spawn(
+        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &work.join("ctl"),
+    );
+    // Nothing listens on the port yet; the controller's first attempts are refused.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut agent = Agent::spawn_on(&work.join("a1"), "agent-1", port, 0);
+    assert!(agent.wait_listening(), "port taken by another test");
+    let out = ctl.finish(Duration::from_secs(60), || agent_logs(&[&agent]));
+    assert_job_ok(&out, &[&agent]);
+}
+
+/// The moment a TCP connection to the agent's port succeeds, the agent must be serving gRPC
+/// on that very socket. (It used to probe-bind the port, release it and bind again, so a client
+/// that connected in between was reset and the next client was refused: the controller's
+/// "transport error" when it started right after the agent.)
+#[test]
+fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
+    use std::io::Write;
+    const H2_PREFACE_AND_EMPTY_SETTINGS: &[u8] =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    let tmp = TempDir::new().unwrap();
+    for round in 0..40 {
+        let port = free_port();
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
+            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .current_dir(tmp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sai3bench-agent");
+        // Connect as early as possible (no sleeping), then speak HTTP/2 at once.
+        let t0 = Instant::now();
+        let verdict = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Err(format!("agent exited early: {status} (port taken by another test)"));
+            }
+            if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)) {
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut buf = [0u8; 9];
+                let got = c
+                    .write_all(H2_PREFACE_AND_EMPTY_SETTINGS)
+                    .and_then(|_| c.read_exact(&mut buf));
+                break got.map_err(|e| format!("first connection was not served: {e}"));
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "agent did not listen");
+        };
+        unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+        let _ = child.wait();
+        if let Err(e) = verdict {
+            if e.starts_with("agent exited early") {
+                continue; // somebody else's port; not what is tested
+            }
+            panic!("round {round}: {e}");
+        }
+    }
 }

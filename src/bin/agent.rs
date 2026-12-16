@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, Mutex, Semaphore};
+use tonic::transport::server::TcpIncoming;
 use tonic::{transport::Server, Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
@@ -4938,41 +4939,40 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
 
     let addr: SocketAddr = args.listen.parse().context("invalid listen addr")?;
 
-    // Pre-flight port availability check: probe-bind before handing off to tonic.
-    // This produces a clear, actionable error instead of a cryptic gRPC startup failure.
-    {
-        use std::net::TcpListener as StdTcpListener;
-        if let Err(e) = StdTcpListener::bind(addr) {
-            if e.kind() == std::io::ErrorKind::AddrInUse {
-                eprintln!("ERROR: Port {} is already in use.", addr.port());
-                eprintln!();
-                eprintln!("sai3bench-agent cannot start because another process is already");
-                eprintln!("listening on {} (port {}).", addr, addr.port());
-                eprintln!();
-                eprintln!("Common causes:");
-                eprintln!("  - Another sai3bench-agent is already running on this host");
-                eprintln!("  - Another application is occupying port {}", addr.port());
-                eprintln!();
-                eprintln!("Diagnostics:");
-                eprintln!(
-                    "  ss -tlnp | grep {}    # show which process is using the port",
-                    addr.port()
-                );
-                eprintln!(
-                    "  lsof -i :{}           # alternative diagnostic",
-                    addr.port()
-                );
-                eprintln!();
-                eprintln!("Solutions:");
-                eprintln!("  - Stop the conflicting process, then restart sai3bench-agent");
-                eprintln!("  - Use a different port:  sai3bench-agent --listen 0.0.0.0:<port>");
-                std::process::exit(1);
-            } else {
-                return Err(anyhow::anyhow!("cannot bind to {}: {}", addr, e));
-            }
+    // Bind the listening socket ONCE and hand this very socket to tonic. (An earlier version
+    // probe-bound the port, dropped the socket and let tonic bind again: during that gap a
+    // client could connect to the probe socket, see it reset and then be refused, which
+    // showed up as a "transport error" when a controller started right after the agent.)
+    // A busy port still gets a clear, actionable message.
+    let incoming = match TcpIncoming::bind(addr) {
+        Ok(incoming) => incoming.with_nodelay(Some(true)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("ERROR: Port {} is already in use.", addr.port());
+            eprintln!();
+            eprintln!("sai3bench-agent cannot start because another process is already");
+            eprintln!("listening on {} (port {}).", addr, addr.port());
+            eprintln!();
+            eprintln!("Common causes:");
+            eprintln!("  - Another sai3bench-agent is already running on this host");
+            eprintln!("  - Another application is occupying port {}", addr.port());
+            eprintln!();
+            eprintln!("Diagnostics:");
+            eprintln!(
+                "  ss -tlnp | grep {}    # show which process is using the port",
+                addr.port()
+            );
+            eprintln!(
+                "  lsof -i :{}           # alternative diagnostic",
+                addr.port()
+            );
+            eprintln!();
+            eprintln!("Solutions:");
+            eprintln!("  - Stop the conflicting process, then restart sai3bench-agent");
+            eprintln!("  - Use a different port:  sai3bench-agent --listen 0.0.0.0:<port>");
+            std::process::exit(1);
         }
-        // Listener is dropped here; tonic will re-bind in the next step.
-    }
+        Err(e) => return Err(anyhow::anyhow!("cannot bind to {}: {}", addr, e)),
+    };
 
     // Decide between plaintext and TLS
     if !args.tls {
@@ -4987,7 +4987,7 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
                 sai3_bench::constants::AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS,
             )))
             .add_service(AgentServer::new(AgentSvc::new(agent_state)))
-            .serve_with_shutdown(addr, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let sig = wait_for_shutdown_signal().await;
                 info!("Received {} - initiating graceful shutdown", sig);
             })
@@ -5049,7 +5049,7 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
         )))
         .tls_config(tls)?
         .add_service(AgentServer::new(AgentSvc::new(agent_state)))
-        .serve_with_shutdown(addr, async {
+        .serve_with_incoming_shutdown(incoming, async {
             let sig = wait_for_shutdown_signal().await;
             info!("Received {} - initiating graceful shutdown", sig);
         })

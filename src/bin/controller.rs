@@ -1512,7 +1512,48 @@ async fn abort_all_agents(
     .await;
 }
 
+/// Connect to an agent. A connection that fails is tried again a few times
+/// (`CONTROLLER_CONNECTION_RETRIES`, waiting 0.5 s, 1 s, 2 s): an agent that was started a
+/// moment ago may not be accepting yet, and a controller that started right after it must
+/// not fail with a bare "transport error" because of that.
 async fn mk_client(
+    target: &str,
+    insecure: bool,
+    ca_path: Option<&PathBuf>,
+    sni_domain: &str,
+    keepalive_interval_secs: u64,
+    keepalive_timeout_secs: u64,
+) -> Result<AgentClient<Channel>> {
+    let mut attempt = 0u32;
+    loop {
+        match mk_client_once(
+            target,
+            insecure,
+            ca_path,
+            sni_domain,
+            keepalive_interval_secs,
+            keepalive_timeout_secs,
+        )
+        .await
+        {
+            Ok(client) => return Ok(client),
+            Err(e) if attempt >= sai3_bench::constants::CONTROLLER_CONNECTION_RETRIES => {
+                return Err(e)
+            }
+            Err(e) => {
+                let wait = Duration::from_millis(500 << attempt);
+                debug!(
+                    "Connecting to {} failed ({:#}); trying again in {:?}",
+                    target, e, wait
+                );
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn mk_client_once(
     target: &str,
     insecure: bool,
     ca_path: Option<&PathBuf>,

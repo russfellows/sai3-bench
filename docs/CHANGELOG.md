@@ -101,6 +101,10 @@ All notable changes to sai3-bench are documented in this file.
   stage is never cut off: the limits are on silence or on a missing step.
 - **Controller vs the legacy "prepare barrier" wait:** with stages, the controller no longer stops reading
   stats for up to `agent_barrier_timeout` when it sees the prepare stage end, which could fail a healthy run.
+- **"transport error" when the controller starts right after the agent.** The agent bound its listening
+  port twice (a probe, then the gRPC server after releasing it); it now binds once and hands that socket to
+  the server. The controller also tries a failed connection to an agent again (3 times, after 0.5 s, 1 s,
+  2 s) instead of failing at once.
 
 ## [0.9.0] - 2026-10-20
 
