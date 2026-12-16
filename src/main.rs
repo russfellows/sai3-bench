@@ -271,11 +271,18 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Keep the order of operations on one object: a read waits for the last earlier
-        /// write or delete of the same object to finish, a write or delete waits for all
-        /// earlier operations on it; reads may overlap, a failed operation counts as finished
-        #[arg(long)]
+        /// Keep the order of dependent operations on one object (the default): an operation
+        /// waits for an earlier one on the same object (its destination URI) only if the log
+        /// shows the earlier one had ended when the later one started, and one of the two
+        /// writes or deletes. Reads never wait for reads; operations that overlapped in the
+        /// recording stay concurrent; a failed operation counts as finished
+        #[arg(long, overrides_with = "no_object_order")]
         object_order: bool,
+
+        /// Do not keep the order of operations on one object: every operation runs at its
+        /// recorded time, whatever else is running on the same object
+        #[arg(long, overrides_with = "object_order")]
+        no_object_order: bool,
     },
     /// Internal: Child worker process (multi-process mode)
     ///
@@ -701,6 +708,7 @@ fn main() -> Result<()> {
             continue_on_error,
             dry_run,
             object_order,
+            no_object_order,
         } => replay_cmd(
             op_log,
             target,
@@ -709,7 +717,7 @@ fn main() -> Result<()> {
             speed,
             continue_on_error,
             dry_run,
-            object_order,
+            resolve_object_order(object_order, no_object_order),
         )?,
         Commands::InternalWorker { worker_id, op_log } => {
             // This is a child worker process - read config from stdin, run workload, output to stdout
@@ -3427,6 +3435,18 @@ fn run_workload(
     Ok(())
 }
 
+/// Whether replay keeps the order of operations on one object: `--no-object-order` turns it
+/// off, `--object-order` on, and neither leaves the default.
+fn resolve_object_order(object_order: bool, no_object_order: bool) -> bool {
+    if no_object_order {
+        false
+    } else if object_order {
+        true
+    } else {
+        sai3_bench::constants::DEFAULT_REPLAY_OBJECT_ORDER
+    }
+}
+
 // -----------------------------------------------------------------------------
 // replay_cmd: Replay workload from op-log file (STREAMING v0.5.0+)
 // -----------------------------------------------------------------------------
@@ -3658,6 +3678,37 @@ fn replay_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -------------------------------------------------------------------------
+    // replay --object-order / --no-object-order
+    // -------------------------------------------------------------------------
+
+    fn replay_flags(args: &[&str]) -> (bool, bool) {
+        let mut argv = vec!["sai3-bench", "replay", "--op-log", "x.tsv"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Commands::Replay {
+                object_order,
+                no_object_order,
+                ..
+            } => (object_order, no_object_order),
+            _ => panic!("not a replay command"),
+        }
+    }
+
+    #[test]
+    fn replay_keeps_the_object_order_unless_told_not_to() {
+        let order = |args: &[&str]| {
+            let (yes, no) = replay_flags(args);
+            resolve_object_order(yes, no)
+        };
+        assert!(order(&[]), "the object order is the default");
+        assert!(order(&["--object-order"]), "--object-order stays accepted");
+        assert!(!order(&["--no-object-order"]));
+        // the later of the two wins
+        assert!(!order(&["--object-order", "--no-object-order"]));
+        assert!(order(&["--no-object-order", "--object-order"]));
+    }
 
     // -------------------------------------------------------------------------
     // resolve_util_uri

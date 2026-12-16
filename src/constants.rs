@@ -390,6 +390,10 @@ pub const DEFAULT_REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// User can override via config: replay.max_concurrent
 pub const DEFAULT_REPLAY_MAX_CONCURRENT: usize = 1000;
 
+/// Whether replay keeps the order of dependent operations on one object by default.
+/// `--no-object-order` turns it off, `--object-order` turns it on explicitly.
+pub const DEFAULT_REPLAY_OBJECT_ORDER: bool = true;
+
 // =============================================================================
 // Sleep Durations (polling, monitoring, rate limiting)
 // =============================================================================

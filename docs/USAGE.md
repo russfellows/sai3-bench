@@ -1805,6 +1805,30 @@ sai3-bench replay --op-log /tmp/production_trace.tsv.zst --target "az://test-sto
 sai3-bench replay --op-log /tmp/production_trace.tsv.zst --speed 5.0
 ```
 
+### Order of Operations on One Object
+
+By default replay keeps dependent operations in order (`--no-object-order` turns this off).
+An operation waits for an earlier operation on the same object **only if the log shows that the
+earlier one had ended when the later one started**: the recorded end is the start plus
+`duration_ns` (an operation with no duration counts as ended at its start). One of the two must
+be a write (PUT or DELETE): reads never wait for reads. Operations that overlapped in the
+recording stay concurrent, and so may operations on different objects. A read that followed a
+write by 60 ms in the recording therefore never runs before that write has finished, however
+slow the target is, and also in best-effort mode.
+
+- The object is the destination URI, after `--target` or `--remap`: two recorded names that map
+  to one destination are one object.
+- An operation waits for every earlier operation it follows, not only for the last write: it may
+  have overlapped the last write but not an earlier one.
+- An operation that failed counts as finished, so a failure never blocks the operations behind
+  it.
+- `LIST` is treated as a read of its URI; it is not matched against the objects below it.
+
+```bash
+# Replay without the order: every operation runs at its recorded time
+sai3-bench replay --op-log trace.tsv.zst --no-object-order
+```
+
 ### Backpressure Configuration
 
 When target storage can't sustain the recorded I/O rate:

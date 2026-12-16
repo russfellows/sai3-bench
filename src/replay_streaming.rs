@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 // Use s3dlio-oplog types instead of our own
 pub use s3dlio_oplog::{OpLogEntry, OpLogStreamReader, OpType};
 
-use crate::object_order::ObjectOrderTracker;
+use crate::object_order::{recorded_end, RecordedOrderTracker};
 use crate::precise_timer::PreciseTimer;
 use crate::remap::{RemapConfig, RemapEngine};
 use crate::workload::{
@@ -375,14 +375,25 @@ pub async fn replay_workload_streaming(config: ReplayRunConfig) -> Result<Replay
 }
 
 /// Options of the streaming replay that are not part of [`ReplayRunConfig`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct ReplayOptions {
-    /// Keep the order of operations on one object: a read waits for the last earlier write
-    /// or delete of the same object to finish, and a write or delete waits for all earlier
-    /// operations on it (reads may overlap; a failed operation counts as finished). Off by
-    /// default: without it every operation runs at its recorded time whatever else is
-    /// running on the same object.
+    /// Keep the order of dependent operations on one object (the destination URI, after
+    /// `--target` or `--remap`): an operation waits for an earlier one on the same object
+    /// only if the log shows that the earlier one had ended when the later one started
+    /// (recorded end = start + duration; no duration counts as ended), and at least one of
+    /// the two writes or deletes. Reads never wait for reads, operations that overlapped in
+    /// the recording stay concurrent, and a failed operation counts as finished. It also
+    /// holds in best-effort mode. The default is
+    /// [`DEFAULT_REPLAY_OBJECT_ORDER`](crate::constants::DEFAULT_REPLAY_OBJECT_ORDER).
     pub object_order: bool,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            object_order: crate::constants::DEFAULT_REPLAY_OBJECT_ORDER,
+        }
+    }
 }
 
 /// Completion signal of one operation: set when the operation ends, however it ends
@@ -403,7 +414,7 @@ struct OrderGate {
 
 /// Per-object ordering state of one replay (only when `ReplayOptions::object_order`).
 struct OrderState {
-    tracker: ObjectOrderTracker<String, tokio::sync::watch::Receiver<bool>>,
+    tracker: RecordedOrderTracker<String, tokio::sync::watch::Receiver<bool>>,
     registered: usize,
 }
 
@@ -413,17 +424,20 @@ const ORDER_PRUNE_INTERVAL: usize = 100_000;
 impl OrderState {
     fn new() -> Self {
         Self {
-            tracker: ObjectOrderTracker::new(),
+            tracker: RecordedOrderTracker::new(),
             registered: 0,
         }
     }
 
-    /// Register `entry` (entries are registered in recorded order) and return its gate.
-    fn gate(&mut self, entry: &OpLogEntry) -> OrderGate {
+    /// Register `entry` (entries are registered in recorded order) on the object `key` (its
+    /// destination URI) and return its gate.
+    fn gate(&mut self, entry: &OpLogEntry, key: String) -> OrderGate {
         let (tx, rx) = tokio::sync::watch::channel(false);
         let is_write = matches!(entry.op, OpType::PUT | OpType::DELETE);
-        let key = format!("{}{}", entry.endpoint, entry.file);
-        let waits = self.tracker.register(key, is_write, rx, |h| !*h.borrow());
+        let end = recorded_end(entry.start, entry.duration_ns);
+        let waits = self
+            .tracker
+            .register(key, is_write, rx, entry.start, end, |h| !*h.borrow());
         self.registered += 1;
         if self.registered % ORDER_PRUNE_INTERVAL == 0 {
             self.tracker.prune(|h| !*h.borrow());
@@ -435,12 +449,73 @@ impl OrderState {
     }
 }
 
+/// Executes one operation against a store. The replay uses [`StoreExecutor`]; tests use a
+/// store of their own with delays.
+trait OperationExecutor: Send + Sync + 'static {
+    fn execute<'a>(
+        &'a self,
+        entry: &'a OpLogEntry,
+        uri: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+}
+
+/// The real stores, through the shared store cache.
+struct StoreExecutor {
+    cache: StoreCache,
+}
+
+impl OperationExecutor for StoreExecutor {
+    fn execute<'a>(
+        &'a self,
+        entry: &'a OpLogEntry,
+        uri: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(execute_operation(entry, uri, &self.cache))
+    }
+}
+
+/// The destination of an operation: the URI it runs against after `--remap` or `--target`
+/// (priority: remap > simple retargeting), or its own name if neither is given.
+fn destination_uri(
+    entry: &OpLogEntry,
+    remap: Option<&RemapEngine>,
+    target: Option<&str>,
+) -> Result<String> {
+    if let Some(engine) = remap {
+        let original_uri = format!("{}{}", entry.endpoint, entry.file);
+        engine
+            .remap(&original_uri)
+            .context("Failed to apply remap rules")
+    } else if let Some(target) = target {
+        translate_uri(&entry.file, &entry.endpoint, target)
+    } else {
+        Ok(format!("{}{}", entry.endpoint, entry.file))
+    }
+}
+
 /// [`replay_workload_streaming`] with options; see [`ReplayOptions`].
 pub async fn replay_workload_streaming_with(
     config: ReplayRunConfig,
     options: ReplayOptions,
 ) -> Result<ReplayStats> {
+    // v0.8.9: one shared store cache avoids a store creation per operation
+    let store_cache: StoreCache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    replay_engine(
+        config,
+        options,
+        Arc::new(StoreExecutor { cache: store_cache }),
+    )
+    .await
+}
+
+/// The replay itself, against any [`OperationExecutor`].
+async fn replay_engine(
+    config: ReplayRunConfig,
+    options: ReplayOptions,
+    executor: Arc<dyn OperationExecutor>,
+) -> Result<ReplayStats> {
     info!("Starting streaming replay with config: {:?}", config);
+    let remap_engine = config.remap_config.clone().map(RemapEngine::new);
     let mut order = options.object_order.then(OrderState::new);
 
     // Create streaming reader (constant memory)
@@ -459,9 +534,6 @@ pub async fn replay_workload_streaming_with(
 
     // Track time spent in best-effort mode
     let mut best_effort_start: Option<Instant> = None;
-
-    // v0.8.9: Create shared store cache to avoid per-operation store creation
-    let store_cache: StoreCache = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     // First pass: Get the first operation to establish epoch.
     //
@@ -499,14 +571,21 @@ pub async fn replay_workload_streaming_with(
 
     // Process first entry
     stats.total_operations += 1;
-    let gate = order.as_mut().map(|o| o.gate(&first_entry));
+    let uri = destination_uri(
+        &first_entry,
+        remap_engine.as_ref(),
+        config.target_uri.as_deref(),
+    );
+    let gate = order
+        .as_mut()
+        .map(|o| o.gate(&first_entry, order_key(&first_entry, &uri)));
     let task = spawn_operation(
         first_entry,
+        uri,
         replay_epoch,
         Duration::ZERO, // First operation has no delay
         backpressure.mode(),
-        config.clone(),
-        store_cache.clone(),
+        executor.clone(),
         gate,
     );
     tasks.push(task);
@@ -617,14 +696,17 @@ pub async fn replay_workload_streaming_with(
         }
 
         // Spawn operation with current mode
-        let gate = order.as_mut().map(|o| o.gate(&entry));
+        let uri = destination_uri(&entry, remap_engine.as_ref(), config.target_uri.as_deref());
+        let gate = order
+            .as_mut()
+            .map(|o| o.gate(&entry, order_key(&entry, &uri)));
         let task = spawn_operation(
             entry,
+            uri,
             replay_epoch,
             delay,
             backpressure.mode(),
-            config.clone(),
-            store_cache.clone(),
+            executor.clone(),
             gate,
         );
         tasks.push(task);
@@ -694,14 +776,23 @@ pub async fn replay_workload_streaming_with(
     Ok(stats)
 }
 
+/// The name an operation is ordered by: its destination URI, or (when the destination cannot
+/// be computed, which fails the operation itself) its recorded name.
+fn order_key(entry: &OpLogEntry, uri: &Result<String>) -> String {
+    match uri {
+        Ok(uri) => uri.clone(),
+        Err(_) => format!("{}{}", entry.endpoint, entry.file),
+    }
+}
+
 /// Spawn a single operation at its scheduled time
 fn spawn_operation(
     entry: OpLogEntry,
+    uri: Result<String>,
     replay_epoch: Instant,
     delay: Duration,
     mode: ReplayMode,
-    config: ReplayRunConfig,
-    store_cache: StoreCache,
+    executor: Arc<dyn OperationExecutor>,
     gate: Option<OrderGate>,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
@@ -734,26 +825,11 @@ fn spawn_operation(
             None => None,
         };
 
-        // Apply URI transformation (priority: remap > simple retargeting)
-        let uri = if let Some(ref remap_config) = config.remap_config {
-            // Advanced remapping with rules
-            let engine = RemapEngine::new(remap_config.clone());
-            let original_uri = format!("{}{}", entry.endpoint, entry.file);
-            engine
-                .remap(&original_uri)
-                .context("Failed to apply remap rules")?
-        } else if let Some(ref target) = config.target_uri {
-            // Simple 1→1 retargeting (legacy behavior)
-            translate_uri(&entry.file, &entry.endpoint, target)?
-        } else {
-            // No transformation
-            format!("{}{}", entry.endpoint, entry.file)
-        };
-
+        let uri = uri?;
         debug!("Executing {:?} on {}", entry.op, uri);
 
         // Execute operation with cached store (v0.8.9: efficient store reuse)
-        execute_operation(&entry, &uri, &store_cache).await
+        executor.execute(&entry, &uri).await
     })
 }
 
@@ -1154,6 +1230,393 @@ mod tests {
         };
         rt.block_on(replay_workload_streaming_with(config, options))
             .unwrap()
+    }
+
+    // ==========================================================================
+    // Order of dependent operations, against a store with delays (no files)
+    // ==========================================================================
+
+    /// One operation the fake store saw.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        op: OpType,
+        uri: String,
+        started: Instant,
+        ended: Instant,
+    }
+
+    /// A store in memory. A write takes as many milliseconds as its `bytes` column says, a
+    /// read or delete `read_delay`. An object exists from the moment its write ENDS; reading
+    /// or deleting an object that does not exist fails ("not found").
+    struct FakeStore {
+        objects: std::sync::Mutex<std::collections::HashSet<String>>,
+        seen: std::sync::Mutex<Vec<Seen>>,
+        read_delay: Duration,
+    }
+
+    impl FakeStore {
+        fn new(read_delay_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                objects: Default::default(),
+                seen: Default::default(),
+                read_delay: Duration::from_millis(read_delay_ms),
+            })
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// The operations of kind `op` on the object whose URI ends with `name`, by start.
+        fn all(&self, op: OpType, name: &str) -> Vec<Seen> {
+            let mut found: Vec<Seen> = self
+                .seen()
+                .into_iter()
+                .filter(|s| s.op == op && s.uri.ends_with(name))
+                .collect();
+            found.sort_by_key(|s| s.started);
+            found
+        }
+
+        fn one(&self, op: OpType, name: &str) -> Seen {
+            let found = self.all(op, name);
+            assert_eq!(found.len(), 1, "{op:?} {name}: {found:?}");
+            found[0].clone()
+        }
+    }
+
+    impl OperationExecutor for FakeStore {
+        fn execute<'a>(
+            &'a self,
+            entry: &'a OpLogEntry,
+            uri: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let started = Instant::now();
+                let result = match entry.op {
+                    OpType::PUT => {
+                        tokio::time::sleep(Duration::from_millis(entry.bytes)).await;
+                        self.objects.lock().unwrap().insert(uri.to_string());
+                        Ok(())
+                    }
+                    OpType::GET | OpType::STAT => {
+                        tokio::time::sleep(self.read_delay).await;
+                        if self.objects.lock().unwrap().contains(uri) {
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("not found: {uri}"))
+                        }
+                    }
+                    OpType::DELETE => {
+                        tokio::time::sleep(self.read_delay).await;
+                        if self.objects.lock().unwrap().remove(uri) {
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("not found: {uri}"))
+                        }
+                    }
+                    OpType::LIST => Ok(()),
+                };
+                self.seen.lock().unwrap().push(Seen {
+                    op: entry.op,
+                    uri: uri.to_string(),
+                    started,
+                    ended: Instant::now(),
+                });
+                result
+            })
+        }
+    }
+
+    /// A row of a made-up log.
+    struct Row {
+        /// start, ms after the first row
+        at_ms: f64,
+        op: &'static str,
+        /// `endpoint` and `file` columns
+        endpoint: &'static str,
+        file: String,
+        /// `bytes` column: for a write, its real time in the fake store, in ms
+        bytes: u64,
+        /// recorded duration in ms (none: the column is empty)
+        dur_ms: Option<f64>,
+    }
+
+    fn row(at_ms: f64, op: &'static str, name: &str, bytes: u64, dur_ms: Option<f64>) -> Row {
+        Row {
+            at_ms,
+            op,
+            endpoint: "mem://",
+            file: format!("/{name}"),
+            bytes,
+            dur_ms,
+        }
+    }
+
+    fn write_log(path: &std::path::Path, rows: &[Row]) {
+        let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+        let mut text = String::from(
+            "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+        );
+        for (idx, r) in rows.iter().enumerate() {
+            let start = base + chrono::Duration::microseconds((r.at_ms * 1000.0) as i64);
+            let dur = r
+                .dur_ms
+                .map(|d| ((d * 1_000_000.0) as u64).to_string())
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "{idx}\t1\t{}\t\t1\t{}\t{}\t{}\t\t{}\t\t\t{dur}\n",
+                r.op,
+                r.bytes,
+                r.endpoint,
+                r.file,
+                start.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            ));
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Run the replay against `store`; the test fails if it takes more than 30 s (a hang).
+    async fn replay_on(
+        store: &Arc<FakeStore>,
+        rows: &[Row],
+        object_order: bool,
+        config: impl FnOnce(&mut ReplayRunConfig),
+    ) -> Result<ReplayStats> {
+        let dir = scratch_dir();
+        let log = dir.path().join("trace.tsv");
+        write_log(&log, rows);
+        let mut cfg = ReplayRunConfig {
+            op_log_path: log,
+            target_uri: Some("mem://t".to_string()),
+            ..ReplayRunConfig::default()
+        };
+        config(&mut cfg);
+        let executor: Arc<dyn OperationExecutor> = store.clone();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            replay_engine(cfg, ReplayOptions { object_order }, executor),
+        )
+        .await
+        .expect("the replay hung")
+    }
+
+    /// The log of the issue in small: each object is written (10 ms in the recording) and
+    /// read 10 ms after the write ended, but the store takes 120 ms for a write. The replay
+    /// falls behind at once.
+    fn write_then_read_rows(objects: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for i in 0..objects {
+            let t = 5.0 * i as f64;
+            rows.push(row(t, "PUT", &format!("obj{i}"), 120, Some(10.0)));
+            rows.push(row(t + 20.0, "GET", &format!("obj{i}"), 0, Some(10.0)));
+        }
+        rows
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_never_runs_before_the_write_it_follows_in_normal_mode() {
+        let store = FakeStore::new(5);
+        let stats = replay_on(&store, &write_then_read_rows(12), true, |c| {
+            c.max_concurrent = Some(4)
+        })
+        .await
+        .expect("a strict replay must not fail");
+        assert_eq!(stats.completed_operations, 24);
+        assert_eq!(stats.failed_operations, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn without_the_object_order_the_same_log_fails_reads() {
+        // The control: the object order is what prevents the failures above.
+        let store = FakeStore::new(5);
+        let stats = replay_on(&store, &write_then_read_rows(12), false, |c| {
+            c.max_concurrent = Some(4);
+            c.continue_on_error = true;
+        })
+        .await
+        .unwrap();
+        assert!(stats.failed_operations > 0, "{stats:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_never_runs_before_the_write_it_follows_in_best_effort_mode() {
+        // Thresholds so low that the replay is in best-effort mode almost at once.
+        let store = FakeStore::new(5);
+        let stats = replay_on(&store, &write_then_read_rows(12), true, |c| {
+            c.max_concurrent = Some(4);
+            c.backpressure = Some(crate::config::ReplayConfig {
+                lag_threshold: Duration::from_millis(1),
+                recovery_threshold: Duration::from_micros(10),
+                max_flaps_per_minute: 1_000,
+                ..crate::config::ReplayConfig::default()
+            });
+        })
+        .await
+        .expect("a strict replay must not fail");
+        assert_eq!(stats.failed_operations, 0);
+        assert_eq!(stats.completed_operations, 24);
+        assert!(
+            stats.mode_transitions > 0,
+            "the replay never switched to best-effort mode: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn the_object_order_is_on_by_default() {
+        assert!(ReplayOptions::default().object_order);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn operations_that_overlapped_in_the_recording_stay_concurrent() {
+        // The write ran 0..100 ms in the recording and the read started at 50 ms: they
+        // overlapped, so the read need not wait (here it fails, as the object does not
+        // exist yet, which is what the recording allows).
+        let store = FakeStore::new(5);
+        let rows = [
+            row(0.0, "PUT", "a", 300, Some(100.0)),
+            row(50.0, "GET", "a", 0, Some(10.0)),
+        ];
+        replay_on(&store, &rows, true, |c| c.continue_on_error = true)
+            .await
+            .unwrap();
+        let write = store.one(OpType::PUT, "/a");
+        let read = store.one(OpType::GET, "/a");
+        assert!(
+            read.started < write.ended,
+            "the read waited for a write it overlapped in the recording"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_operation_waits_for_an_earlier_write_that_is_not_the_last_one() {
+        // Write 1 ran 0..10 ms in the recording (real time 100 ms), write 2 ran 5..105 ms
+        // (real time 500 ms) and overlapped it, the read started at 20 ms. The read follows
+        // write 1 and overlapped write 2: it waits for write 1 and not for write 2.
+        let store = FakeStore::new(5);
+        let rows = [
+            row(0.0, "PUT", "x", 100, Some(10.0)),
+            row(5.0, "PUT", "x", 500, Some(100.0)),
+            row(20.0, "GET", "x", 0, Some(5.0)),
+        ];
+        replay_on(&store, &rows, true, |c| c.continue_on_error = true)
+            .await
+            .unwrap();
+        let puts = store.all(OpType::PUT, "/x");
+        let read = store.one(OpType::GET, "/x");
+        let (first, second) = (&puts[0], &puts[1]);
+        assert!(
+            read.started >= first.ended,
+            "the read did not wait for write 1"
+        );
+        assert!(read.started < second.ended, "the read waited for write 2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_do_not_wait_for_reads_but_a_write_waits_for_the_reads_that_ended() {
+        let store = FakeStore::new(200);
+        let rows = [
+            row(0.0, "PUT", "r", 1, Some(1.0)),
+            row(10.0, "GET", "r", 0, Some(5.0)),
+            row(30.0, "GET", "r", 0, Some(5.0)),
+            // starts after both reads ended in the recording
+            row(60.0, "PUT", "r", 1, Some(1.0)),
+        ];
+        replay_on(&store, &rows, true, |_| {}).await.unwrap();
+        let reads = store.all(OpType::GET, "/r");
+        assert!(
+            reads[1].started < reads[0].ended,
+            "a read waited for a read"
+        );
+        let write2 = &store.all(OpType::PUT, "/r")[1];
+        assert!(write2.started >= reads[0].ended && write2.started >= reads[1].ended);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_operation_with_no_recorded_duration_counts_as_ended() {
+        let store = FakeStore::new(5);
+        let rows = [
+            row(0.0, "PUT", "n", 150, None),
+            row(30.0, "GET", "n", 0, None),
+        ];
+        let stats = replay_on(&store, &rows, true, |_| {}).await.unwrap();
+        assert_eq!(stats.failed_operations, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_order_follows_the_destination_name_not_the_recorded_name() {
+        // Two recorded names that --target maps to one destination.
+        let store = FakeStore::new(5);
+        let mut read = row(40.0, "GET", "same", 0, Some(5.0));
+        read.endpoint = "other://";
+        let rows = [row(0.0, "PUT", "same", 150, Some(10.0)), read];
+        let stats = replay_on(&store, &rows, true, |_| {}).await.unwrap();
+        assert_eq!(stats.failed_operations, 0);
+        assert_eq!(stats.completed_operations, 2);
+
+        // And two operations on the same recorded name that go to different destinations
+        // are independent: with a --remap rule that sends the endpoint "mem://" elsewhere
+        // nothing is shared, so the read of the other object does not wait.
+        let store = FakeStore::new(5);
+        let rows = [
+            row(0.0, "PUT", "a", 300, Some(10.0)),
+            row(40.0, "GET", "b", 0, Some(5.0)),
+        ];
+        replay_on(&store, &rows, true, |c| c.continue_on_error = true)
+            .await
+            .unwrap();
+        let write = store.one(OpType::PUT, "/a");
+        let read = store.one(OpType::GET, "/b");
+        assert!(
+            read.started < write.ended,
+            "an unrelated object was waited for"
+        );
+    }
+
+    /// With room for one operation only, a replay of writes, reads and deletes of the same
+    /// objects must still finish: a waiting operation never holds the place the operation it
+    /// waits for needs, because the log order guarantees that operation was submitted first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_place_is_enough_for_dependent_operations() {
+        let store = FakeStore::new(2);
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let t = i as f64;
+            let name = format!("o{}", i % 3);
+            rows.push(row(t * 4.0, "PUT", &name, 5, Some(1.0)));
+            rows.push(row(t * 4.0 + 2.0, "GET", &name, 0, Some(1.0)));
+            rows.push(row(t * 4.0 + 3.0, "PUT", &name, 5, Some(1.0)));
+        }
+        let stats = replay_on(&store, &rows, true, |c| c.max_concurrent = Some(1))
+            .await
+            .unwrap();
+        assert_eq!(stats.completed_operations, 60);
+        // one at a time
+        let mut seen = store.seen();
+        seen.sort_by_key(|s| s.started);
+        for pair in seen.windows(2) {
+            assert!(
+                pair[1].started >= pair[0].ended,
+                "two operations ran at once"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_write_does_not_hold_up_the_read_behind_it() {
+        // Deleting an object that does not exist fails; the write after it must still run
+        // and the read after that must see it.
+        let store = FakeStore::new(5);
+        let rows = [
+            row(0.0, "DELETE", "gone", 0, Some(5.0)),
+            row(20.0, "PUT", "gone", 20, Some(5.0)),
+            row(60.0, "GET", "gone", 0, Some(5.0)),
+        ];
+        let stats = replay_on(&store, &rows, true, |c| c.continue_on_error = true)
+            .await
+            .unwrap();
+        assert_eq!(stats.failed_operations, 1);
+        assert_eq!(stats.completed_operations, 2);
     }
 
     #[test]

@@ -7,6 +7,23 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [Unreleased]
+
+### Fixed
+
+- **Replay keeps dependent operations in order (#108).** A read could run before the write it
+  needs had finished, as soon as the replay fell behind or switched to best-effort mode, and
+  fail with "not found" although it had succeeded when it was recorded. Now an operation waits
+  for an earlier operation on the same object only if the log shows that the earlier one had
+  ended when the later one started (recorded end = start + duration; no duration counts as
+  ended) and at least one of the two writes or deletes. Reads never wait for reads, operations
+  that overlapped in the recording stay concurrent, and a failed operation counts as finished.
+  The object is the destination URI after `--target` or `--remap`. It holds in best-effort mode
+  too. This is the default; `--no-object-order` turns it off (`--object-order`, added earlier on
+  this branch and not in a release, is still accepted).
+- `--remap` rules are now evaluated by one engine for the whole replay (it was a new engine for
+  every operation, which reset the state of `round_robin` and `sticky_key` each time).
+
 ## [0.9.0] - 2026-10-20
 
 ### Changed
