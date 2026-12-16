@@ -1,8 +1,6 @@
 //! The command line side of engine replay: options, the run, and the printed report.
 
-use super::buffers::{
-    free_memory, generator_threads, limit_generator_threads, refill_ns, writes_needed_ahead,
-};
+use super::buffers::{free_memory, limit_generator_threads};
 use super::core::{CoreConfig, EnginePlan, Timing};
 use super::direct::DirectCheck;
 use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams, Threads};
@@ -454,20 +452,6 @@ pub fn run(
         );
         if let Some(available) = free_memory() {
             m.check_fits(available)?;
-        }
-        let writes_at = trace.rows.iter().filter(|r| r.kind == OpKind::Write);
-        let refill = refill_ns(
-            m.write_buffer_bytes,
-            n_engines as usize,
-            generator_threads(),
-        );
-        let needed = writes_needed_ahead(writes_at.map(|r| r.start), refill);
-        println!(
-            "  write data: {} threads for all engines; the bursts of this trace need about {needed} writes ahead",
-            generator_threads()
-        );
-        if needed > writes_ahead {
-            println!("  warning: --writes-ahead {writes_ahead} may be too few, and writes would then wait for their data");
         }
         let threads = Threads::new(n_engines as usize, reads, writes);
         println!(

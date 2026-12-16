@@ -34,8 +34,8 @@
 //! buffer first (dgen-rs issue 12).
 
 use crate::constants::{
-    ENGINE_BUFFER_ALIGN, ENGINE_FILL_BYTES_PER_SEC_PER_THREAD, ENGINE_FREE_MEMORY_MARGIN_BYTES,
-    ENGINE_GENERATOR_BLOCK_BYTES, ENGINE_WRITE_PREP_CPU_DIVISOR,
+    ENGINE_BUFFER_ALIGN, ENGINE_FREE_MEMORY_MARGIN_BYTES, ENGINE_GENERATOR_BLOCK_BYTES,
+    ENGINE_REFILL_SLOWDOWN, ENGINE_WRITE_PREP_CPU_DIVISOR,
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
@@ -155,10 +155,10 @@ pub fn writes_needed_ahead(times: impl Iterator<Item = i64>, refill_ns: f64) -> 
     most.ceil() as usize
 }
 
-/// Time in which an engine's share of `threads` fills a buffer of `bytes`, at a cautious rate.
-pub fn refill_ns(bytes: usize, engines: usize, threads: usize) -> f64 {
-    let rate = threads as f64 * ENGINE_FILL_BYTES_PER_SEC_PER_THREAD / engines.max(1) as f64;
-    bytes as f64 / rate * 1e9
+/// Time in which an engine's share of the threads fills one buffer, judged by the first filling of all buffers: `buffers` of them in
+/// `took`. More threads do not help beyond what the memory can take, so this is measured and not worked out from their number.
+pub fn refill_ns(took: std::time::Duration, buffers: usize, engines: usize) -> f64 {
+    took.as_nanos() as f64 / buffers.max(1) as f64 * engines as f64 * ENGINE_REFILL_SLOWDOWN
 }
 
 /// A page-aligned, zero-initialised allocation.
@@ -968,8 +968,9 @@ mod tests {
         let two = |gap: i64| [vec![0; 10], vec![gap; 10]].concat();
         assert_eq!(needed(&two(1000), 100.0), 10);
         assert_eq!(needed(&two(500), 100.0), 15);
-        // 32 MiB at 2 GB/s for each of 10 threads, shared by 10 engines: 16.8 ms.
-        assert!((refill_ns(32 << 20, 10, 10) / 1e6 - 16.777).abs() < 0.001);
+        // 640 buffers in 1.28 s are 2 ms each. Ten engines share that, and it is twice as slow later: 40 ms for each engine.
+        let refill = refill_ns(Duration::from_millis(1280), 640, 10);
+        assert_eq!(refill, 40e6);
     }
 
     /// A generator that crashes or fails is an error where the replay waits for its first data, and for the write itself.

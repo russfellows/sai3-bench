@@ -352,8 +352,9 @@ it, so storage that finds equal or similar data gains nothing.
 
 **Writes come in bursts.** An engine stores what it has computed in one go: dozens of writes within milliseconds. So the data of the next
 64 writes of each engine (`--writes-ahead`) is kept ready. All of it is there before the clock starts, and it is made again between the
-bursts by one pool of threads for all engines (half the CPUs; `DGEN_THREADS` overrides it), which serves the write that is due first. The command prints how
-many writes ahead the bursts of the trace need at this number of engines, and warns if `--writes-ahead` is lower.
+bursts by one pool of threads for all engines (half the CPUs; `DGEN_THREADS` overrides it), which serves the write that is due first. The command times this
+first filling, prints how many writes ahead the bursts of the trace need at half that rate (reads use the memory too), and warns if
+`--writes-ahead` is lower.
 
 Memory is bounded, and grows with the number of engines so that no engine waits for a buffer that another one holds.
 Read buffers: engines x reads-per-engine, each as large as the largest object read (rounded up to a power of two), all

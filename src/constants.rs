@@ -406,8 +406,9 @@ pub const ENGINE_BUFFER_ALIGN: usize = 4096;
 /// Writes per engine whose data is ready before they are due (`--writes-ahead`). It must cover a burst.
 pub const DEFAULT_ENGINE_WRITES_AHEAD: usize = 64;
 
-/// Cautious rate at which one thread generates write data, to judge whether that is enough
-pub const ENGINE_FILL_BYTES_PER_SEC_PER_THREAD: f64 = 2e9;
+/// During the replay, buffers are taken to be filled this many times slower than before it, when nothing else used the
+/// memory
+pub const ENGINE_REFILL_SLOWDOWN: f64 = 2.0;
 
 /// Block in which the data generator works; one thread makes one block
 pub const ENGINE_GENERATOR_BLOCK_BYTES: usize = 1024 * 1024;

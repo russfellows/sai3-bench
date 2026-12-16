@@ -864,6 +864,8 @@ fn a_direct_replay_is_direct_and_says_so() {
     );
     assert!(text.contains("most in flight:  "), "{text}");
     assert!(text.contains("threads: "), "{text}");
+    // Enough for a burst of writes unless told otherwise.
+    assert!(text.contains("the data of 64 writes ahead"), "{text}");
 }
 
 #[test]

@@ -7,7 +7,9 @@
 //! for report or log work: finished operations are sent to a collector thread, which keeps them
 //! for the report and writes the replay log through a buffer.
 
-use super::buffers::{BufferPool, Memory, Prepared, WritePrep};
+use super::buffers::{
+    generator_threads, refill_ns, writes_needed_ahead, BufferPool, Memory, Prepared, WritePrep,
+};
 use super::core::{CoreConfig, EngineCore, EnginePlan, StartOp, Timing};
 use super::folder::{read_folder, FolderEntry};
 use super::report::ReplayLog;
@@ -338,6 +340,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     let read_pool = BufferPool::with_buffers(memory.read_buffers, memory.read_buffer_bytes);
     let prep = WritePrep::for_memory(&memory);
     // And the data of the first burst of every engine.
+    let began = Instant::now();
     let engines: Vec<_> = plans
         .into_iter()
         .map(|(setup, plan)| {
@@ -348,6 +351,23 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         })
         .collect();
     tokio::task::block_in_place(|| prep.wait_until_ready())?;
+    let filled = engines.iter().map(|e| e.3.prepared.len()).sum::<usize>();
+    if filled > 0 {
+        let refill = refill_ns(began.elapsed(), filled, engines.len());
+        let writes = params.trace.rows.iter().filter(|r| r.kind == OpKind::Write);
+        let needed = writes_needed_ahead(writes.map(|r| r.start), refill);
+        println!(
+            "  write data: {filled} buffers filled in {:.3} s by {} threads for all engines; at half that rate the bursts of this trace need about {needed} writes ahead",
+            began.elapsed().as_secs_f64(),
+            generator_threads()
+        );
+        if needed > params.writes_ahead {
+            println!(
+                "  warning: --writes-ahead {} may be too few, and writes would then wait for their data",
+                params.writes_ahead
+            );
+        }
+    }
 
     let (ctx, crx) = std::sync::mpsc::channel::<OpRecord>();
     let mut log = params.log.take();
