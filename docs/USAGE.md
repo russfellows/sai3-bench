@@ -849,7 +849,8 @@ Result: 15-second timing skew ❌
 Without `barrier_sync.enabled` and without a stage `barrier:` block the run does not stall: each agent
 is released from each stage by the controller as soon as it reports the stage done, and carries on with its
 next stage (that is the skew above). `sai3bench-ctl convert` writes stages without barriers, and they run
-as written; add `barrier_sync: {enabled: true}` to synchronise the agents.
+as written; add `barrier_sync: {enabled: true}` to synchronise the agents. `--start-delay` and the 10 s
+start countdown belong to the legacy (no stages) format; stage runs start at once.
 
 **With barriers:**
 

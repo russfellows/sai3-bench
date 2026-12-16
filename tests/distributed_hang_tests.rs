@@ -598,3 +598,22 @@ fn second_job_right_after_the_first_is_accepted() {
     );
     assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
 }
+
+/// A barrier is released as soon as the agent reports it: a 1 s job takes a few seconds
+/// (the agent reports for at least 3 s after finishing), not 10 s more for a countdown that
+/// stage runs do not use.
+#[test]
+fn a_short_job_is_not_held_back_by_a_start_countdown() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 1));
+    let t0 = Instant::now();
+    let out = run_job(&cfg, "fast", &[&agent]);
+    let took = t0.elapsed();
+    assert_job_ok(&out, &[&agent]);
+    assert!(took < Duration::from_secs(9), "a 1 s job took {took:?}");
+}

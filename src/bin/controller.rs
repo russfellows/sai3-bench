@@ -3895,7 +3895,10 @@ async fn run_distributed_workload(
     }
 
     // v0.7.13: Show countdown to coordinated start (suspend progress bar during countdown)
-    if total_delay_secs > 0 {
+    // Only for the legacy format. With YAML-driven stages the agents start their first stage
+    // as soon as they have the config (no start time is sent), so a countdown here would only
+    // keep this loop from reading, and releasing, their first barrier for ~10 s.
+    if total_delay_secs > 0 && !using_yaml_stages {
         progress_bar.suspend(|| {
             for remaining in (1..=total_delay_secs).rev() {
                 eprint!("\r⏳ Starting in {}s...  ", remaining);

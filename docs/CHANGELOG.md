@@ -88,6 +88,10 @@ All notable changes to sai3-bench are documented in this file.
   is reported as completed.
 - **#107: a second job right after the first is accepted.** A finished or failed job no longer keeps the
   agent from accepting the next START for the few seconds it takes to flush its last messages.
+- **Barriers are released as soon as every agent reports them.** The controller no longer waits out a
+  10 s "start countdown" before its first barrier release when the job uses stages (the countdown only
+  matters for the legacy format); a 2 s job takes about 10 s less than before. `--start-delay` has no effect on
+  stage runs.
 - **Controller vs the legacy "prepare barrier" wait:** with stages, the controller no longer stops reading
   stats for up to `agent_barrier_timeout` when it sees the prepare stage end, which could fail a healthy run.
 
