@@ -277,6 +277,12 @@ pub const DEFAULT_AGENT_HEARTBEAT_SECS: u64 = 1;
 /// If exceeded, agent returns to IDLE state and is ready for new connections
 pub const AGENT_READY_TIMEOUT_SECS: u64 = 60;
 
+/// After an abort call, an agent whose job is still aborting is given back after this time
+pub const ABORT_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// After an abort call, an agent that the aborted job still holds is given back after this time, whatever its state
+pub const ABORT_FORCED_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Controller connection timeout (seconds)
 /// Controller waits this long for gRPC connection to agent
 pub const CONTROLLER_CONNECTION_TIMEOUT_SECS: u64 = 5;

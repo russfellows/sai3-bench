@@ -1069,7 +1069,7 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
 mod raw {
     use sai3_bench::pb::iobench::agent_client::AgentClient;
     use sai3_bench::pb::iobench::control_message::Command;
-    use sai3_bench::pb::iobench::{ControlMessage, LiveStats};
+    use sai3_bench::pb::iobench::{ControlMessage, Empty, LiveStats};
     use std::time::Duration;
     use tokio_stream::wrappers::ReceiverStream;
 
@@ -1145,6 +1145,15 @@ mod raw {
                 }
             }
             None
+        }
+
+        /// Call the separate abort RPC, as a controller does when its run fails.
+        pub fn abort_rpc(&self, addr: &str) {
+            let addr = format!("http://{addr}");
+            self.rt.block_on(async move {
+                let mut client = AgentClient::connect(addr).await.expect("connect");
+                client.abort_workload(Empty {}).await.expect("abort");
+            });
         }
 
         /// Close the stream (the controller "went away").
@@ -1261,6 +1270,37 @@ fn a_failed_job_does_not_fail_the_job_that_follows_it() {
     // Job B runs for longer than A's 5 s flush delay.
     let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 9));
     let out = run_job(&cfg, "b-long", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+}
+
+/// The abort call watches the aborted job for 15 s. That must not touch the job that follows it.
+#[test]
+fn an_aborted_job_does_not_reset_the_job_that_follows_it() {
+    use raw::Conn;
+    use sai3_bench::pb::iobench::control_message::Command;
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+
+    let first = write_cfg(&work.join("a.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 2));
+    let mut a = Conn::open(&agent.address());
+    a.send(Command::Start, "agent-1", &cfg_text(&first));
+    let t0 = Instant::now();
+    while !agent.agent_log().contains("Executing EXECUTE stage") {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{}", agent.agent_log());
+        let _ = a.next(Duration::from_millis(100));
+    }
+    a.abort_rpc(&agent.address());
+    // The agent is given back 5 s after the abort at the latest.
+    std::thread::sleep(Duration::from_secs(6));
+    a.close();
+
+    // Job B is still running 15 s after the abort.
+    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 13));
+    let out = run_job(&cfg, "after-abort", &[&agent]);
     assert_job_ok(&out, &[&agent]);
 }
 

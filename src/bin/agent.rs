@@ -449,12 +449,7 @@ impl AgentState {
         */
     }
 
-    /// Transition to new state with validation and logging
-    async fn transition_to(&self, new_state: WorkloadState, reason: &str) -> Result<(), String> {
-        let mut state = self.state.lock().await;
-        Self::apply_transition(&mut state, new_state, reason)
-    }
-
+    /// Change to a new state, with validation and logging
     fn apply_transition(
         state: &mut WorkloadState,
         new_state: WorkloadState,
@@ -514,7 +509,7 @@ impl AgentState {
         self.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job
     }
 
-    /// `transition_to` for the task of `job`: refused when another job owns the agent.
+    /// Change the state for the task of `job`: refused when another job owns the agent.
     async fn transition_for(
         &self,
         job: u64,
@@ -555,6 +550,29 @@ impl AgentState {
         }
     }
 
+    /// Abort whatever job is running now and return its number; None if there is none to abort.
+    async fn abort_running_job(&self) -> Option<u64> {
+        let mut state = self.state.lock().await;
+        if !matches!(*state, WorkloadState::AtStage { .. }) {
+            return None;
+        }
+        info!("Agent state transition: {:?} → Aborting (abort RPC received)", *state);
+        *state = WorkloadState::Aborting;
+        self.send_abort();
+        Some(self.job_gen.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Give the agent back if `job` still owns it and is still aborting.
+    async fn release_aborting_job(&self, job: u64, reason: &str) {
+        let mut state = self.state.lock().await;
+        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job
+            && *state == WorkloadState::Aborting
+        {
+            info!("Agent state transition: Aborting → Idle ({})", reason);
+            *state = WorkloadState::Idle;
+        }
+    }
+
     /// Abort the running workload, but only if `job` owns the agent.
     async fn abort_for(&self, job: u64) {
         let _state = self.state.lock().await;
@@ -589,19 +607,8 @@ impl AgentState {
         }
     }
 
-    async fn set_state(&self, new_state: WorkloadState) {
-        let mut state = self.state.lock().await;
-        info!("Agent state transition: {:?} → {:?}", *state, new_state);
-        *state = new_state;
-    }
-
     async fn get_state(&self) -> WorkloadState {
         self.state.lock().await.clone()
-    }
-
-    async fn set_error(&self, error: String) {
-        let mut err_msg = self.error_message.lock().await;
-        *err_msg = Some(error);
     }
 
     /// Send abort signal to running workload
@@ -1922,159 +1929,23 @@ impl Agent for AgentSvc {
 
     // v0.7.12: Abort ongoing workload (controller failure, user interrupt, etc.)
     async fn abort_workload(&self, _req: Request<Empty>) -> Result<Response<Empty>, Status> {
-        let current_state = self.state.get_state().await;
+        let Some(job) = self.state.abort_running_job().await else {
+            info!("Abort requested but no job is running, or its abort is already in progress");
+            return Ok(Response::new(Empty {}));
+        };
+        warn!("⚠️  Abort workload requested - cancellation signal sent to job {}", job);
 
-        // v0.8.29: Only AtStage is a valid running state now (legacy states removed)
-        match current_state {
-            WorkloadState::AtStage { .. } => {
-                // Can abort from any stage
-                warn!("⚠️  Abort workload requested - sending cancellation signal");
-
-                // v0.7.13: Transition to Aborting state
-                if let Err(e) = self
-                    .state
-                    .transition_to(WorkloadState::Aborting, "abort RPC received")
-                    .await
-                {
-                    error!("Failed to transition to Aborting: {}", e);
-                    return Err(Status::internal(format!("State transition failed: {}", e)));
-                }
-
-                self.state.send_abort();
-
-                // v0.7.12: Reset to Idle after workload cleanup with retry logic
-                // Try at 5s, retry at 15s (5s + 10s backoff)
-                // This ensures agents reset even if stream cleanup fails
-                let state_for_reset = self.state.clone();
-                tokio::spawn(async move {
-                    // First attempt: 5 second timeout
-                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    let current = state_for_reset.get_state().await;
-                    if current == WorkloadState::Aborting {
-                        let _ = state_for_reset
-                            .transition_to(WorkloadState::Idle, "abort timeout 5s")
-                            .await;
-                        info!("⏰ Abort timeout (5s) - reset agent to Idle state (workload cleanup complete)");
-                    } else if current == WorkloadState::Idle {
-                        debug!("Agent already reset to Idle via stream cleanup");
-                    } else {
-                        // State changed to something unexpected during abort
-                        warn!("Unexpected state during abort: {:?}", current);
-                    }
-
-                    // Second attempt: retry after 10 more seconds if still in wrong state
-                    tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-                    let retry_state = state_for_reset.get_state().await;
-                    // v0.8.29: Check for Aborting or any AtStage (legacy Running removed)
-                    if retry_state == WorkloadState::Aborting
-                        || matches!(retry_state, WorkloadState::AtStage { .. })
-                    {
-                        warn!(
-                            "⚠️  Agent stuck in {:?} state after 15s - forcing reset to Idle",
-                            retry_state
-                        );
-                        // Force transition (may violate state machine, but recovery needed)
-                        state_for_reset.set_state(WorkloadState::Idle).await;
-                        info!("⏰ Abort retry (15s) - forced agent to Idle state");
-                    }
-                });
-
-                Ok(Response::new(Empty {}))
-            }
-            WorkloadState::Aborting => {
-                warn!("⚠️  Abort already in progress");
-                Ok(Response::new(Empty {}))
-            }
-            WorkloadState::Idle | WorkloadState::Failed => {
-                info!("Abort requested but agent is idle or failed");
-                Ok(Response::new(Empty {}))
-            }
-
-            // ============================================================================
-            // CATCH-ALL ARM FOR BARRIER SYNC STATES (CONSERVATIVE FAILSAFE)
-            // ============================================================================
-            // This catch-all handles any future states added to WorkloadState enum.
-            // Design decision: Conservative approach treats unknown states as active workload,
-            // ensuring abort always works even if explicit handling not yet added.
-            //
-            // WorkloadState::Validating => {
-            //     // Pre-flight validation in progress - abort immediately
-            //     // Transition: Validating → Aborting → Idle
-            //     warn!("⚠️  Abort during validation - cancelling pre-flight checks");
-            //     self.state.transition_to(WorkloadState::Aborting, "abort during validation").await?;
-            //     self.state.send_abort();
-            //     // Spawn cleanup task...
-            // }
-            //
-            // WorkloadState::PrepareReady | WorkloadState::ExecuteReady | WorkloadState::CleanupReady => {
-            //     // Agent at barrier, waiting for others - abort is trivial (no work in progress)
-            //     // Transition: *Ready → Aborting → Idle
-            //     info!("Abort at barrier (no work in progress) - resetting to Idle");
-            //     self.state.transition_to(WorkloadState::Idle, "abort at barrier").await?;
-            //     Ok(Response::new(Empty {}))
-            // }
-            //
-            // WorkloadState::Completed => {
-            //     // Workload already completed successfully - nothing to abort
-            //     info!("Abort requested but workload already completed");
-            //     Ok(Response::new(Empty {}))
-            // }
-            //
-            // For now, treat all new states conservatively as if they're Running/Preparing/Cleaning
-            // (which are already handled above). This ensures abort works even if state machine
-            // transitions to a new state we haven't explicitly coded for yet.
-            // ============================================================================
-            _ => {
-                warn!(
-                    "⚠️  Abort requested in unhandled state {:?} - treating as active workload",
-                    current_state
-                );
-
-                // Conservative approach: assume state is active and needs abort signal
-                if let Err(e) = self
-                    .state
-                    .transition_to(WorkloadState::Aborting, "abort in unknown state")
-                    .await
-                {
-                    error!(
-                        "Failed to transition to Aborting from {:?}: {}",
-                        current_state, e
-                    );
-                    return Err(Status::internal(format!("State transition failed: {}", e)));
-                }
-
-                self.state.send_abort();
-
-                // Same cleanup logic as Running/Ready above
-                let state_for_reset = self.state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    let current = state_for_reset.get_state().await;
-                    if current == WorkloadState::Aborting {
-                        let _ = state_for_reset
-                            .transition_to(WorkloadState::Idle, "abort cleanup (5s)")
-                            .await;
-                        info!("⏰ Abort cleanup (5s) - reset agent to Idle");
-                    } else if current == WorkloadState::Idle {
-                        debug!("Agent already reset to Idle via stream cleanup");
-                    } else {
-                        warn!("Unexpected state during abort: {:?}", current);
-                    }
-
-                    tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-                    let retry_state = state_for_reset.get_state().await;
-                    if retry_state == WorkloadState::Aborting {
-                        warn!(
-                            "⚠️  Agent stuck in Aborting state after 15s - forcing reset to Idle"
-                        );
-                        state_for_reset.set_state(WorkloadState::Idle).await;
-                        info!("⏰ Abort retry (15s) - forced agent to Idle state");
-                    }
-                });
-
-                Ok(Response::new(Empty {}))
-            }
-        }
+        // Give the agent back even if the job does not react: after 5 s if it is still aborting, and
+        // after 15 s whatever its state. Only for the aborted job; a later one is left alone.
+        use sai3_bench::constants::{ABORT_FORCED_RELEASE_DELAY, ABORT_RELEASE_DELAY};
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ABORT_RELEASE_DELAY).await;
+            state.release_aborting_job(job, "abort timeout 5s").await;
+            tokio::time::sleep(ABORT_FORCED_RELEASE_DELAY - ABORT_RELEASE_DELAY).await;
+            state.release_job(job, false, "abort timeout 15s").await;
+        });
+        Ok(Response::new(Empty {}))
     }
 
     // v0.8.4: Bidirectional streaming RPC for robust control and stats
@@ -3363,7 +3234,12 @@ impl Agent for AgentSvc {
                         // Only this state has a timeout - waiting too long for coordinated START
                         // IDLE state: No timeout (agent waits forever for controller)
                         // AtStage { ready_for_next: false }: No timeout (actively executing stage)
-                        let timeout_exceeded = match &current_state {
+                        // Only for the job this connection started.
+                        let owns_job = match my_job {
+                            Some(j) => agent_state_reader.owns(j).await,
+                            None => false,
+                        };
+                        let timeout_exceeded = owns_job && match &current_state {
                             WorkloadState::AtStage { stage_name, ready_for_next: true, .. }
                                 if stage_name == "validated" => elapsed.as_secs() > AGENT_READY_TIMEOUT_SECS,
                             _ => false,  // All other states have no timeout
@@ -3413,9 +3289,10 @@ impl Agent for AgentSvc {
                             let _ = tx_stats_for_control.send(timeout_msg).await;
 
                             // Transition to Failed, then immediately back to Idle so agent can accept new connections
-                            agent_state_reader.set_error("READY state timeout".to_string()).await;
-                            let _ = agent_state_reader.transition_to(WorkloadState::Failed, "READY state timeout").await;
-                            let _ = agent_state_reader.transition_to(WorkloadState::Idle, "auto-reset after READY timeout").await;
+                            if let Some(j) = my_job {
+                                agent_state_reader.set_error_for(j, "READY state timeout".to_string()).await;
+                                agent_state_reader.release_job(j, false, "auto-reset after READY timeout").await;
+                            }
 
                             break;
                         }
@@ -5147,7 +5024,7 @@ mod tests {
     }
 
     // ============================================================================
-    // AgentState transition_to() Tests (async) - DEPRECATED
+    // AgentState transition_for() Tests (async)
     // ============================================================================
 
     #[tokio::test]
@@ -5167,7 +5044,7 @@ mod tests {
         let state = AgentState::new(None);
 
         // Same-state transition should succeed as no-op
-        let result = state.transition_to(WorkloadState::Idle, "test").await;
+        let result = state.transition_for(0, WorkloadState::Idle, "test").await;
         assert!(result.is_ok());
         assert_eq!(state.get_state().await, WorkloadState::Idle);
     }

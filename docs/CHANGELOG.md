@@ -139,7 +139,8 @@ All notable changes to sai3-bench are documented in this file.
   connection stayed open (it is released at once now); (3) GOODBYE, RESET, ABORT, a barrier release or the
   clean-up after a closed stream, coming from a connection that does not own the running job (an old controller,
   or one whose job was refused), stopped or reset another controller's job. The separate abort call still works
-  on whatever is running.
+  on whatever is running, but the timer it leaves behind, which after 15 s reset the agent under the job that
+  followed, now only acts on the aborted job.
 - **An agent that waited past its barrier timeout accepts the release.** The wait accepted a release only if its
   sequence was at least the agent's own retry counter, but a release carries only the barrier (stage) number, so
   after one timeout (`agent_barrier_timeout`, 120 s by default) an agent at barrier 0 ignored the release for ever
