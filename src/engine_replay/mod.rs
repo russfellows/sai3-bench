@@ -16,6 +16,8 @@
 pub mod buffers;
 pub mod cli;
 pub mod core;
+mod direct;
+mod folder;
 pub mod prefill;
 pub mod real_driver;
 pub mod report;
@@ -59,10 +61,25 @@ pub struct LoadRecord {
     pub reads: u32,
     /// Actual start (the moment the reads were due), ns since the engine started
     pub start_ns: i64,
-    /// Recorded start relative to the engine's starting point
+    /// When it was due if nothing is slower or faster than recorded: its recorded start relative to the
+    /// starting point, plus the delay of the engine's clock
     pub recorded_start_ns: i64,
+    /// The same for its recorded end
+    pub recorded_end_ns: i64,
     /// Actual end (end of the last read), when all its reads ended
     pub end_ns: Option<i64>,
+}
+
+impl LoadRecord {
+    /// How far the engine is behind its recording at time `t`, at or after this load's start and before the next
+    /// one's. While the load is under way: its slip at the start, and by how much it is overdue. A load that takes
+    /// longer than recorded is late before it ends, not only when the next one starts.
+    pub fn slip_at(&self, t: i64) -> i64 {
+        match self.end_ns {
+            Some(end) if end <= t => end - self.recorded_end_ns,
+            _ => (self.start_ns - self.recorded_start_ns).max(t - self.recorded_end_ns),
+        }
+    }
 }
 
 /// A write that was due but never started (the replay stopped at an error first, or an earlier
@@ -81,6 +98,8 @@ pub struct EngineRun {
     pub engine: u32,
     /// The engine's starting point, ns since the start of the trace
     pub start_point_ns: i64,
+    /// How long the engine's clock was delayed, ns
+    pub delay_ns: i64,
     pub ops: Vec<OpRecord>,
     pub loads: Vec<LoadRecord>,
     pub unstarted_writes: Vec<UnstartedWrite>,

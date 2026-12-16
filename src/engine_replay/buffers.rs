@@ -617,14 +617,14 @@ mod tests {
             "no copy: still aligned"
         );
         assert_ne!(a, b, "different writes get different data");
-        let addr = a.as_ptr() as usize;
+        let addresses = [a.as_ptr() as usize, b.as_ptr() as usize];
         drop(a);
         drop(b);
         // the buffer came back and is reused
         let c = rt.block_on(async { prep.request(900_000).await.unwrap().unwrap() });
         assert_eq!(prep.pool().allocated(), 2);
         assert_eq!(prep.pool().reused(), 1);
-        assert!(c.as_ptr() as usize == addr || prep.pool().reused() == 1);
+        assert!(addresses.contains(&(c.as_ptr() as usize)));
     }
 
     /// All engines can hold all the buffers they may have, and no request waits for another engine.

@@ -279,7 +279,7 @@ enum Commands {
 
         /// Engine replay (--engines N or --simulate MODE): see "Engine replay" in docs/USAGE.md
         #[command(flatten)]
-        engine: sai3_bench::engine_replay::cli::EngineReplayArgs,
+        engine: Box<sai3_bench::engine_replay::cli::EngineReplayArgs>,
     },
     /// Create the objects that exist when each engine of an engine replay starts
     ///
@@ -722,6 +722,7 @@ fn main() -> Result<()> {
             dry_run,
             object_order,
             engine,
+            writes_op_log: cli.op_log.is_some(),
         })?,
         Commands::ReplayPrefill(args) => sai3_bench::engine_replay::prefill::run_cli(args)?,
         Commands::InternalWorker { worker_id, op_log } => {
@@ -3453,7 +3454,9 @@ struct ReplayCmdArgs {
     continue_on_error: bool,
     dry_run: bool,
     object_order: bool,
-    engine: sai3_bench::engine_replay::cli::EngineReplayArgs,
+    engine: Box<sai3_bench::engine_replay::cli::EngineReplayArgs>,
+    /// The global --op-log (an op-log to write) was given
+    writes_op_log: bool,
 }
 
 fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
@@ -3467,6 +3470,7 @@ fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
         dry_run,
         object_order,
         engine,
+        writes_op_log,
     } = args;
     use sai3_bench::config::ReplayConfig;
     use sai3_bench::oplog_merge;
@@ -3479,6 +3483,9 @@ fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
     if engine.is_engine_replay() {
         if remap.is_some() || config_path.is_some() || object_order || speed != 1.0 {
             bail!("engine replay does not use --remap, --config, --speed or --object-order (it keeps the object order itself)");
+        }
+        if writes_op_log {
+            bail!("engine replay does not write the op-log of the global --op-log option: use --replay-log, which has more");
         }
         if let Some(ref uri) = target {
             validate_uri(uri)?;

@@ -22,6 +22,7 @@ fn cfg(reads: usize, writes: usize, timing: Timing) -> CoreConfig {
         writes,
         timing,
         start_point: 0,
+        delay: 0,
         stop_issuing_at: None,
     }
 }
@@ -447,13 +448,14 @@ struct Times {
 /// The rules written the slowest, plainest way: every instant, look at every operation.
 /// `durations[p]` is the time operation `p` (in recorded order) takes.
 fn naive(trace: &Trace, cfg: CoreConfig, durations: &[i64]) -> HashMap<u64, Times> {
-    let s = cfg.start_point;
-    let rows: Vec<_> = trace.rows.iter().filter(|r| r.start >= s).collect();
+    let s = cfg.start_point - cfg.delay;
+    let from = cfg.start_point;
+    let rows: Vec<_> = trace.rows.iter().filter(|r| r.start >= from).collect();
     // loads that began before the starting point are excluded
     let early_loads: Vec<u32> = trace
         .rows
         .iter()
-        .filter(|r| r.start < s && r.kind == OpKind::Read && r.load != 0)
+        .filter(|r| r.start < from && r.kind == OpKind::Read && r.load != 0)
         .map(|r| r.load)
         .collect();
     let rows: Vec<_> = rows
@@ -771,11 +773,13 @@ fn check_against_naive(seed: u64, timing: Timing, mode: SimMode) {
     } else {
         0
     };
+    let delay = ms(7 * rng.below(2) as i64);
     let c = CoreConfig {
         reads: 1 + rng.below(4) as usize,
         writes: 1 + rng.below(3) as usize,
         timing,
         start_point,
+        delay,
         stop_issuing_at: None,
     };
     let plan = Arc::new(EnginePlan::build(Arc::new(trace), c).unwrap());

@@ -294,19 +294,25 @@ engine `i` starts at minute `from + (i * step) mod span`. Because `step` and `sp
 engines all differ, and consecutive engines are spread over the range. The default is starting point 0 for every
 engine. The minutes count from the start of the first row of the trace.
 
+Engines after the first `span` share a starting minute with an earlier one. So that their bursts do not come at the same
+moments, the clock of each further round of `span` engines is delayed by 37.08 s more (modulo one minute; a fixed function
+of the engine number): 37.08 s, 14.16 s, 51.25 s, ... Such an engine does nothing until then. Make the warm-up
+longer than one minute when there are more engines than minutes; without `--start-to` that is every engine after the first.
+
 **The objects present at the starting point must already exist** in the engine's folder, with their sizes, and
 nothing else may be there: they are the objects written (and not deleted) by the operations before the starting
 point. Before the clock starts (real storage), each engine checks this with metadata only (stat and list, no
 reads, so no cache is warmed). Anything missing or of the wrong size stops the replay with the engine, the count
 and the first name; objects that are there but not expected also stop it, because a delete or a rewrite would
-meet a state the trace does not have. A missing or empty folder is fine when nothing is expected. The library
+meet a state the trace does not have. Links and sub-folders are refused, also a folder that is itself a link. A missing or
+empty folder is fine when nothing is expected. The library
 function `engine_replay::trace::objects_present_at(trace, t)` returns that set (writes and deletes with recorded
 start before `t`, applied in order); `replay-prefill` creates it.
 
 `--warmup D` and `--duration D` (measured time after the warm-up): what is due before warmup + duration still runs to its
 end, so a load that is under way then is measured whole; nothing that is due later starts, and a trace never starts over.
-On storage that has fallen behind, the writes that are still waiting then are written before the command ends. The report covers loads and operations that start in `[warmup,
-warmup + duration)`. The starting points are printed in the report.
+On storage that has fallen behind, the writes that are still waiting then are written before the command ends. The report covers the window
+`[warmup, warmup + duration)`: operations that start in it, and loads of which any part is in it. The starting points are printed in the report.
 
 ### Storage and buffers
 
@@ -323,6 +329,22 @@ writes-per-engine), each as large as the largest object written; 8 writes per en
 thread; there are 4 such threads per engine, but never more than half the CPUs. If they cannot keep up, writes start late:
 the report shows this as "start delay writes, waiting for data", which is the fault of the client and not of the storage.
 
+**Threads.** A read of a local store blocks the thread it runs on. The runtime therefore has one worker for each CPU plus
+one for each read that can be in flight (engines x reads-per-engine), and enough threads for all writes. The command prints both
+numbers, and the report the most reads and writes that were in flight at once. If the first is below engines x reads-per-engine on
+busy storage, the client is the limit.
+
+**Size of one request.** s3dlio reads a local object in pieces of 16 MiB, one after the other: an object of 32 MiB is two reads of the
+device. Compare with a device benchmark at both sizes.
+
+**Direct I/O.** On a `direct://` target s3dlio repeats an operation through the page cache when direct I/O fails, and reports
+success. Engine replay and `replay-prefill` compare s3dlio's counters before and after, print them, and exit with an error if any
+operation was not direct: the result would be about memory.
+
+**Files and interrupts.** The replay log and the report file are opened after the start-state check and before the clock starts. After
+Ctrl-C or SIGTERM the replay stops, closes its log and writes the report of what was done, with a non-zero exit status; a second one ends
+the command at once.
+
 ### Simulation
 
 `--simulate MODE` runs the same rules on a simulated store and a virtual clock; no storage is touched, nothing
@@ -335,14 +357,16 @@ the same as for a real run.
 
 ### Report
 
-Text on standard output, and JSON with `--report FILE`, per engine and for all engines together, over the loads and
-operations that start in the measured window. Percentiles are exact (nearest rank).
+Text on standard output, and JSON with `--report FILE`, per engine and for all engines together. Percentiles are exact (nearest
+rank). With several engines it also names the worst engine for each measure: an average can hide one that is far behind. Failures
+in the warm-up are in the total of failures. With `--duration`, "operations not started" is expected: they come after the set end.
 
 | Field | Meaning |
 |---|---|
-| load time | from when the load's reads are due until its last read ends: count, mean, p50, p90, p99, max; the same for loads of more than `--large-load-reads` (100) reads; the number and share above `--slow-load-secs` (0.5,1,2) |
+| load time | from when the load's reads are due until its last read ends: count, mean, p50, p90, p99, max; the same for loads of more than `--large-load-reads` (100) reads; the number and share above `--slow-load-secs` (0.5,1,2). Loads under way when the window begins are included with their whole time, and also counted apart: on very slow storage one load can span the whole window |
 | share loading | the union of the load intervals over the measured time |
-| schedule slip | actual minus recorded load start (relative to the starting point), at the last load of the window and the largest |
+| schedule slip | how far the engine is behind its recording, at the end of the window and the largest in it: actual minus recorded load start, growing while a load takes longer than recorded. For all engines together: that of the one furthest behind |
+| most in flight | the most reads, and the most writes, in flight at once |
 | write backlog | bytes of writes that are due and not finished: largest, at the end, and a series sampled every `--backlog-sample-secs` (10) |
 | start delay | actual start minus the moment the operation could start (the latest of: due, object ready, slot free for it), p50, p99, max, for reads, writes and deletes; and the part of the writes' delay spent waiting for their data to be generated |
 | counts | reads, writes, deletes and their bytes; failures |

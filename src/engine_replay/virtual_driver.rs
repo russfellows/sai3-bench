@@ -94,7 +94,7 @@ impl SimModel for SimMode {
             SimMode::RecordedLoads => match (row.kind, ctx.plan.load_of(ctx.op), ctx.load_start) {
                 (OpKind::Read, Some(k), Some(load_start)) => {
                     let l = ctx.plan.loads()[k as usize];
-                    let end = load_start + (row.end - ctx.plan.cfg.start_point - l.rec_start);
+                    let end = load_start + (ctx.plan.relative(row.end) - l.rec_start);
                     (end - ctx.start).max(0)
                 }
                 _ => recorded,
@@ -123,6 +123,7 @@ pub fn run_virtual(
     let mut run = EngineRun {
         engine,
         start_point_ns: cfg.start_point,
+        delay_ns: cfg.delay,
         planned_ops: plan.total_ops() as u64,
         excluded_loads: plan.excluded_loads as u64,
         ..Default::default()
@@ -208,6 +209,7 @@ pub fn run_virtual(
                 reads: l.reads(),
                 start_ns: start,
                 recorded_start_ns: l.rec_start,
+                recorded_end_ns: l.rec_end,
                 end_ns: core.load_end(k as u32),
             });
         }

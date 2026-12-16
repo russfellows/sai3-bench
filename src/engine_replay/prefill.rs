@@ -20,7 +20,9 @@
 
 use super::buffers::{Memory, WritePrep};
 use super::cli::engine_setups;
-use super::real_driver::{engine_folder, EngineSetup};
+use super::direct::DirectCheck;
+use super::folder::{local_path, read_folder, FolderEntry};
+use super::real_driver::{engine_folder, EngineSetup, Threads};
 use super::store::{EngineStore, S3dlioStore};
 use super::trace::{check_object_name, load_trace, TraceOptions};
 use crate::constants::{PREFILL_FREE_SPACE_MARGIN_BYTES, PREFILL_WRITES_AT_ONCE};
@@ -179,70 +181,6 @@ impl FreeSpace for StatvfsFreeSpace {
     }
 }
 
-/// The directory a `file://` or `direct://` target names.
-pub fn local_path(target: &str) -> Option<PathBuf> {
-    target
-        .strip_prefix("file://")
-        .or_else(|| target.strip_prefix("direct://"))
-        .map(PathBuf::from)
-}
-
-/// An entry of an engine folder.
-#[derive(Debug, Clone)]
-struct FolderEntry {
-    name: String,
-    /// A regular file, not a link and not a directory
-    regular: bool,
-    bytes: u64,
-}
-
-/// What an engine folder holds now.
-async fn read_folder(
-    store: &dyn EngineStore,
-    target: &str,
-    number: u32,
-) -> Result<Vec<FolderEntry>> {
-    if let Some(root) = local_path(target) {
-        let dir = root.join(format!("engine-{number:04}"));
-        match std::fs::symlink_metadata(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("cannot look at {}", dir.display())),
-            Ok(m) if !m.is_dir() => {
-                bail!("{} is not a directory (a link, or a file)", dir.display())
-            }
-            Ok(_) => {}
-        }
-        let mut out = Vec::new();
-        for e in std::fs::read_dir(&dir)? {
-            let e = e?;
-            let m = std::fs::symlink_metadata(e.path())?;
-            out.push(FolderEntry {
-                name: e.file_name().to_string_lossy().to_string(),
-                regular: m.is_file(),
-                bytes: m.len(),
-            });
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
-    } else {
-        let folder = engine_folder(target, number);
-        let mut out = Vec::new();
-        for name in store.names_in(&folder).await? {
-            let bytes = store
-                .size_of(&format!("{folder}/{name}"))
-                .await?
-                .unwrap_or(0);
-            out.push(FolderEntry {
-                name,
-                regular: true,
-                bytes,
-            });
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
-    }
-}
-
 /// Delete the entries (regular files directly in an engine folder; never recursive).
 async fn clear_entries(
     store: &dyn EngineStore,
@@ -275,6 +213,8 @@ type Wanted = (EngineSetup, u64, Vec<(String, u64)>);
 pub struct PrefillSummary {
     pub engines: Vec<(u32, u64, usize, u64)>, // (engine, minute, objects, bytes)
     pub objects_written: u64,
+    /// Those of them without any bytes
+    pub empty_objects: u64,
     pub bytes_written: u64,
     pub entries_cleared: u64,
 }
@@ -424,6 +364,7 @@ pub async fn prefill(
                         Ok(Ok(b)) => {
                             summary.objects_written += 1;
                             summary.bytes_written += b;
+                            summary.empty_objects += u64::from(b == 0);
                         }
                         Ok(Err(e)) => failure = Some(failure.take().unwrap_or(e)),
                         Err(e) => failure = Some(failure.take().unwrap_or_else(|| e.into())),
@@ -449,6 +390,7 @@ pub async fn prefill(
             Ok(Ok(b)) => {
                 summary.objects_written += 1;
                 summary.bytes_written += b;
+                summary.empty_objects += u64::from(b == 0);
             }
             Ok(Err(e)) => failure = Some(failure.take().unwrap_or(e)),
             Err(e) => failure = Some(failure.take().unwrap_or_else(|| e.into())),
@@ -511,10 +453,11 @@ pub async fn prefill(
 
 /// The `replay-prefill` command.
 pub fn run_cli(args: PrefillArgs) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let rt = Threads::new(1, 0, args.writes_at_once).runtime()?;
     let store: Arc<dyn EngineStore> = Arc::new(S3dlioStore::new());
-    rt.block_on(prefill(&args, store, &StatvfsFreeSpace))?;
-    Ok(())
+    let direct = DirectCheck::start(&args.target);
+    let summary = rt.block_on(prefill(&args, store, &StatvfsFreeSpace))?;
+    direct.map_or(Ok(()), |d| {
+        d.finish(0, summary.objects_written - summary.empty_objects)
+    })
 }

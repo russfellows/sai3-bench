@@ -76,6 +76,8 @@ pub struct CoreConfig {
     pub timing: Timing,
     /// The engine's starting point, ns since the origin of the trace
     pub start_point: i64,
+    /// The engine's clock starts this much after the replay (ns)
+    pub delay: i64,
     /// Operations are not started at or after this time (ns since the engine started)
     pub stop_issuing_at: Option<i64>,
 }
@@ -131,8 +133,9 @@ impl EnginePlan {
     /// Work out what an engine with the given parameters replays from `trace`.
     pub fn build(trace: Arc<Trace>, cfg: CoreConfig) -> anyhow::Result<Self> {
         let rows = &trace.rows;
-        let s = cfg.start_point;
-        let first = rows.partition_point(|r| r.start < s);
+        let first = rows.partition_point(|r| r.start < cfg.start_point);
+        // Trace time of the replay's time 0. The engine's clock is delayed, so it is before the starting point.
+        let s = cfg.start_point - cfg.delay;
 
         // Loads that began before the starting point are left out, with all their reads.
         let excluded: HashSet<u32> = rows[..first]
@@ -300,7 +303,13 @@ impl EnginePlan {
 
     /// Recorded start of operation `p`, ns since the starting point.
     pub fn rec_start(&self, p: u32) -> i64 {
-        self.row(p).start - self.cfg.start_point
+        self.relative(self.row(p).start)
+    }
+
+    /// A trace time as the time since the start of the replay at which it is due if nothing is slower or faster
+    /// than recorded.
+    pub fn relative(&self, trace_ns: i64) -> i64 {
+        trace_ns - self.cfg.start_point + self.cfg.delay
     }
 
     fn load_reads_of(&self, k: usize) -> &[u32] {

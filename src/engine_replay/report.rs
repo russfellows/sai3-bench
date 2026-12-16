@@ -1,8 +1,10 @@
 //! The report of an engine replay and the replay log.
 //!
-//! The report covers the loads and operations that *start in the measured window*: from the
-//! end of the warm-up (`--warmup`) for `--duration` (to the end of the replay without it). It is
-//! given for each engine and for all engines together, as text and as JSON (`--report FILE`).
+//! The report covers the *measured window*: from the end of the warm-up (`--warmup`) for `--duration` (to the
+//! end of the replay without it). Operations count if they start in it. Loads count if any part of them is in it: also
+//! those under way when it begins, with their whole time. On very slow storage one load can span the whole window,
+//! and a report without it would look as if nothing were slow. It is given for each engine and for all engines
+//! together, as text and as JSON (`--report FILE`).
 //!
 //! Percentiles are exact (nearest rank: the value at rank `ceil(p/100 * n)` of the `n` sorted
 //! values), never estimates. Times are nanoseconds since the engine started replaying.
@@ -11,7 +13,8 @@
 //! |---|---|
 //! | load time | from when the load's reads are due (the load's start) until its last read ends |
 //! | share loading | the union of the load intervals, over the measured time |
-//! | schedule slip | the actual load start minus the recorded start (relative to the starting point), at the last load of the window and the largest |
+//! | schedule slip | how far the engine is behind its recording, at the end of the window and the largest in it. It is the actual start of a load minus the recorded one, and grows while a load takes longer than recorded ([`super::LoadRecord::slip_at`]). For all engines together: that of the engine furthest behind |
+//! | in flight | the most reads, and the most writes, that were in flight at once |
 //! | write backlog | bytes of writes that are due and not finished: largest, at the end of the window, and a sample series |
 //! | start delay | the actual start minus the moment the operation could start (the latest of due, object ready, slot free), by kind; also the part of the writes' delay spent waiting for their data to be generated |
 
@@ -94,22 +97,41 @@ pub struct Over {
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct LoadSection {
-    /// Loads that started in the window and ended
+    /// Loads of which any part is in the window, and that ended: their whole times
     pub all: Dist,
     /// The same for loads of more than `large_load_reads` reads
     pub large: Dist,
     pub over_all: Vec<Over>,
     pub over_large: Vec<Over>,
-    /// Loads that started in the window and had not ended when the replay stopped
+    /// Those of them that were under way when the window began
+    pub under_way_at_start: Dist,
+    /// Loads of the window that had not ended when the replay stopped (only after an error or an interrupt)
     pub incomplete: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Slip {
-    /// Slip of the last load that started in the window
+    /// At the end of the window, also when a load is under way then
     pub at_end_ns: Option<i64>,
-    /// Largest slip of a load that started in the window
+    /// The largest at any moment of the window
     pub largest_ns: Option<i64>,
+}
+
+/// The most operations that were in flight at once.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct InFlight {
+    pub reads: u64,
+    pub writes: u64,
+}
+
+/// The engine with the worst value of one measure.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Worst {
+    pub measure: &'static str,
+    pub engine: u32,
+    /// In the unit of `unit`
+    pub value: f64,
+    pub unit: &'static str,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -156,6 +178,7 @@ pub struct EngineReport {
     pub slip: Slip,
     pub backlog: Backlog,
     pub start_delay: StartDelay,
+    pub in_flight: InFlight,
     pub counts: Counts,
 }
 
@@ -164,6 +187,12 @@ pub struct EngineReport {
 pub struct Report {
     pub engines: Vec<EngineReport>,
     pub overall: EngineReport,
+    /// For each measure, the engine where it is worst: a mean over many engines can hide one that is far behind
+    pub worst: Vec<Worst>,
+    /// Failed operations of the whole replay, the warm-up included
+    pub failures_total: u64,
+    /// The measured time has a set end (`--duration`), so operations after it are not started by intention
+    pub has_set_end: bool,
     /// Rows of the trace that were not GET, PUT or DELETE and were skipped
     pub skipped_rows: u64,
     /// Operations planned for all engines
@@ -182,13 +211,81 @@ pub fn build_report(runs: &[EngineRun], settings: &ReportSettings, skipped_rows:
     let overall = engine_report(runs, settings, None);
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
+    let failures = runs.iter().flat_map(|r| &r.ops);
     Report {
+        worst: worst(&engines),
+        failures_total: failures.filter(|o| o.error.is_some()).count() as u64,
+        has_set_end: settings.duration_ns.is_some(),
         engines,
         overall,
         skipped_rows,
         planned_ops: planned,
         not_started_ops: planned.saturating_sub(started),
     }
+}
+
+/// The engine with the largest value of each measure (the first one of equals).
+fn worst(engines: &[EngineReport]) -> Vec<Worst> {
+    type Measure = (&'static str, &'static str, fn(&EngineReport) -> Option<f64>);
+    let measures: [Measure; 7] = [
+        ("load time p99", "ms", |e| to_ms(e.loads.all.p99_ns)),
+        ("load time max", "ms", |e| to_ms(e.loads.all.max_ns)),
+        ("share loading", "%", |e| e.share_loading.map(|s| s * 100.0)),
+        ("schedule slip at the end", "ms", |e| {
+            to_ms(e.slip.at_end_ns)
+        }),
+        ("schedule slip, largest", "ms", |e| to_ms(e.slip.largest_ns)),
+        ("write backlog, largest", "MiB", |e| {
+            Some(e.backlog.largest_bytes as f64 / MIB)
+        }),
+        ("start delay of reads p99", "ms", |e| {
+            to_ms(e.start_delay.read.p99_ns)
+        }),
+    ];
+    measures
+        .iter()
+        .filter_map(|(measure, unit, of)| {
+            let mut best: Option<(u32, f64)> = None;
+            for e in engines {
+                if let Some(v) = of(e) {
+                    if best.is_none_or(|(_, b)| v > b) {
+                        best = Some((e.engine.unwrap_or(0), v));
+                    }
+                }
+            }
+            best.map(|(engine, value)| Worst {
+                measure,
+                engine,
+                value,
+                unit,
+            })
+        })
+        .collect()
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+fn to_ms(ns: Option<i64>) -> Option<f64> {
+    ns.map(|v| v as f64 / 1e6)
+}
+
+/// The most of these intervals that overlap at one moment of `[from, to)`.
+fn most_at_once(intervals: impl Iterator<Item = (i64, i64)>, from: i64, to: i64) -> u64 {
+    let mut events: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in intervals {
+        if a < to && b > from {
+            events.push((a.max(from), 1));
+            events.push((b, -1));
+        }
+    }
+    // At equal times an end comes before a start: the place was free again.
+    events.sort_unstable();
+    let (mut now, mut most) = (0i64, 0i64);
+    for (_, change) in events {
+        now += change;
+        most = most.max(now);
+    }
+    most as u64
 }
 
 /// The report of `runs` taken together (one engine, or all).
@@ -217,28 +314,40 @@ fn engine_report(
     let mut all_times = Vec::new();
     let mut large_times = Vec::new();
     let mut incomplete = 0u64;
+    let mut under_way = Vec::new();
     let mut slip_largest: Option<i64> = None;
-    let mut slip_last: Option<(i64, i64)> = None; // (actual start, slip)
+    let mut slip_at_end: Option<i64> = None;
     for run in runs {
-        for l in &run.loads {
-            if !in_window(l.start_ns) {
-                continue;
+        let mut at_end: Option<i64> = None;
+        // Loads are in order of their start.
+        for l in run.loads.iter().filter(|l| l.start_ns < we.max(ws + 1)) {
+            // Behind the recording at the window's end: what the last load that began before it says.
+            at_end = Some(l.slip_at(we));
+            if l.end_ns.is_some_and(|e| e <= ws) && l.start_ns < ws {
+                continue; // over before the window
             }
-            let slip = l.start_ns - l.recorded_start_ns;
-            slip_largest = Some(slip_largest.map_or(slip, |m| m.max(slip)));
-            if slip_last.is_none_or(|(s, _)| l.start_ns >= s) {
-                slip_last = Some((l.start_ns, slip));
-            }
+            // Slip only grows while a load is overdue, so its largest value is at one of these moments.
+            let first = l.slip_at(l.start_ns.max(ws));
+            let last = l.slip_at(l.end_ns.unwrap_or(we).min(we));
+            slip_largest = Some(slip_largest.map_or(first.max(last), |m| m.max(first).max(last)));
             match l.end_ns {
                 Some(e) => {
                     let t = e - l.start_ns;
                     all_times.push(t);
+                    if l.start_ns < ws {
+                        under_way.push(t);
+                    }
                     if l.reads as usize > settings.large_load_reads {
                         large_times.push(t);
                     }
                 }
                 None => incomplete += 1,
             }
+        }
+        // Before the first load of the window the slip is still that of the last one before it.
+        if let Some(s) = at_end {
+            slip_largest = Some(slip_largest.map_or(s, |m| m.max(s)));
+            slip_at_end = Some(slip_at_end.map_or(s, |m: i64| m.max(s)));
         }
     }
     let over = |times: &[i64]| -> Vec<Over> {
@@ -265,6 +374,7 @@ fn engine_report(
         over_large: over(&large_times),
         all: Dist::of(all_times),
         large: Dist::of(large_times),
+        under_way_at_start: Dist::of(under_way),
         incomplete,
     };
 
@@ -340,7 +450,7 @@ fn engine_report(
         loads,
         share_loading,
         slip: Slip {
-            at_end_ns: slip_last.map(|(_, s)| s),
+            at_end_ns: slip_at_end,
             largest_ns: slip_largest,
         },
         backlog: backlog(runs, ws, we, settings.backlog_sample_ns),
@@ -349,6 +459,19 @@ fn engine_report(
             write: Dist::of(d_write),
             delete: Dist::of(d_delete),
             write_data: Dist::of(d_data),
+        },
+        in_flight: {
+            let most = |kind: OpKind| {
+                let of_kind = runs
+                    .iter()
+                    .flat_map(|r| &r.ops)
+                    .filter(move |o| o.kind == kind);
+                most_at_once(of_kind.map(|o| (o.start_ns, o.end_ns)), ws, we)
+            };
+            InFlight {
+                reads: most(OpKind::Read),
+                writes: most(OpKind::Write),
+            }
         },
         counts,
     }
@@ -434,7 +557,7 @@ fn dist_line(d: &Dist) -> String {
 }
 
 fn mib(bytes: u64) -> String {
-    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    format!("{:.2} MiB", bytes as f64 / MIB)
 }
 
 fn overs_line(overs: &[Over]) -> String {
@@ -463,6 +586,14 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
         "                   {}",
         overs_line(&e.loads.over_large)
     );
+    if e.loads.under_way_at_start.count > 0 {
+        let _ = writeln!(
+            out,
+            "  of these under way at the window's start: {}, the longest {}",
+            e.loads.under_way_at_start.count,
+            opt_ms(e.loads.under_way_at_start.max_ns)
+        );
+    }
     if e.loads.incomplete > 0 {
         let _ = writeln!(
             out,
@@ -504,6 +635,11 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
             opt_ms(d.max_ns)
         );
     }
+    let _ = writeln!(
+        out,
+        "  most in flight:  {} reads, {} writes",
+        e.in_flight.reads, e.in_flight.writes
+    );
     let c = &e.counts;
     let _ = writeln!(
         out,
@@ -541,11 +677,34 @@ pub fn render_text(report: &Report) -> String {
     if report.not_started_ops > 0 {
         let _ = writeln!(
             out,
-            "  operations not started: {} of {}",
-            report.not_started_ops, report.planned_ops
+            "  operations not started: {} of {}{}",
+            report.not_started_ops,
+            report.planned_ops,
+            if report.has_set_end {
+                " (expected: they come after the set end, --duration)"
+            } else {
+                ""
+            }
+        );
+    }
+    if report.failures_total > 0 {
+        let _ = writeln!(
+            out,
+            "  FAILED operations in the whole replay, warm-up included: {}",
+            report.failures_total
         );
     }
     write_section(&mut out, "All engines", &report.overall);
+    if report.engines.len() > 1 {
+        let _ = writeln!(out, "Worst engine for each measure");
+        for w in &report.worst {
+            let _ = writeln!(
+                out,
+                "  {}: engine {:04}, {:.3} {}",
+                w.measure, w.engine, w.value, w.unit
+            );
+        }
+    }
     for e in &report.engines {
         write_section(&mut out, &format!("Engine {:04}", e.engine.unwrap_or(0)), e);
     }
@@ -553,9 +712,11 @@ pub fn render_text(report: &Report) -> String {
 }
 
 /// Write the report as JSON.
-pub fn write_json(report: &Report, path: &Path) -> Result<()> {
-    let text = serde_json::to_string_pretty(report)?;
-    std::fs::write(path, text).with_context(|| format!("cannot write report {}", path.display()))
+pub fn write_json(report: &Report, out: &mut impl Write) -> Result<()> {
+    serde_json::to_writer_pretty(&mut *out, report)?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------------------
@@ -622,10 +783,9 @@ impl ReplayLog {
 }
 
 /// Write the log of finished runs, in order of start time.
-pub fn write_log(runs: &[EngineRun], path: &Path) -> Result<()> {
+pub fn write_log(runs: &[EngineRun], mut log: ReplayLog) -> Result<()> {
     let mut all: Vec<&OpRecord> = runs.iter().flat_map(|r| r.ops.iter()).collect();
     all.sort_by_key(|o| (o.start_ns, o.engine, o.idx));
-    let mut log = ReplayLog::create(path)?;
     for o in all {
         log.write(o)?;
     }
@@ -771,14 +931,15 @@ mod tests {
             reads,
             start_ns: start,
             recorded_start_ns: rec,
+            recorded_end_ns: rec + S / 4,
             end_ns: end,
         };
         let run = EngineRun {
             engine: 1,
             loads: vec![
-                load(1, 0, 0, Some(S), 4),                   // 1 s
+                load(1, 0, 0, Some(S), 4),                   // over when the window begins
                 load(2, 2 * S, S, Some(2 * S + S / 4), 200), // 0.25 s, large, slip 1 s
-                load(3, 4 * S, 2 * S, Some(7 * S), 3),       // 3 s, slip 2 s
+                load(3, 4 * S, 2 * S, Some(7 * S), 3), // 3 s instead of 0.25 s, slip 2 s, then 4.75 s
             ],
             ops: vec![
                 OpRecord {
@@ -809,14 +970,151 @@ mod tests {
         assert_eq!(e.loads.large.count, 1);
         assert_eq!(e.loads.over_all[0].count, 1); // > 0.5 s: the 3 s load
         assert_eq!(e.loads.over_all[2].count, 1); // > 2 s
-        assert_eq!(e.slip.largest_ns, Some(2 * S));
-        assert_eq!(e.slip.at_end_ns, Some(2 * S));
+        assert_eq!(e.loads.under_way_at_start.count, 0);
+        assert_eq!(e.slip.largest_ns, Some(4 * S + 3 * S / 4));
+        assert_eq!(e.slip.at_end_ns, Some(4 * S + 3 * S / 4));
         // measured 1 s..10 s = 9 s; loading: load 1 inside the window 1 s..1 s (none),
         // load 2 0.25 s, load 3 3 s
         let share = e.share_loading.unwrap();
         assert!((share - 3.25 / 9.0).abs() < 1e-12, "{share}");
         // ops that started before the window (start 100 ns, 300 ns, 1 ns) are not counted
         assert_eq!(e.counts.reads, 0);
+    }
+
+    /// One load of `(start, recorded start, recorded end, end)`.
+    fn one_load(engine: u32, t: (i64, i64, i64, Option<i64>)) -> EngineRun {
+        EngineRun {
+            engine,
+            loads: vec![LoadRecord {
+                engine,
+                number: 1,
+                reads: 200,
+                start_ns: t.0,
+                recorded_start_ns: t.1,
+                recorded_end_ns: t.2,
+                end_ns: t.3,
+            }],
+            planned_ops: 1, // more to come: the window ends at its set end
+            end_ns: t.3.unwrap_or(0),
+            ..Default::default()
+        }
+    }
+
+    fn window(from: i64, length: i64) -> ReportSettings {
+        ReportSettings {
+            warmup_ns: from,
+            duration_ns: Some(length),
+            ..settings()
+        }
+    }
+
+    /// Very slow storage: one load begins in the warm-up and ends after the window. Nothing starts in the
+    /// window, and still the report must not look as if all were well.
+    #[test]
+    fn a_load_that_spans_the_whole_window_is_reported() {
+        // Recorded 2 s .. 3 s; in fact 2 s .. 60 s. The window is 10 s .. 40 s.
+        let r = build_report(
+            &[one_load(1, (2 * S, 2 * S, 3 * S, Some(60 * S)))],
+            &window(10 * S, 30 * S),
+            0,
+        );
+        let e = &r.overall;
+        assert_eq!(e.loads.all.count, 1);
+        assert_eq!(e.loads.all.max_ns, Some(58 * S));
+        assert_eq!(e.loads.large.count, 1);
+        assert_eq!(e.loads.over_all[2].count, 1);
+        assert_eq!(e.loads.under_way_at_start.max_ns, Some(58 * S));
+        assert_eq!(e.share_loading, Some(1.0));
+        // At 40 s it should have ended 37 s ago.
+        assert_eq!(e.slip.at_end_ns, Some(37 * S));
+        assert_eq!(e.slip.largest_ns, Some(37 * S));
+        let text = render_text(&r);
+        assert!(text.contains("under way at the window's start: 1, the longest 58000.000 ms"));
+    }
+
+    #[test]
+    fn slip_grows_while_a_load_is_overdue() {
+        // Recorded 10 s .. 11 s, started on time, not finished when the window ends at 30 s.
+        let late = one_load(1, (10 * S, 10 * S, 11 * S, Some(50 * S)));
+        let r = build_report(std::slice::from_ref(&late), &window(0, 30 * S), 0);
+        assert_eq!(r.overall.slip.at_end_ns, Some(19 * S));
+        // The window ends before the load is overdue: no slip yet.
+        let r = build_report(std::slice::from_ref(&late), &window(0, 10 * S + S / 2), 0);
+        assert_eq!(r.overall.slip.at_end_ns, Some(0));
+        // Never finished (an error or an interrupt): counted apart, and as late as it was.
+        let mut cut = late;
+        cut.loads[0].end_ns = None;
+        let r = build_report(&[cut], &window(0, 30 * S), 0);
+        assert_eq!(r.overall.loads.incomplete, 1);
+        assert_eq!(r.overall.slip.at_end_ns, Some(19 * S));
+        // Started 3 s late and then faster than recorded: 3 s at most, 2.5 s at the end.
+        let fast = one_load(1, (13 * S, 10 * S, 11 * S, Some(13 * S + S / 2)));
+        let r = build_report(&[fast], &window(0, 30 * S), 0);
+        assert_eq!(r.overall.slip.largest_ns, Some(3 * S));
+        assert_eq!(r.overall.slip.at_end_ns, Some(5 * S / 2));
+    }
+
+    #[test]
+    fn one_engine_far_behind_is_named() {
+        let well = |n| one_load(n, (S, S, 2 * S, Some(2 * S)));
+        let runs = [well(1), one_load(2, (S, S, 2 * S, Some(9 * S))), well(3)];
+        let r = build_report(&runs, &window(0, 30 * S), 0);
+        let of = |m: &str| r.worst.iter().find(|w| w.measure == m).unwrap();
+        for m in ["load time max", "share loading", "schedule slip at the end"] {
+            assert_eq!(of(m).engine, 2, "{m}");
+        }
+        assert_eq!(of("schedule slip at the end").value, 7000.0);
+        assert_eq!(r.overall.slip.at_end_ns, Some(7 * S));
+        assert!(render_text(&r).contains("schedule slip at the end: engine 0002, 7000.000 ms"));
+    }
+
+    #[test]
+    fn the_most_in_flight_at_once_is_counted_by_kind_and_over_all_engines() {
+        let reads = |engine| EngineRun {
+            engine,
+            ops: vec![
+                op(OpKind::Read, 0, 0, 10, 1),
+                op(OpKind::Read, 0, 5, 15, 1),
+                op(OpKind::Read, 0, 15, 20, 1), // starts as the one before ends
+                op(OpKind::Write, 0, 0, 20, 1),
+            ],
+            end_ns: 20,
+            ..Default::default()
+        };
+        let r = build_report(&[reads(1), reads(2)], &settings(), 0);
+        assert_eq!(
+            r.engines[0].in_flight,
+            InFlight {
+                reads: 2,
+                writes: 1
+            }
+        );
+        assert_eq!(
+            r.overall.in_flight,
+            InFlight {
+                reads: 4,
+                writes: 2
+            }
+        );
+    }
+
+    #[test]
+    fn failures_in_the_warm_up_are_in_the_total() {
+        let run = EngineRun {
+            engine: 1,
+            ops: vec![OpRecord {
+                error: Some("x".into()),
+                ..op(OpKind::Read, S, S, 2 * S, 1)
+            }],
+            end_ns: 2 * S,
+            planned_ops: 9,
+            ..Default::default()
+        };
+        let r = build_report(&[run], &window(10 * S, S), 0);
+        assert_eq!((r.overall.counts.failures, r.failures_total), (0, 1));
+        let text = render_text(&r);
+        assert!(text.contains("FAILED operations in the whole replay, warm-up included: 1"));
+        assert!(text.contains("operations not started: 8 of 9 (expected"));
     }
 
     #[test]
@@ -876,7 +1174,11 @@ mod tests {
         };
         for name in ["log.tsv", "log.tsv.zst"] {
             let path = tmp.path().join(name);
-            write_log(std::slice::from_ref(&run), &path).unwrap();
+            write_log(
+                std::slice::from_ref(&run),
+                ReplayLog::create(&path).unwrap(),
+            )
+            .unwrap();
             let text = if name.ends_with("zst") {
                 String::from_utf8(zstd::decode_all(std::fs::File::open(&path).unwrap()).unwrap())
                     .unwrap()

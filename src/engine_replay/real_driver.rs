@@ -9,15 +9,15 @@
 
 use super::buffers::{BufferPool, Memory, Prepared, WritePrep};
 use super::core::{CoreConfig, EngineCore, EnginePlan, StartOp, Timing};
+use super::folder::{read_folder, FolderEntry};
 use super::report::ReplayLog;
 use super::store::EngineStore;
 use super::trace::{objects_present_at, OpKind, Trace};
 use super::{EngineRun, LoadRecord, OpRecord, UnstartedWrite};
-use crate::constants::ENGINE_WRITE_PREP_AHEAD;
+use crate::constants::{ENGINE_SPARE_BLOCKING_THREADS, ENGINE_WRITE_PREP_AHEAD};
 use crate::precise_timer::PreciseTimer;
 use anyhow::{anyhow, bail, Result};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,8 @@ pub struct EngineSetup {
     pub number: u32,
     /// Starting point, ns since the start of the trace
     pub start_point_ns: i64,
+    /// The engine's clock starts this much after the replay (ns); see [`super::start`]
+    pub delay_ns: i64,
 }
 
 /// What a real run needs.
@@ -44,7 +46,10 @@ pub struct RealParams {
     /// Target URI; engine `n` uses `<target>/engine-NNNN/`
     pub target: String,
     pub continue_on_error: bool,
-    pub log_path: Option<PathBuf>,
+    /// The replay log, already open: a path that cannot be written is found before the clock starts
+    pub log: Option<ReplayLog>,
+    /// Becomes true when the replay is to stop early (an interrupt)
+    pub interrupt: Option<watch::Receiver<bool>>,
 }
 
 impl RealParams {
@@ -73,8 +78,8 @@ pub fn engine_folder(target: &str, number: u32) -> String {
 }
 
 /// Check, with metadata only, that each engine's folder holds exactly the objects present at its
-/// starting point, with their sizes (the expected set comes from the trace). Errors name the
-/// engine, the count and the first name.
+/// starting point, with their sizes, and nothing else: no other object, no link and no sub-folder (the expected set
+/// comes from the trace). Errors name the engine, the count and the first name.
 pub async fn verify_start_state(
     store: &dyn EngineStore,
     trace: &Trace,
@@ -82,47 +87,135 @@ pub async fn verify_start_state(
     engines: &[EngineSetup],
 ) -> Result<()> {
     for e in engines {
-        let expected = objects_present_at(trace, e.start_point_ns);
         let folder = engine_folder(target, e.number);
-        let mut missing: Vec<&str> = Vec::new();
-        let mut wrong_size: Vec<(&str, u64, u64)> = Vec::new();
-        for o in &expected {
-            match store.size_of(&format!("{folder}/{}", o.name)).await? {
-                None => missing.push(&o.name),
-                Some(s) if s != o.bytes => wrong_size.push((&o.name, o.bytes, s)),
-                Some(_) => {}
-            }
-        }
-        if let Some(first) = missing.first() {
-            bail!(
-                "engine {:04}: {} of the {} objects present at its starting point are missing from {folder}, the first is '{first}'; nothing was started",
-                e.number,
-                missing.len(),
-                expected.len()
-            );
-        }
-        if let Some((name, want, got)) = wrong_size.first() {
-            bail!(
-                "engine {:04}: {} objects in {folder} have the wrong size, the first is '{name}' ({got} bytes, expected {want}); nothing was started",
-                e.number,
-                wrong_size.len()
-            );
-        }
-        let names: HashSet<&str> = expected.iter().map(|o| o.name.as_str()).collect();
-        let present = store.names_in(&folder).await?;
-        let unexpected: Vec<&String> = present
-            .iter()
-            .filter(|n| !names.contains(n.as_str()))
+        let expected: BTreeMap<String, u64> = objects_present_at(trace, e.start_point_ns)
+            .into_iter()
+            .map(|o| (o.name, o.bytes))
             .collect();
-        if let Some(first) = unexpected.first() {
-            bail!(
-                "engine {:04}: {} objects in {folder} are not present at its starting point in the trace, the first is '{first}'; a delete or rewrite would meet a state the trace does not have; nothing was started",
-                e.number,
-                unexpected.len()
-            );
-        }
+        let found: BTreeMap<String, FolderEntry> = read_folder(store, target, e.number)
+            .await?
+            .into_iter()
+            .map(|f| (f.name.clone(), f))
+            .collect();
+        let refuse = |names: Vec<&String>, what: &str| -> Result<()> {
+            match names.first() {
+                None => Ok(()),
+                Some(first) => bail!(
+                    "engine {:04}: {} {what} (folder {folder}), the first is '{first}'; nothing was started",
+                    e.number,
+                    names.len()
+                ),
+            }
+        };
+        refuse(
+            found
+                .values()
+                .filter(|f| !f.regular)
+                .map(|f| &f.name)
+                .collect(),
+            "entries are links or sub-folders, which a replay never makes",
+        )?;
+        refuse(
+            expected
+                .keys()
+                .filter(|n| !found.contains_key(*n))
+                .collect(),
+            &format!(
+                "of the {} objects present at its starting point are missing",
+                expected.len()
+            ),
+        )?;
+        refuse(
+            expected
+                .iter()
+                .filter(|(n, bytes)| found[*n].bytes != **bytes)
+                .map(|(n, _)| n)
+                .collect(),
+            "objects have the wrong size",
+        )
+        .map_err(|e| {
+            let first = expected.iter().find(|(n, b)| found[*n].bytes != **b);
+            match first {
+                Some((n, want)) => anyhow!("{e} ({} bytes, expected {want})", found[n].bytes),
+                None => e,
+            }
+        })?;
+        refuse(
+            found.keys().filter(|n| !expected.contains_key(*n)).collect(),
+            "objects are not present at its starting point in the trace, so a delete or rewrite would meet a state the trace does not have",
+        )?;
     }
     Ok(())
+}
+
+/// The runtime of a replay. `get_into` of a local store reads inside the poll of its future and so blocks the worker
+/// thread it runs on. With fewer workers than reads, reads would wait for a thread, and that wait would
+/// look like slow storage. So there is a worker for every read that can be in flight, besides one for each CPU; and a
+/// blocking thread for every write, besides a number to spare.
+pub struct Threads {
+    pub workers: usize,
+    pub blocking: usize,
+}
+
+impl Threads {
+    pub fn new(engines: usize, reads: usize, writes: usize) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self {
+            workers: cpus + engines * reads,
+            blocking: engines * writes + ENGINE_SPARE_BLOCKING_THREADS,
+        }
+    }
+
+    pub fn runtime(&self) -> std::io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(self.workers)
+            .max_blocking_threads(self.blocking)
+            .enable_all()
+            .build()
+    }
+}
+
+/// The write data of one engine: the data of its next writes is being prepared, in recorded order.
+struct PrepQueue {
+    writes: Vec<(u32, usize)>,
+    next: usize,
+    prepared: HashMap<u32, Prepared>,
+    /// Writes that started before their data was asked for ahead of time. They must not be asked for again: nobody
+    /// would take that buffer, and it would occupy a place for the rest of the replay.
+    early: HashSet<u32>,
+}
+
+impl PrepQueue {
+    fn new(plan: &EnginePlan) -> Self {
+        Self {
+            writes: (0..plan.total_ops() as u32)
+                .filter(|&p| plan.row(p).kind == OpKind::Write)
+                .map(|p| (p, plan.row(p).bytes as usize))
+                .collect(),
+            next: 0,
+            prepared: HashMap::new(),
+            early: HashSet::new(),
+        }
+    }
+
+    /// Ask for data until `ENGINE_WRITE_PREP_AHEAD` writes have theirs or are waiting for it.
+    fn refill(&mut self, prep: &WritePrep) {
+        while self.prepared.len() < ENGINE_WRITE_PREP_AHEAD && self.next < self.writes.len() {
+            let (p, bytes) = self.writes[self.next];
+            self.next += 1;
+            if !self.early.remove(&p) {
+                self.prepared.insert(p, prep.request(bytes));
+            }
+        }
+    }
+
+    /// The data of write `p`, which starts now.
+    fn take(&mut self, p: u32, bytes: usize, prep: &WritePrep) -> Prepared {
+        self.prepared.remove(&p).unwrap_or_else(|| {
+            self.early.insert(p);
+            prep.request(bytes)
+        })
+    }
 }
 
 /// Result of one operation task.
@@ -160,7 +253,7 @@ impl Shared {
 /// Run the engines on the real clock against `store`.
 ///
 /// The caller has checked the start state ([`verify_start_state`]); the clock starts here.
-pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result<RealOutcome> {
+pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Result<RealOutcome> {
     // Plans are built before the clock starts.
     let mut plans = Vec::new();
     for e in &params.engines {
@@ -169,6 +262,7 @@ pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result
             writes: params.writes,
             timing: params.timing,
             start_point: e.start_point_ns,
+            delay: e.delay_ns,
             stop_issuing_at: params.stop_issuing_at.map(|d| d.as_nanos() as i64),
         };
         plans.push((
@@ -183,14 +277,10 @@ pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result
     let prep = WritePrep::for_memory(&memory);
 
     let (ctx, crx) = std::sync::mpsc::channel::<OpRecord>();
-    let log_path = params.log_path.clone();
+    let mut log = params.log.take();
     let collector = std::thread::Builder::new()
         .name("sai3-replay-collector".to_string())
         .spawn(move || -> Result<Vec<OpRecord>> {
-            let mut log = match &log_path {
-                Some(p) => Some(ReplayLog::create(p)?),
-                None => None,
-            };
             let mut all = Vec::new();
             let mut log_error: Option<anyhow::Error> = None;
             while let Ok(rec) = crx.recv() {
@@ -221,6 +311,15 @@ pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result
         collector: Mutex::new(ctx),
     });
 
+    let watcher = params.interrupt.take().map(|mut stop| {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if stop.wait_for(|s| *s).await.is_ok() {
+                shared.fail("interrupted".to_string());
+            }
+        })
+    });
+
     let mut handles = Vec::new();
     for (setup, plan) in plans {
         let shared = Arc::clone(&shared);
@@ -247,6 +346,10 @@ pub async fn run_real(params: RealParams, store: Arc<dyn EngineStore>) -> Result
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     // Close the collector's channel and collect the records.
+    if let Some(w) = watcher {
+        w.abort();
+        let _ = w.await;
+    }
     drop(shared);
     let records = collector
         .join()
@@ -274,16 +377,12 @@ async fn engine_task(
     let timer = PreciseTimer::global();
     let mut abort_rx = shared.abort_tx.subscribe();
 
-    // Writes in recorded order, for preparing data ahead.
-    let write_ops: Vec<u32> = (0..plan.total_ops() as u32)
-        .filter(|&p| plan.row(p).kind == OpKind::Write)
-        .collect();
-    let mut cursor = 0usize;
-    let mut prepared: HashMap<u32, Prepared> = HashMap::new();
+    let mut data = PrepQueue::new(&plan);
     let mut starts: Vec<StartOp> = Vec::new();
     let mut run = EngineRun {
         engine: setup.number,
         start_point_ns: setup.start_point_ns,
+        delay_ns: setup.delay_ns,
         planned_ops: plan.total_ops() as u64,
         excluded_loads: plan.excluded_loads as u64,
         ..Default::default()
@@ -292,11 +391,7 @@ async fn engine_task(
 
     'outer: loop {
         // Keep the data of the next writes being prepared.
-        while prepared.len() < ENGINE_WRITE_PREP_AHEAD && cursor < write_ops.len() {
-            let p = write_ops[cursor];
-            cursor += 1;
-            prepared.insert(p, shared.prep.request(plan.row(p).bytes as usize));
-        }
+        data.refill(&shared.prep);
         if shared.abort.load(Ordering::SeqCst) {
             break;
         }
@@ -306,15 +401,8 @@ async fn engine_task(
         for s in &starts {
             let row = *plan.row(s.op);
             let uri = format!("{folder}/{}", plan.trace.object_name(row.object));
-            let prep = if row.kind == OpKind::Write {
-                Some(
-                    prepared
-                        .remove(&s.op)
-                        .unwrap_or_else(|| shared.prep.request(row.bytes as usize)),
-                )
-            } else {
-                None
-            };
+            let prep = (row.kind == OpKind::Write)
+                .then(|| data.take(s.op, row.bytes as usize, &shared.prep));
             let shared = Arc::clone(&shared);
             let dtx = dtx.clone();
             let start_op = *s;
@@ -409,6 +497,7 @@ async fn engine_task(
                 reads: l.reads(),
                 start_ns: start,
                 recorded_start_ns: l.rec_start,
+                recorded_end_ns: l.rec_end,
                 end_ns: core.load_end(k as u32),
             });
         }
@@ -483,5 +572,51 @@ async fn run_one(
         bytes: row.bytes,
         data_wait_ns,
         error: result.err().map(|e| format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine_replay::buffers::Memory;
+    use crate::engine_replay::trace::{parse_trace, TraceOptions};
+
+    /// A later write can start before an earlier one, which waits for its object. If its data had not been asked for
+    /// yet, it must not be asked for again later: with eight such writes no data would be prepared ahead any more.
+    #[test]
+    fn a_write_that_starts_early_leaves_no_buffer_behind() {
+        let n = 4 * ENGINE_WRITE_PREP_AHEAD as u32;
+        let mut text = String::from("idx\tthread\top\tbytes\tfile\tstart\tduration_ns\n");
+        for i in 0..n {
+            text += &format!("{i}\t0\tPUT\t100\to{i}\t2030-01-01T00:00:00.{i:09}Z\t1\n");
+        }
+        let trace = parse_trace(text.as_bytes(), TraceOptions::default()).unwrap();
+        let cfg = CoreConfig {
+            reads: 1,
+            writes: 4,
+            timing: Timing::Paced,
+            start_point: 0,
+            delay: 0,
+            stop_issuing_at: None,
+        };
+        let plan = EnginePlan::build(Arc::new(trace), cfg).unwrap();
+        let prep = WritePrep::for_memory(&Memory::new(1, 1, n as usize, 0, 100));
+        let mut data = PrepQueue::new(&plan);
+        data.refill(&prep);
+        // The last writes start first, before their turn.
+        for p in (n / 2..n).rev() {
+            data.take(p, 100, &prep);
+            data.refill(&prep);
+        }
+        for p in 0..n / 2 {
+            assert!(
+                data.prepared.contains_key(&p),
+                "write {p} has no data ahead"
+            );
+            data.take(p, 100, &prep);
+            data.refill(&prep);
+        }
+        assert!(data.prepared.is_empty(), "buffers that nobody will take");
+        assert!(data.early.is_empty());
     }
 }

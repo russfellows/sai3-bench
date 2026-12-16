@@ -412,6 +412,19 @@ pub const ENGINE_WRITE_PREP_THREADS_PER_ENGINE: usize = 4;
 /// At most one in this many CPUs fills write buffers, however many engines there are
 pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
 
+/// Blocking threads of the runtime for what needs one now and then (deletes, the start-state check), besides
+/// one for every write that can be in flight
+pub const ENGINE_SPARE_BLOCKING_THREADS: usize = 512;
+
+/// When there are more engines than starting minutes, the minutes repeat. The clock of each further round of
+/// engines is delayed by this much more (modulo one minute), so that engines with the same starting minute do not
+/// send their bursts at the same moment. It is one minute times the golden ratio conjugate, which spreads any
+/// number of rounds evenly over the minute.
+pub const ENGINE_ROUND_DELAY_NS: i64 = 37_082_039_325;
+
+/// Exit status after a second interrupt (the shell's convention for SIGINT)
+pub const EXIT_INTERRUPTED: i32 = 130;
+
 /// Buffer for the replay log (written off the hot path)
 pub const ENGINE_LOG_BUFFER_BYTES: usize = 1024 * 1024;
 

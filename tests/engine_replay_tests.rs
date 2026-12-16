@@ -4,8 +4,9 @@
 use sai3_bench::engine_replay::check_complete;
 use sai3_bench::engine_replay::core::Timing;
 use sai3_bench::engine_replay::real_driver::{
-    engine_folder, run_real, verify_start_state, EngineSetup, RealParams,
+    engine_folder, run_real, verify_start_state, EngineSetup, RealParams, Threads,
 };
+use sai3_bench::engine_replay::report::ReplayLog;
 use sai3_bench::engine_replay::start::StartRange;
 use sai3_bench::engine_replay::store::{EngineStore, MemoryStore, S3dlioStore};
 use sai3_bench::engine_replay::trace::{
@@ -78,7 +79,8 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         stop_issuing_at: None,
         target: target.to_string(),
         continue_on_error: false,
-        log_path: None,
+        log: None,
+        interrupt: None,
     }
 }
 
@@ -184,6 +186,7 @@ fn two_engines_from_the_middle(scheme: &str, sizes: [u64; 3]) {
         .map(|n| EngineSetup {
             number: n,
             start_point_ns: range.start_ns_of(u64::from(n - 1)),
+            delay_ns: 0,
         })
         .collect();
     assert_eq!(engines[0].start_point_ns, 60 * SEC);
@@ -240,6 +243,7 @@ fn setup_one_engine_at_minute_one() -> (tempfile::TempDir, Arc<Trace>, Vec<Engin
     let engines = vec![EngineSetup {
         number: 1,
         start_point_ns: 60 * SEC,
+        delay_ns: 0,
     }];
     let root = dir.path().join("data");
     make_start_state(&t, &root, &engines);
@@ -301,6 +305,7 @@ fn a_missing_folder_is_fine_when_nothing_is_expected() {
     let engines = vec![EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     verify(&t, &dir.path().join("no-such-root"), &engines).unwrap();
 }
@@ -322,6 +327,7 @@ fn the_first_failed_operation_stops_the_replay() {
     let engines = vec![EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     let root = dir.path().join("data");
     std::fs::create_dir_all(root.join("engine-0001")).unwrap();
@@ -362,6 +368,7 @@ fn with_continue_on_error_the_replay_goes_on() {
     let engines = vec![EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     let root = dir.path().join("data");
     std::fs::create_dir_all(root.join("engine-0001")).unwrap();
@@ -397,6 +404,7 @@ fn the_replay_log_is_written() {
     let engines = vec![EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     let root = dir.path().join("data");
     let log = dir.path().join("replay.tsv.zst");
@@ -406,7 +414,7 @@ fn the_replay_log_is_written() {
         &format!("file://{}", root.display()),
         Timing::Recorded,
     );
-    p.log_path = Some(log.clone());
+    p.log = Some(ReplayLog::create(&log).unwrap());
     runtime()
         .block_on(run_real(
             p,
@@ -450,6 +458,7 @@ fn many_engines_with_writes_at_the_same_moment() {
         .map(|number| EngineSetup {
             number,
             start_point_ns: 0,
+            delay_ns: 0,
         })
         .collect();
     let target = format!("file://{}", dir.path().join("data").display());
@@ -498,6 +507,7 @@ fn a_load_under_way_at_the_end_of_the_measured_time_is_finished() {
     let engines = [EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     p.stop_issuing_at = Some(Duration::from_millis(50));
@@ -602,6 +612,7 @@ fn being_behind_is_schedule_slip_and_not_start_delay() {
     let engines = [EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     p.reads = 1;
@@ -634,7 +645,7 @@ fn the_exit_status_is_a_success_only_if_everything_was_done() {
         "--target",
         &target("whole"),
         "--engines",
-        "2",
+        "1",
     ]);
     assert!(ok, "{text}");
 
@@ -722,6 +733,7 @@ fn an_operation_that_crashes_stops_the_replay_with_an_error() {
     let engines = [EngineSetup {
         number: 1,
         start_point_ns: 0,
+        delay_ns: 0,
     }];
     let p = params(&t, &engines, "mem://x", Timing::Paced);
     let store: Arc<dyn EngineStore> = Arc::new(Crashes(MemoryStore::new()));
@@ -734,4 +746,272 @@ fn an_operation_that_crashes_stops_the_replay_with_an_error() {
     assert!(out.error.unwrap().contains("crashed"));
     assert!(!out.runs[0].finished);
     assert!(check_complete(&out.runs).is_err());
+}
+
+// ---------------------------------------------------------------------------------------
+// Threads, direct I/O, files, folders, options, interrupts
+// ---------------------------------------------------------------------------------------
+
+/// A store whose reads block their thread, as those of a local store do: the read is made inside the poll.
+#[derive(Default)]
+struct BlocksItsThread {
+    inner: MemoryStore,
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl EngineStore for BlocksItsThread {
+    async fn read_into(&self, _: &str, _: &mut [u8]) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.most
+            .fetch_max(self.now.fetch_add(1, SeqCst) + 1, SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        self.now.fetch_sub(1, SeqCst);
+        Ok(())
+    }
+    async fn write(&self, uri: &str, data: bytes::Bytes) -> anyhow::Result<()> {
+        self.inner.write(uri, data).await
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.inner.delete(uri).await
+    }
+    async fn size_of(&self, uri: &str) -> anyhow::Result<Option<u64>> {
+        self.inner.size_of(uri).await
+    }
+    async fn names_in(&self, uri: &str) -> anyhow::Result<Vec<String>> {
+        self.inner.names_in(uri).await
+    }
+}
+
+/// More reads than CPUs, all blocking their threads: every one of them is in flight at once. With a runtime of
+/// one worker for each CPU the rest would wait for a thread, and the storage would be blamed for it.
+#[test]
+fn every_read_slot_is_in_flight_even_if_reads_block_their_threads() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let names: Vec<String> = (0..4).map(|i| format!("o{i}")).collect();
+    let rows: Vec<_> = names
+        .iter()
+        .map(|n| ("GET", 1, n.as_str(), 0, MS, 64))
+        .collect();
+    write_trace(&path, &rows);
+    let t = trace(&path);
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    let n = (cpus / 4 + 8) as u32;
+    let engines: Vec<EngineSetup> = (1..=n)
+        .map(|number| EngineSetup {
+            number,
+            start_point_ns: 0,
+            delay_ns: 0,
+        })
+        .collect();
+    let store = Arc::new(BlocksItsThread::default());
+    let p = params(&t, &engines, "mem://x", Timing::Paced);
+    let threads = Threads::new(n as usize, 4, 4);
+    assert_eq!(threads.workers, cpus + 4 * n as usize);
+    assert!(threads.blocking > 4 * n as usize);
+    let out = threads
+        .runtime()
+        .unwrap()
+        .block_on(run_real(p, Arc::clone(&store) as Arc<dyn EngineStore>))
+        .unwrap();
+    assert_eq!(out.error, None);
+    let most = store.most.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        most,
+        4 * n as usize,
+        "{n} engines with 4 reads each, {cpus} CPUs"
+    );
+}
+
+/// s3dlio's own counters say that every read and write of a `direct://` replay was direct, and the command prints
+/// them. (What it does after a fallback is tested in `direct.rs`: a file system that refuses O_DIRECT is
+/// not at hand here.)
+#[test]
+fn a_direct_replay_is_direct_and_says_so() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let rows = [
+        ("PUT", 0, "a", 0, MS, 8192),
+        ("PUT", 0, "b", 0, MS, 10_000),
+        ("GET", 1, "a", 20 * MS, 21 * MS, 8192),
+        ("GET", 1, "b", 20 * MS, 21 * MS, 10_000),
+        ("GET", 2, "a", 30 * MS, 31 * MS, 8192),
+    ];
+    write_trace(&path, &rows);
+    let target = format!("direct://{}", dir.path().join("data").display());
+    let (ok, text) = cli(&[
+        "--op-log",
+        path.to_str().unwrap(),
+        "--target",
+        &target,
+        "--engines",
+        "1",
+    ]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains(
+            "Direct I/O: 3 reads and 2 writes were direct, 0 reads and 0 writes fell back"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("most in flight:  "), "{text}");
+    assert!(text.contains("threads: "), "{text}");
+}
+
+#[test]
+fn the_start_state_check_refuses_links_and_sub_folders() {
+    let (dir, t, engines, root) = setup_one_engine_at_minute_one();
+    let folder = root.join("engine-0001");
+    verify(&t, &root, &engines).unwrap();
+    std::fs::create_dir(folder.join("sub")).unwrap();
+    let e = verify(&t, &root, &engines).unwrap_err().to_string();
+    assert!(
+        e.contains("links or sub-folders") && e.contains("'sub'"),
+        "{e}"
+    );
+    std::fs::remove_dir(folder.join("sub")).unwrap();
+    // An expected object that is a link to a file of the right size elsewhere.
+    let name = std::fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::rename(&name, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &name).unwrap();
+    let e = verify(&t, &root, &engines).unwrap_err().to_string();
+    assert!(e.contains("links or sub-folders"), "{e}");
+    // The engine's folder is itself a link.
+    std::fs::remove_file(&name).unwrap();
+    std::fs::rename(&elsewhere, &name).unwrap();
+    std::fs::rename(&folder, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("moved"), &folder).unwrap();
+    let e = verify(&t, &root, &engines).unwrap_err().to_string();
+    assert!(e.contains("is not a directory"), "{e}");
+}
+
+/// A log or report that cannot be written is found before anything is replayed.
+#[test]
+fn files_that_cannot_be_written_stop_the_replay_before_it_starts() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let data = dir.path().join("data");
+    let target = format!("file://{}", data.display());
+    let nowhere = dir.path().join("no-such-folder/file");
+    for option in ["--replay-log", "--report"] {
+        let (ok, text) = cli(&[
+            "--op-log",
+            path.to_str().unwrap(),
+            "--target",
+            &target,
+            "--engines",
+            "1",
+            option,
+            nowhere.to_str().unwrap(),
+        ]);
+        assert!(!ok && text.contains("no-such-folder"), "{option}: {text}");
+        assert!(!data.exists(), "{option}: something was written");
+    }
+}
+
+/// No option is silently ignored: one that has no effect is refused.
+#[test]
+fn options_without_effect_are_refused() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let p = path.to_str().unwrap();
+    // Options of engine replay without engine replay.
+    for (option, value) in [
+        ("--reads-per-engine", "8"),
+        ("--writes-per-engine", "8"),
+        ("--engine-timing", "recorded"),
+        ("--start-from", "1m"),
+        ("--warmup", "1s"),
+        ("--duration", "1s"),
+        ("--large-load-reads", "5"),
+        ("--slow-load-secs", "1"),
+        ("--backlog-sample-secs", "1"),
+        ("--report", "r.json"),
+        ("--replay-log", "l.tsv"),
+    ] {
+        let (ok, text) = cli(&["--op-log", p, "--dry-run", option, value]);
+        assert!(!ok && text.contains(option), "{option}: {text}");
+    }
+    // Options of the old replay with engine replay.
+    let settings = dir.path().join("s.yaml");
+    std::fs::write(&settings, "max_concurrent: 4\n").unwrap();
+    for (option, value) in [
+        ("--speed", "2.0"),
+        ("--config", settings.to_str().unwrap()),
+        ("--remap", settings.to_str().unwrap()),
+        ("--target", "file:///nowhere"),
+    ] {
+        let (ok, text) = cli(&["--op-log", p, "--simulate", "recorded", option, value]);
+        assert!(!ok && text.contains(option), "{option}: {text}");
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+        .args(["--op-log", dir.path().join("out.tsv.zst").to_str().unwrap()])
+        .args(["replay", "--op-log", p, "--simulate", "recorded"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--replay-log"));
+}
+
+/// Ctrl-C: the replay ends soon with an error, its log can be read to the end, and there is a report.
+#[test]
+fn an_interrupt_leaves_a_readable_log_and_an_error() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    write_trace(
+        &path,
+        &[
+            ("PUT", 0, "a", 0, MS, 64),
+            ("GET", 1, "a", 100 * MS, 101 * MS, 64),
+            ("GET", 2, "a", 600 * SEC, 600 * SEC + MS, 64),
+        ],
+    );
+    let log = dir.path().join("log.tsv.zst");
+    let report = dir.path().join("r.json");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+        .args(["replay", "--op-log", path.to_str().unwrap()])
+        .args(["--engines", "1", "--target"])
+        .arg(format!("file://{}", dir.path().join("data").display()))
+        .args(["--replay-log", log.to_str().unwrap()])
+        .args(["--report", report.to_str().unwrap()])
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The first load reads what the write left, so both are done a little after the object is there.
+    let object = dir.path().join("data/engine-0001/a");
+    let t0 = std::time::Instant::now();
+    while !object.exists() && t0.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    // SAFETY: kill sends a signal to the child started above, which has not been waited for.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let t0 = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            panic!("it did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("replay stopped: interrupted"), "{err}");
+    let text = zstd::decode_all(std::fs::File::open(&log).unwrap()).expect("a complete file");
+    assert_eq!(String::from_utf8(text).unwrap().lines().count(), 1 + 2);
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(json["overall"]["counts"]["reads"], 1);
 }

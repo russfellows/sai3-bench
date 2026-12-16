@@ -284,9 +284,9 @@ fn prefill_then_replay(scheme: &str, sizes: [u64; 3]) {
     // the replay checks the start state and runs without a failed operation
     let rargs = EngineReplayArgs {
         engines: Some(2),
-        reads_per_engine: 4,
-        writes_per_engine: 4,
-        engine_timing: TimingArg::Paced,
+        reads_per_engine: Some(4),
+        writes_per_engine: Some(4),
+        engine_timing: Some(TimingArg::Paced),
         start_from: Some(Duration::from_secs(60)),
         start_to: Some(Duration::from_secs(120)),
         warmup: None,
@@ -294,9 +294,9 @@ fn prefill_then_replay(scheme: &str, sizes: [u64; 3]) {
         report: Some(f.dir.path().join("report.json")),
         replay_log: Some(f.dir.path().join("replay.tsv")),
         simulate: None,
-        large_load_reads: 100,
+        large_load_reads: Some(100),
         slow_load_secs: None,
-        backlog_sample_secs: 10,
+        backlog_sample_secs: Some(10),
     };
     cli::run(f.tracefile.clone(), Some(target), false, false, &rargs).unwrap();
     let report: serde_json::Value =
@@ -495,9 +495,9 @@ fn space_freed_by_clearing_counts_only_once_it_is_really_free() {
 fn replay_args(f: &Fixture) -> EngineReplayArgs {
     EngineReplayArgs {
         engines: Some(1),
-        reads_per_engine: 4,
-        writes_per_engine: 4,
-        engine_timing: TimingArg::Recorded,
+        reads_per_engine: Some(4),
+        writes_per_engine: Some(4),
+        engine_timing: Some(TimingArg::Recorded),
         start_from: Some(Duration::from_secs(60)),
         start_to: None,
         warmup: None,
@@ -505,9 +505,9 @@ fn replay_args(f: &Fixture) -> EngineReplayArgs {
         report: None,
         replay_log: None,
         simulate: None,
-        large_load_reads: 100,
+        large_load_reads: Some(100),
         slow_load_secs: None,
-        backlog_sample_secs: 10,
+        backlog_sample_secs: Some(10),
     }
     .with_report(f.dir.path().join("r.json"))
 }

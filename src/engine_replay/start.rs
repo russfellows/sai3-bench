@@ -10,12 +10,16 @@
 //! * engine `i` (0 for the first engine, `engine-0001`) starts at minute
 //!   `lo + (i * step) mod span`.
 //!
+//! * the clock of engine `i` is delayed by `(i / span) * ENGINE_ROUND_DELAY_NS` modulo one minute, so that
+//!   engines that share a starting minute (from engine `span` on) do not act at the same moments. The first
+//!   `span` engines are not delayed.
+//!
 //! Because `step` and `span` are coprime, the first `span` engines all start at different
 //! minutes, and because `step / span` is close to the golden ratio conjugate, any number of
 //! consecutive engines is spread over the range. The minutes are counted from the start of the
 //! first row of the trace.
 
-use crate::constants::ENGINE_START_STEP_FRACTION;
+use crate::constants::{ENGINE_ROUND_DELAY_NS, ENGINE_START_STEP_FRACTION};
 use anyhow::{bail, Result};
 use std::time::Duration;
 
@@ -69,6 +73,14 @@ impl StartRange {
         self.lo + (i % span) * self.step() % span
     }
 
+    /// How long the clock of engine `i` is delayed, in ns: 0 for the first `span` engines, which all have
+    /// different minutes; a further fixed part of a minute for each round after that.
+    pub fn delay_ns_of(&self, i: u64) -> i64 {
+        let round = i128::from(i / self.span());
+        let minute = MINUTE.as_nanos() as i128;
+        (round * i128::from(ENGINE_ROUND_DELAY_NS) % minute) as i64
+    }
+
     /// The starting point of engine `i`, in ns since the start of the trace.
     pub fn start_ns_of(&self, i: u64) -> i64 {
         (self.minute_of(i) * MINUTE.as_secs()) as i64 * 1_000_000_000
@@ -109,6 +121,34 @@ mod tests {
 
     fn mins(n: u64) -> Duration {
         Duration::from_secs(n * 60)
+    }
+
+    /// Engines with the same starting minute never have the same clock, whatever the number of engines, and
+    /// the delays do not depend on that number.
+    #[test]
+    fn engines_that_share_a_minute_do_not_share_a_moment() {
+        for (lo, hi) in [(40, 85), (0, 0)] {
+            let r = StartRange::new(mins(lo), mins(hi)).unwrap();
+            let span = r.span();
+            assert!((0..span).all(|i| r.delay_ns_of(i) == 0));
+            assert_eq!(r.delay_ns_of(span), 37_082_039_325);
+            assert_eq!(r.delay_ns_of(2 * span), 14_164_078_650); // 74.164 s less one minute
+            let mut by_minute: std::collections::HashMap<u64, Vec<i64>> = Default::default();
+            for i in 0..12 * span {
+                let d = r.delay_ns_of(i);
+                assert!((0..60_000_000_000).contains(&d));
+                by_minute.entry(r.minute_of(i)).or_default().push(d);
+            }
+            for delays in by_minute.values_mut() {
+                delays.sort_unstable();
+                assert_eq!(delays.len(), 12);
+                // Twelve engines on one minute: no two closer than 3 s.
+                assert!(
+                    delays.windows(2).all(|w| w[1] - w[0] > 3_000_000_000),
+                    "{delays:?}"
+                );
+            }
+        }
     }
 
     #[test]
