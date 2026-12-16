@@ -1538,7 +1538,8 @@ replay:
   recovery_threshold: 1s      # Switch back to normal when lag drops below this
   max_flaps_per_minute: 3     # Max mode transitions before giving up
   drain_timeout: 10s          # Timeout waiting for in-flight ops on mode change
-  max_concurrent: 16          # Maximum concurrent replay operations
+  max_concurrent: 1000        # Operations whose I/O may be in progress at once
+  max_pending: 10000          # How far the reader may run ahead (memory bound)
 ```
 
 ### Configuration Fields
@@ -1549,30 +1550,48 @@ replay:
 | `recovery_threshold` | 1s | Lag that allows return to normal mode |
 | `max_flaps_per_minute` | 3 | Maximum mode oscillations before permanent best-effort |
 | `drain_timeout` | 10s | Wait time for in-flight operations during mode switch |
-| `max_concurrent` | 16 | Parallel operation limit |
+| `max_concurrent` | 1000 | Operations whose I/O may be in progress at the same time. An operation that only waits (for its scheduled time, or for the operations it follows) does not count |
+| `max_pending` | 10000 | How many operations the reader may have submitted that have not finished (waiting or running). It bounds memory and is not a concurrency limit; raised to `max_concurrent` if smaller |
 
 ## Behavior
 
-1. **Lag Detection**: System monitors difference between expected and actual operation time
-2. **Mode Switch**: When lag exceeds `lag_threshold`, switches to best-effort (skips delays)
-3. **Recovery**: When lag drops below `recovery_threshold`, returns to normal timing
+1. **Lag Detection**: Each operation measures its lag when its I/O actually starts: the actual
+   start minus the scheduled start (recorded start divided by `--speed`). The lag includes any
+   time spent waiting for a free place (`max_concurrent`) and for the operations it follows (the
+   object order), so a slow target shows as lag however the replay is configured.
+2. **Mode Switch**: When the lag exceeds `lag_threshold`, switches to best-effort (skips delays,
+   also for operations already waiting for their time)
+3. **Recovery**: When the lag drops below `recovery_threshold`, returns to normal timing
 4. **Flap Prevention**: After 3 transitions per minute, permanently stays in best-effort mode
+
+`max_concurrent` limits the operations whose I/O is in progress. Operations that only wait for
+their scheduled time do not use it up; the reader runs ahead of the clock at most `max_pending`
+unfinished operations.
 
 ## Output Statistics
 
-Replay summary includes backpressure metrics:
+The replay summary always includes the lag statistics and the time the replay took next to the
+time the log spans (first start to last recorded end, start plus duration, divided by `--speed`):
 
 ```text
-=== Replay Statistics ===
-Operations: 25000 completed (1024 errors)
-Throughput: 1234.5 ops/s
-Replay time: 30.5s vs original 28.2s (108.2%)
+Replay Summary:
+  Total operations: 200
+  Completed: 200
+  Failed: 0
+  Skipped: 0
+  Replay time: 8.9s vs original 2.0s (445.0%)
 
-Mode transitions: 2
-Peak lag: 3500ms
-Best-effort time: 12.3s
-Final mode: Normal
+Backpressure Statistics:
+  Operations started: 200
+  Mean lag at start: 112us
+  Peak lag: 3.1ms
+  Mode transitions: 0
+  Time in best-effort mode: 0us
 ```
+
+The example is a target that takes four times as long as the recording although every operation
+started on time (the lag is small): the replay time and the ratio show it at a glance. A ratio
+near 100% means the target kept up.
 
 ## Dry-Run Validation
 
@@ -1822,6 +1841,7 @@ slow the target is, and also in best-effort mode.
   have overlapped the last write but not an earlier one.
 - An operation that failed counts as finished, so a failure never blocks the operations behind
   it.
+- The wait counts as lag (see section 10), so a slow target still shows as slow.
 - `LIST` is treated as a read of its URI; it is not matched against the objects below it.
 
 ```bash

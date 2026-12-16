@@ -390,6 +390,14 @@ pub const DEFAULT_REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// User can override via config: replay.max_concurrent
 pub const DEFAULT_REPLAY_MAX_CONCURRENT: usize = 1000;
 
+/// How many operations the replay reader may have submitted that have not finished.
+/// This bounds the memory of a replay: operations that wait for their scheduled time, for
+/// the operations they follow or for a free place are counted, so the reader runs at most
+/// this far ahead of the replay clock. It does not limit concurrency (`max_concurrent`
+/// counts only operations whose I/O is in progress) and is raised to `max_concurrent` if it
+/// is smaller. User can override via config: replay.max_pending
+pub const DEFAULT_REPLAY_MAX_PENDING: usize = 10_000;
+
 /// Whether replay keeps the order of dependent operations on one object by default.
 /// `--no-object-order` turns it off, `--object-order` turns it on explicitly.
 pub const DEFAULT_REPLAY_OBJECT_ORDER: bool = true;

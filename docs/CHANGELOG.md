@@ -21,6 +21,19 @@ All notable changes to sai3-bench are documented in this file.
   The object is the destination URI after `--target` or `--remap`. It holds in best-effort mode
   too. This is the default; `--no-object-order` turns it off (`--object-order`, added earlier on
   this branch and not in a release, is still accepted).
+- **Replay measures lag when an operation starts, and reports it (#97).** The lag was measured when
+  a row was read, which is ahead of the clock, so a target that was too slow showed no lag at all
+  (200 one-second writes recorded over 2 s took 8.9 s and reported nothing). Each operation now
+  measures its lag when its I/O starts (actual minus scheduled start, including the wait for a
+  free place and for the operations it follows) and feeds it to the backpressure controller and
+  to the peak lag. The summary always prints the lag statistics (operations started, mean and
+  peak lag, mode transitions, time in best-effort mode) and the replay time next to the time the
+  log spans, with the ratio, as the guide shows. Switching to best-effort mode now also releases
+  operations that are already waiting for their time.
+- **`max_concurrent` limits operations in progress.** Operations that only wait for their
+  scheduled time (or for an operation they follow) no longer use up a place; before, one far-off
+  operation could hold up the reader. How far the reader runs ahead is a separate memory bound,
+  `max_pending` (default 10000, `DEFAULT_REPLAY_MAX_PENDING`).
 - `--remap` rules are now evaluated by one engine for the whole replay (it was a new engine for
   every operation, which reset the state of `round_robin` and `sticky_key` each time).
 

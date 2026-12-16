@@ -3632,7 +3632,11 @@ fn replay_cmd(
     let max_concurrent = backpressure_config
         .as_ref()
         .map(|c| c.max_concurrent)
-        .unwrap_or(1000);
+        .unwrap_or(sai3_bench::constants::DEFAULT_REPLAY_MAX_CONCURRENT);
+    let max_pending = backpressure_config
+        .as_ref()
+        .map(|c| c.max_pending)
+        .unwrap_or(sai3_bench::constants::DEFAULT_REPLAY_MAX_PENDING);
 
     let config = ReplayRunConfig {
         op_log_path: op_log,
@@ -3647,26 +3651,14 @@ fn replay_cmd(
     let rt = RtBuilder::new_multi_thread().enable_all().build()?;
     let stats = rt.block_on(replay_workload_streaming_with(
         config,
-        ReplayOptions { object_order },
+        ReplayOptions {
+            object_order,
+            max_pending,
+        },
     ))?;
 
-    // Print summary statistics
-    println!("\nReplay Summary:");
-    println!("  Total operations: {}", stats.total_operations);
-    println!("  Completed: {}", stats.completed_operations);
-    println!("  Failed: {}", stats.failed_operations);
-    println!("  Skipped: {}", stats.skipped_operations);
-
-    // Print backpressure statistics if any mode transitions occurred
-    if stats.mode_transitions > 0 || stats.peak_lag.as_millis() > 0 {
-        println!("\nBackpressure Statistics:");
-        println!("  Mode transitions: {}", stats.mode_transitions);
-        println!("  Peak lag: {:?}", stats.peak_lag);
-        println!("  Time in best-effort mode: {:?}", stats.best_effort_time);
-        if stats.flap_exit {
-            println!("  ⚠️  Exited due to flap limit (mode oscillation detected)");
-        }
-    }
+    // Print summary statistics (the lag statistics are always included)
+    println!("\n{}", stats.summary());
 
     Ok(())
 }

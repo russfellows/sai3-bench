@@ -2186,10 +2186,20 @@ pub struct ReplayConfig {
     pub drain_timeout: std::time::Duration,
 
     /// Maximum concurrent operations during replay
-    /// Limits how many operations can be in-flight simultaneously.
+    /// Limits how many operations have their I/O in progress at the same time. An operation
+    /// that is only waiting (for its scheduled time, or for the operations it follows) does
+    /// not count.
     /// Default: 1000
     #[serde(default = "default_replay_max_concurrent")]
     pub max_concurrent: usize,
+
+    /// How many operations the replay reader may have submitted that have not finished
+    /// (waiting for their time, for the operations they follow or for a free place, or
+    /// running). Bounds the memory of a replay; it is not a concurrency limit. Raised to
+    /// `max_concurrent` if smaller.
+    /// Default: 10000
+    #[serde(default = "default_replay_max_pending")]
+    pub max_pending: usize,
 }
 
 impl Default for ReplayConfig {
@@ -2200,6 +2210,7 @@ impl Default for ReplayConfig {
             max_flaps_per_minute: crate::constants::DEFAULT_REPLAY_MAX_FLAPS_PER_MINUTE,
             drain_timeout: crate::constants::DEFAULT_REPLAY_DRAIN_TIMEOUT,
             max_concurrent: crate::constants::DEFAULT_REPLAY_MAX_CONCURRENT,
+            max_pending: crate::constants::DEFAULT_REPLAY_MAX_PENDING,
         }
     }
 }
@@ -2222,6 +2233,10 @@ fn default_replay_drain_timeout() -> std::time::Duration {
 
 fn default_replay_max_concurrent() -> usize {
     crate::constants::DEFAULT_REPLAY_MAX_CONCURRENT
+}
+
+fn default_replay_max_pending() -> usize {
+    crate::constants::DEFAULT_REPLAY_MAX_PENDING
 }
 
 // ============================================================================
