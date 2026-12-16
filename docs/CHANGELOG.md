@@ -9,7 +9,16 @@ All notable changes to sai3-bench are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
+  versions. The AWS SDK and smithy crates stay at the versions in s3dlio v0.10.2's own `Cargo.lock`.
+
 ### Fixed
+
+- **Replay starts operations on time when many are waiting (#97).** Each waiting operation slept on a
+  thread of the blocking pool, so with more than about 512 of them the others started late, by seconds. All
+  now wait on one shared timer thread; typical lateness is a few tens of microseconds.
 
 - **Replay keeps dependent operations in order (#108).** A read could run before the write it
   needs had finished, as soon as the replay fell behind or switched to best-effort mode, and
