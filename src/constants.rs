@@ -422,6 +422,12 @@ pub const ENGINE_CLIENT_LIMIT_LATE_SHARE: f64 = 0.01;
 /// It takes at least so many late operations to say so: one of a handful says nothing
 pub const ENGINE_CLIENT_LIMIT_MIN_LATE: u64 = 10;
 
+/// For a short run: more than this share, from ENGINE_CLIENT_LIMIT_SHORT_MIN_LATE operations up
+pub const ENGINE_CLIENT_LIMIT_SHORT_LATE_SHARE: f64 = 0.1;
+
+/// See ENGINE_CLIENT_LIMIT_SHORT_LATE_SHARE
+pub const ENGINE_CLIENT_LIMIT_SHORT_MIN_LATE: u64 = 2;
+
 /// Exit status of a replay that was limited by the client
 pub const EXIT_CLIENT_LIMITED: i32 = 4;
 

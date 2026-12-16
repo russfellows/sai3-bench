@@ -541,6 +541,8 @@ fn forty_loads(path: &Path) -> usize {
     rows.len()
 }
 
+/// Runs `replay` and says whether it did what it was asked to. "Limited by the client" (exit status 4) is no failure here: on a
+/// busy machine a few of a handful of operations can start late, and these tests are about something else.
 fn cli(args: &[&str]) -> (bool, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
         .arg("replay")
@@ -549,7 +551,7 @@ fn cli(args: &[&str]) -> (bool, String) {
         .unwrap();
     let text =
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
+    (matches!(out.status.code(), Some(0 | 4)), text)
 }
 
 /// Storage so slow that the engine falls hours behind, in both timings: every operation still runs, none starts

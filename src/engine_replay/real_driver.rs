@@ -347,7 +347,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
             (setup, plan, core, data)
         })
         .collect();
-    tokio::task::block_in_place(|| prep.wait_until_ready());
+    tokio::task::block_in_place(|| prep.wait_until_ready())?;
 
     let (ctx, crx) = std::sync::mpsc::channel::<OpRecord>();
     let mut log = params.log.take();
@@ -718,6 +718,54 @@ mod tests {
     use crate::engine_replay::trace::{parse_trace, TraceOptions};
 
     const AHEAD: usize = 8;
+
+    /// Eight writes are expected at 1 to 8 s, and all wait for a generator that is busy. One of them starts now after all: its data comes
+    /// next, before that of the writes that are due later.
+    #[test]
+    fn a_write_that_starts_while_its_data_waits_is_served_next() {
+        let mut text = String::from("idx\tthread\top\tbytes\tfile\tstart\tduration_ns\n");
+        for i in 0..8 {
+            let bytes = 100 + i;
+            text += &format!("{i}\t0\tPUT\t{bytes}\to{i}\t2030-01-01T00:00:0{i}Z\t1\n");
+        }
+        let trace = parse_trace(text.as_bytes(), TraceOptions::default()).unwrap();
+        let cfg = CoreConfig {
+            reads: 1,
+            writes: 4,
+            timing: Timing::Paced,
+            start_point: 0,
+            delay: 1_000_000_000,
+            stop_issuing_at: None,
+            stretch: None,
+        };
+        let plan = Arc::new(EnginePlan::build(Arc::new(trace), cfg).unwrap());
+        let core = EngineCore::new(Arc::clone(&plan));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock().unwrap();
+        let (o, g) = (Arc::clone(&order), Arc::clone(&gate));
+        let fill = move |b: &mut [u8], _: u64| {
+            drop(g.lock().unwrap());
+            o.lock().unwrap().push(b.len());
+            Ok(())
+        };
+        let prep = WritePrep::start(1, 10, 4096, Arc::new(fill));
+        let busy = prep.request(1, i64::MIN);
+        while prep.waiting() > 0 {
+            std::thread::yield_now();
+        }
+        let mut data = PrepQueue::new(&plan, AHEAD);
+        data.refill(&core, &prep);
+        assert_eq!(prep.waiting(), 8);
+        let sixth = data.take(5, 105, 0, &prep);
+        drop(closed);
+        prep.wait_until_ready().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            [1, 105, 100, 101, 102, 103, 104, 106, 107]
+        );
+        drop((busy, sixth));
+    }
 
     /// A later write can start before an earlier one, which waits for its object. If its data had not been asked for
     /// yet, it must not be asked for again later: with eight such writes no data would be prepared ahead any more.

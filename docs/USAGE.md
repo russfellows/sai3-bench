@@ -330,6 +330,9 @@ sai3-bench replay --op-log trace.tsv.zst --target direct:///data/replay --engine
 - **The time of an engine's stretch** begins when all loads recorded before it have ended and its first recorded moment has come (as for a write
   recorded then), and ends in the same way. Share loading, slip, write backlog and the most operations in flight are over this
   time. For all engines together the last two are from the first begin to the last end.
+- **Writes can end later.** An engine does not wait for its writes, so writes that were recorded in the stretch can still be waiting or running
+  when it ends. They are not part of its actual length. Storage that is slow only at writing therefore can have a good actual length: look at
+  the write backlog at the end of the stretch, which shows what was still to be written.
 - **An engine that has finished goes on**, unmeasured, until all have finished, so that the load on the storage does not drop. If one comes to the end of
   the trace before that, the report starts with `NOT A FULL LOAD` and says when the first one did.
 - **Too slow:** if an engine needs more than `--max-slowdown` (3) times the recorded time, warm-up included and counted from the start of its own
@@ -359,7 +362,8 @@ writes-per-engine), each as large as the largest object written. With objects of
 2.3 GiB per engine. The command prints the total at the start, and refuses to start if it does not fit in the free memory.
 
 **Limited by the client.** If writes still wait for their data, the report says how many and how long ("data not ready"). If more than 1 % of the
-reads, writes or deletes start more than 2 ms after they could, and at least 10 of them, the report starts with `LIMITED BY THE CLIENT, NOT A STORAGE
+reads, writes or deletes start more than 2 ms after they could, and at least 10 of them (in a short run: more than 10 %, and at least 2), for
+all engines together or for any one of them, the report names the worst engine and starts with `LIMITED BY THE CLIENT, NOT A STORAGE
 RESULT`, JSON has the reason in `client_limited`, and the exit status is 4.
 
 **Threads.** A read of a local store blocks the thread it runs on. The runtime therefore has one worker for each CPU plus

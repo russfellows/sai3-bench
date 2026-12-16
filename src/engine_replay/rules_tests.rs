@@ -4,7 +4,7 @@
 //! (`ms(n)` is n milliseconds). The property test compares the engine with a second, deliberately
 //! simple implementation of the same rules, written in this file only.
 
-use super::core::{CoreConfig, EnginePlan, Timing};
+use super::core::{CoreConfig, EngineCore, EnginePlan, Timing};
 use super::report::{build_report, render_text, Ending, Report, ReportSettings};
 use super::trace::test_support::trace_of;
 use super::trace::{OpKind, Trace};
@@ -436,6 +436,30 @@ fn what_is_due_before_the_stop_runs_to_its_end_and_nothing_after_it_starts() {
     // The second load was already scheduled, for after the stop. It never began, so it is no unfinished load.
     assert_eq!(r.loads.len(), 1);
     assert!(r.unstarted_writes.is_empty());
+}
+
+/// When a write is expected to be due: as recorded, then as far behind as the engine is, then exactly.
+#[test]
+fn the_expected_time_of_a_write_follows_the_engine() {
+    let t = Arc::new(trace_of(&[
+        ("GET", 1, "a", 0, ms(10), 1),
+        ("GET", 2, "a", ms(100), ms(110), 1),
+        ("PUT", 2, "w", ms(130), ms(131), 1),
+    ]));
+    let plan = Arc::new(EnginePlan::build(t, cfg(4, 4, Timing::Paced)).unwrap());
+    let mut core = EngineCore::new(plan);
+    let mut out = Vec::new();
+    core.advance(0, &mut out);
+    assert_eq!(core.expected_due(2), ms(130));
+    // Load 1 ends 30 ms late, so load 2 will begin at 130 ms and the write is expected 30 ms later than recorded.
+    core.completed(0, ms(40));
+    assert_eq!(core.expected_due(2), ms(160));
+    core.advance(ms(130), &mut out);
+    // Load 2 ends at 180 ms: the write is due 20 ms after that.
+    core.completed(1, ms(180));
+    assert_eq!(core.expected_due(2), ms(200));
+    core.advance(ms(200), &mut out);
+    assert_eq!(out.last().map(|s| (s.op, s.due)), Some((2, ms(200))));
 }
 
 // ---------------------------------------------------------------------------------------

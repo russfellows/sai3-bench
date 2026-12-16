@@ -431,6 +431,8 @@ struct PrepState {
     active: usize,
     next_id: u64,
     shutdown: bool,
+    /// Why data could not be generated, the first time
+    failed: Option<String>,
 }
 
 struct PrepInner {
@@ -526,6 +528,7 @@ impl WritePrep {
                 active: 0,
                 next_id: 0,
                 shutdown: false,
+                failed: None,
             }),
             work: Condvar::new(),
             done: Condvar::new(),
@@ -589,12 +592,21 @@ impl WritePrep {
         }
     }
 
-    /// Wait until everything asked for so far is ready.
-    pub fn wait_until_ready(&self) {
+    /// Wait until everything asked for so far is ready. An error if any data could not be generated.
+    pub fn wait_until_ready(&self) -> Result<()> {
         let mut s = self.inner.lock();
         while s.active > 0 || (!s.jobs.is_empty() && !s.shutdown) {
             s = self.inner.done.wait(s).unwrap_or_else(|e| e.into_inner());
         }
+        match &s.failed {
+            Some(why) => bail!("write data could not be generated: {why}"),
+            None => Ok(()),
+        }
+    }
+
+    /// Requests that are not being filled yet (for tests and diagnostics).
+    pub fn waiting(&self) -> usize {
+        self.inner.lock().jobs.len()
     }
 
     /// Buffers allocated so far (for tests and diagnostics).
@@ -652,13 +664,19 @@ fn prepare(inner: &Arc<PrepInner>, fill: &Fill) {
             len: job.len,
             home: Arc::clone(inner),
         };
-        let filled = fill(
-            owner.buf.as_mut().expect("buffer").slice_mut(job.len),
-            job.seed,
-        );
+        let slice = owner.buf.as_mut().expect("buffer").slice_mut(job.len);
+        // A panic must not end this thread with the job counted as under way: everyone would wait for it for ever. The buffer is
+        // filled anew for its next write, so it does not matter in which state this leaves it.
+        let filled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(slice, job.seed)))
+                .unwrap_or_else(|_| Err(anyhow!("the data generator crashed")));
+        let failure = filled.as_ref().err().map(|e| format!("{e:#}"));
         // If nobody waits any more, the data is dropped here, and the buffer goes back.
         let _ = job.reply.send(filled.map(|()| Bytes::from_owner(owner)));
-        inner.lock().active -= 1;
+        let mut s = inner.lock();
+        s.active -= 1;
+        s.failed = s.failed.take().or(failure);
+        drop(s);
         inner.done.notify_all();
     }
 }
@@ -812,7 +830,7 @@ mod tests {
         let prep = WritePrep::start(2, m.write_buffers, m.write_buffer_bytes, Arc::new(slow));
         for _burst in 0..2 {
             let mut burst: Vec<Prepared> = (0..64).map(|i| prep.request(4096, i)).collect();
-            prep.wait_until_ready();
+            prep.wait_until_ready().unwrap();
             let ready = burst
                 .iter_mut()
                 .filter_map(|p| is_ready(p).then_some(()))
@@ -834,7 +852,7 @@ mod tests {
         };
         let prep = WritePrep::start(1, jobs.len() + 1, 4096, Arc::new(fill));
         let first = prep.request(1, i64::MIN);
-        while !prep.inner.lock().jobs.is_empty() {
+        while prep.waiting() > 0 {
             std::thread::yield_now(); // until the thread has begun with it
         }
         let asked: Vec<Prepared> = jobs
@@ -843,7 +861,7 @@ mod tests {
             .collect();
         then(&prep, &asked);
         drop(closed);
-        prep.wait_until_ready();
+        prep.wait_until_ready().unwrap();
         drop((first, asked));
         let order = order.lock().unwrap()[1..].to_vec();
         order
@@ -952,5 +970,32 @@ mod tests {
         assert_eq!(needed(&two(500), 100.0), 15);
         // 32 MiB at 2 GB/s for each of 10 threads, shared by 10 engines: 16.8 ms.
         assert!((refill_ns(32 << 20, 10, 10) / 1e6 - 16.777).abs() < 0.001);
+    }
+
+    /// A generator that crashes or fails is an error where the replay waits for its first data, and for the write itself.
+    #[test]
+    fn a_generator_that_crashes_is_an_error_and_not_an_endless_wait() {
+        for crash in [true, false] {
+            let fill = move |_: &mut [u8], _: u64| {
+                assert!(!crash, "made-up crash");
+                Err(anyhow!("made-up failure"))
+            };
+            let prep = WritePrep::start(1, 2, 4096, Arc::new(fill));
+            let asked: Vec<Prepared> = (0..5).map(|i| prep.request(10, i)).collect();
+            let (done, told) = std::sync::mpsc::channel();
+            let waiter = Arc::clone(&prep);
+            std::thread::spawn(move || {
+                done.send(waiter.wait_until_ready().map_err(|e| e.to_string()))
+            });
+            let answer = told
+                .recv_timeout(Duration::from_secs(20))
+                .expect("it waits for ever");
+            let why = if crash { "crashed" } else { "made-up failure" };
+            assert!(answer.unwrap_err().contains(why));
+            for p in asked {
+                let e = runtime().block_on(p.data()).unwrap_err();
+                assert!(format!("{e:#}").contains(why));
+            }
+        }
     }
 }

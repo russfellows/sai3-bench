@@ -22,7 +22,8 @@ use super::direct::DirectCounts;
 use super::trace::OpKind;
 use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch};
 use crate::constants::{
-    ENGINE_CLIENT_LIMIT_LATE_SHARE, ENGINE_CLIENT_LIMIT_MIN_LATE, ENGINE_LATE_START_NS,
+    ENGINE_CLIENT_LIMIT_LATE_SHARE, ENGINE_CLIENT_LIMIT_MIN_LATE,
+    ENGINE_CLIENT_LIMIT_SHORT_LATE_SHARE, ENGINE_CLIENT_LIMIT_SHORT_MIN_LATE, ENGINE_LATE_START_NS,
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -157,9 +158,21 @@ impl Late {
             ("writes", self.writes, c.writes),
             ("deletes", self.deletes, c.deletes),
         ];
+        let over = |late: u64, all: u64, at_least: u64, share: f64| {
+            late >= at_least && late as f64 > all as f64 * share
+        };
         let too_many = |late: u64, all: u64| {
-            late >= ENGINE_CLIENT_LIMIT_MIN_LATE
-                && late as f64 > all as f64 * ENGINE_CLIENT_LIMIT_LATE_SHARE
+            over(
+                late,
+                all,
+                ENGINE_CLIENT_LIMIT_MIN_LATE,
+                ENGINE_CLIENT_LIMIT_LATE_SHARE,
+            ) || over(
+                late,
+                all,
+                ENGINE_CLIENT_LIMIT_SHORT_MIN_LATE,
+                ENGINE_CLIENT_LIMIT_SHORT_LATE_SHARE,
+            )
         };
         let found: Vec<String> = kinds
             .iter()
@@ -337,7 +350,7 @@ pub fn build_report(
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
     let failures = runs.iter().flat_map(|r| &r.ops);
-    let client_limited = overall.started_late.client_limited(&overall.counts);
+    let client_limited = client_limited(&engines, &overall);
     let keeps_up = ending.cannot_keep_up.is_none();
     Report {
         complete: ending.error.is_none() && keeps_up,
@@ -357,6 +370,32 @@ pub fn build_report(
         skipped_rows,
         planned_ops: planned,
         not_started_ops: planned.saturating_sub(started),
+    }
+}
+
+/// Was the client the limit, for all engines together or for any one of them? One engine that waits for its client has no valid
+/// result either, however many others there are to hide it.
+fn client_limited(engines: &[EngineReport], overall: &EngineReport) -> Option<String> {
+    let limited: Vec<(&EngineReport, String)> = engines
+        .iter()
+        .filter_map(|e| e.started_late.client_limited(&e.counts).map(|why| (e, why)))
+        .collect();
+    let worst = limited
+        .iter()
+        .max_by(|a, b| a.0.started_late.share.total_cmp(&b.0.started_late.share));
+    let all = overall.started_late.client_limited(&overall.counts);
+    let one = worst.map(|(e, why)| {
+        format!(
+            "{} of {} engines, the worst is engine {:04}: {why}",
+            limited.len(),
+            engines.len(),
+            e.engine.unwrap_or(0)
+        )
+    });
+    match (all, one) {
+        (all, _) if engines.len() < 2 => all,
+        (Some(all), Some(one)) => Some(format!("{all} ({one})")),
+        (all, one) => all.or(one),
     }
 }
 
@@ -1436,18 +1475,15 @@ mod tests {
         // The first started at once, the other three more than 2 ms after they could.
         let l = &r.overall.started_late;
         assert_eq!((l.limit_ns, l.count, l.share), (2_000_000, 3, 0.75));
-        assert_eq!(
-            r.client_limited, None,
-            "three operations are too few to say so"
-        );
+        assert!(r.client_limited.is_some());
         assert!(
             render_text(&r).contains("started late:    3 operations (75.00%) more than 2.000 ms")
         );
     }
 
-    /// 1000 writes of which `late` waited 5 ms for their data.
-    fn writes_with_late_data(late: usize) -> Report {
-        let ops = (0..1000)
+    /// `all` writes of one engine, of which `late` waited 5 ms for their data.
+    fn late_writes(engine: u32, late: usize, all: usize) -> EngineRun {
+        let ops = (0..all)
             .map(|i| {
                 let wait = if i < late { 5_000_000 } else { 0 };
                 let due = i as i64 * 10_000_000;
@@ -1457,19 +1493,55 @@ mod tests {
                 }
             })
             .collect();
-        let run = EngineRun {
-            engine: 1,
+        EngineRun {
+            engine,
             ops,
             end_ns: 10 * S,
             ..Default::default()
-        };
-        build_report(&[run], &settings(), 0, Ending::default())
+        }
+    }
+
+    fn limited(runs: &[EngineRun]) -> Option<String> {
+        build_report(runs, &settings(), 0, Ending::default()).client_limited
+    }
+
+    /// In a short run ten late operations may be all there are. More than a tenth says enough, from two up.
+    #[test]
+    fn a_short_replay_can_be_limited_by_the_client_too() {
+        assert!(limited(&[late_writes(1, 8, 12)])
+            .unwrap()
+            .contains("66.7% of the writes"));
+        assert!(limited(&[late_writes(1, 2, 12)]).is_some());
+        assert_eq!(limited(&[late_writes(1, 1, 2)]), None, "one says nothing");
+        assert_eq!(
+            limited(&[late_writes(1, 2, 20)]),
+            None,
+            "not more than a tenth"
+        );
+    }
+
+    /// One engine among fifty waits for its client. Of all writes that is 0.4 %, and still its result is worth nothing.
+    #[test]
+    fn one_engine_that_is_limited_by_the_client_is_enough() {
+        let mut runs: Vec<EngineRun> = (1..=50).map(|n| late_writes(n, 0, 1000)).collect();
+        runs[6] = late_writes(7, 200, 1000);
+        let why = limited(&runs).expect("limited by the client");
+        assert!(
+            why.starts_with("1 of 50 engines, the worst is engine 0007: 20.0% of the writes"),
+            "{why}"
+        );
+        runs[6] = late_writes(7, 0, 1000);
+        assert_eq!(limited(&runs), None);
     }
 
     /// More than 1 % of the writes start late because their data is not there: that is this client, and no storage result.
     #[test]
     fn a_replay_limited_by_the_client_is_marked() {
-        let r = writes_with_late_data(11);
+        let report = |late| {
+            let run = late_writes(1, late, 1000);
+            build_report(&[run], &settings(), 0, Ending::default())
+        };
+        let r = report(11);
         let l = &r.overall.started_late;
         assert_eq!((l.writes, l.writes_without_data), (11, 11));
         assert_eq!(l.data_wait_sum_ns, 55_000_000);
@@ -1483,7 +1555,7 @@ mod tests {
         assert!(text.contains("data not ready:  11 writes waited more than 2.000 ms for their data, the longest 5.000 ms"), "{text}");
         assert!(r.complete, "everything was done");
         // 1 % is not more than 1 %
-        assert_eq!(writes_with_late_data(10).client_limited, None);
+        assert_eq!(report(10).client_limited, None);
     }
 
     /// Stopped after 6 s of a window of 60 s: the window ends there, and nobody can take it for a result.
