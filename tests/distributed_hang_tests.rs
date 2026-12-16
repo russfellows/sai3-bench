@@ -1331,3 +1331,64 @@ fn an_agent_that_waited_past_its_barrier_timeout_accepts_the_release() {
     let out = run_job(&cfg, "barrier-wait", &agents);
     assert_job_ok(&out, &agents);
 }
+
+/// The first number after `prefix` on the line that starts with it.
+fn number_after(text: &str, line_start: &str, prefix: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with(line_start))
+        .unwrap_or_else(|| panic!("no line starting with {line_start:?} in:\n{text}"));
+    let rest = line.split(prefix).nth(1).unwrap_or_else(|| panic!("no {prefix:?} in {line:?}"));
+    rest.trim_start()
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|_| panic!("no number after {prefix:?} in {line:?}"))
+}
+
+/// The rates on the screen are the stage's operations over the stage's time, the same as its
+/// results file: a 2 s stage is 2 s, not the agent's whole job time plus the padding the
+/// agent adds to its last messages. The saved run duration is the run's wall-clock time.
+#[test]
+fn final_summary_uses_the_time_of_the_measured_stage() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, &exec(1, 2));
+    let out = run_job(&cfg, "rates", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+
+    // Screen: total GET operations / reported GET ops/s = the time the rates are over.
+    let ops = number_after(&stdout, "Total operations:", "operations:");
+    let rate = number_after(&stdout, "GET:", "GET:");
+    let screen_secs = ops / rate;
+
+    // The stage's own results file.
+    let dir = results_dir(&out, &ctl_cwd(&agent, "rates"));
+    let names = stage_tsvs(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let tsv = std::fs::read_to_string(dir.join(&names[0])).unwrap();
+    let stage_secs = number_after(&tsv, "# Duration:", "Duration:");
+    assert!(
+        (screen_secs - stage_secs).abs() < 0.05,
+        "the screen rates are over {screen_secs:.2} s, the stage took {stage_secs:.2} s\n{stdout}"
+    );
+    assert!(stage_secs > 1.9 && stage_secs < 2.6, "stage time {stage_secs}");
+
+    // Saved metadata: the run's wall-clock time, not the padded agent time.
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("metadata.json")).unwrap()).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339(meta["start_time"].as_str().unwrap()).unwrap();
+    let end = chrono::DateTime::parse_from_rfc3339(meta["end_time"].as_str().unwrap()).unwrap();
+    let wall = (end - start).num_milliseconds() as f64 / 1000.0;
+    let saved = meta["duration_secs"].as_f64().unwrap();
+    assert!(
+        (saved - wall).abs() < 0.6,
+        "metadata duration_secs {saved:.2} s, wall clock {wall:.2} s"
+    );
+}

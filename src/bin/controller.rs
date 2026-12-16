@@ -262,6 +262,7 @@ impl LiveStatsAggregator {
         let mut total_put_bytes = 0u64;
         let mut total_meta_ops = 0u64;
         let mut max_elapsed = 0.0f64;
+        let mut max_stage_elapsed = 0.0f64;
 
         // Weighted sums for latency averaging
         //
@@ -306,6 +307,7 @@ impl LiveStatsAggregator {
             total_put_bytes += stats.put_bytes;
             total_meta_ops += stats.meta_ops;
             max_elapsed = max_elapsed.max(stats.elapsed_s);
+            max_stage_elapsed = max_stage_elapsed.max(stats.stage_elapsed_s);
 
             // Weighted latency sums (weight = operation count)
             if stats.get_ops > 0 {
@@ -484,6 +486,7 @@ impl LiveStatsAggregator {
             meta_p90_us,
             meta_p99_us,
             elapsed_s: max_elapsed,
+            stage_elapsed_s: max_stage_elapsed,
             cpu_user_percent,
             cpu_system_percent,
             cpu_iowait_percent,
@@ -531,6 +534,11 @@ struct AggregateStats {
     meta_p50_us: f64,
     meta_p90_us: f64,
     meta_p99_us: f64,
+    /// Longest time an agent has been on the CURRENT stage (the counters above restart with
+    /// each stage, so rates must be over this, not over `elapsed_s`).
+    stage_elapsed_s: f64,
+    /// Largest time any agent reports for the whole job (includes earlier stages; the agent
+    /// also pads it while it keeps reporting after a short job).
     elapsed_s: f64,
     // v0.7.11: CPU utilization metrics (averaged across agents)
     cpu_user_percent: f64,
@@ -548,6 +556,15 @@ struct AggregateStats {
 }
 
 impl AggregateStats {
+    /// The time the counters of this aggregate cover: the current stage.
+    fn rate_secs(&self) -> f64 {
+        if self.stage_elapsed_s > 0.0 {
+            self.stage_elapsed_s
+        } else {
+            self.elapsed_s
+        }
+    }
+
     /// Format multi-line progress display (GET on line 1, PUT on line 2, META on line 3 if present)
     /// v0.7.12: Shows windowed (current) throughput for responsive updates
     fn format_progress(&self) -> String {
@@ -559,14 +576,14 @@ impl AggregateStats {
                 format_bandwidth(self.windowed_get_bytes, self.windowed_delta_time),
             )
         } else {
-            let ops_s = if self.elapsed_s > 0.0 {
-                self.total_get_ops as f64 / self.elapsed_s
+            let ops_s = if self.rate_secs() > 0.0 {
+                self.total_get_ops as f64 / self.rate_secs()
             } else {
                 0.0
             };
             (
                 ops_s,
-                format_bandwidth(self.total_get_bytes, self.elapsed_s),
+                format_bandwidth(self.total_get_bytes, self.rate_secs()),
             )
         };
 
@@ -576,19 +593,19 @@ impl AggregateStats {
                 format_bandwidth(self.windowed_put_bytes, self.windowed_delta_time),
             )
         } else {
-            let ops_s = if self.elapsed_s > 0.0 {
-                self.total_put_ops as f64 / self.elapsed_s
+            let ops_s = if self.rate_secs() > 0.0 {
+                self.total_put_ops as f64 / self.rate_secs()
             } else {
                 0.0
             };
             (
                 ops_s,
-                format_bandwidth(self.total_put_bytes, self.elapsed_s),
+                format_bandwidth(self.total_put_bytes, self.rate_secs()),
             )
         };
 
-        let meta_ops_s = if self.elapsed_s > 0.0 {
-            self.total_meta_ops as f64 / self.elapsed_s
+        let meta_ops_s = if self.rate_secs() > 0.0 {
+            self.total_meta_ops as f64 / self.rate_secs()
         } else {
             0.0
         };
@@ -4187,6 +4204,10 @@ async fn run_distributed_workload(
     // This prevents race condition where display and perf_log both call aggregate()
     let mut last_aggregate: Option<AggregateStats> = None;
 
+    // Wall-clock time of the run, for the saved metadata (the agents' own elapsed times include
+    // earlier stages and padding).
+    let run_wall_start = std::time::Instant::now();
+
     // Reset controller perf-log elapsed timing at workload start (after countdown)
     perf_log_tracker.reset_for_stage();
 
@@ -4586,10 +4607,9 @@ async fn run_distributed_workload(
 
                             // v0.8.1: Save partial results before aborting
                             // Aggregate whatever stats we have so far for diagnostic purposes
-                            let partial_stats = aggregator.aggregate();
 
                             // Finalize results directory with partial data
-                            if let Err(e) = results_dir.finalize(partial_stats.elapsed_s) {
+                            if let Err(e) = results_dir.finalize(run_wall_start.elapsed().as_secs_f64()) {
                                 error!("Failed to finalize results directory: {}", e);
                             }
 
@@ -4920,8 +4940,7 @@ async fn run_distributed_workload(
     // finishing): keep what was measured, stop the other agents and exit with the reason.
     if let Some(reason) = fatal_agent_failure {
         progress_bar.finish_with_message(format!("❌ {}", reason));
-        let partial_stats = aggregator.aggregate();
-        if let Err(e) = results_dir.finalize(partial_stats.elapsed_s) {
+        if let Err(e) = results_dir.finalize(run_wall_start.elapsed().as_secs_f64()) {
             error!("Failed to finalize results directory: {}", e);
         }
         let status_summary = check_test_status(&agent_trackers, &agent_summaries);
@@ -5076,30 +5095,39 @@ async fn run_distributed_workload(
     }
 
     // v0.7.5: Print live aggregate stats for immediate visibility
+    // The counters restart with every stage, so the totals and rates are those of the LAST stage
+    // and are taken over that stage's time (the time the stage's own results file shows), not over
+    // the agents' whole job time.
+    let rate_secs = final_stats.rate_secs();
     println!("=== Live Aggregate Stats (from streaming) ===");
+    if last_stage_name.is_empty() {
+        println!("(totals and rates: the last stage)");
+    } else {
+        println!("(totals and rates: the last stage, '{}')", last_stage_name);
+    }
     println!(
         "Total operations: {} GET, {} PUT, {} META",
         final_stats.total_get_ops, final_stats.total_put_ops, final_stats.total_meta_ops
     );
     println!(
         "GET: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
-        final_stats.total_get_ops as f64 / final_stats.elapsed_s,
-        format_bandwidth(final_stats.total_get_bytes, final_stats.elapsed_s),
+        final_stats.total_get_ops as f64 / rate_secs,
+        format_bandwidth(final_stats.total_get_bytes, rate_secs),
         final_stats.get_mean_us,
         final_stats.get_p50_us,
         final_stats.get_p95_us
     );
     println!(
         "PUT: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
-        final_stats.total_put_ops as f64 / final_stats.elapsed_s,
-        format_bandwidth(final_stats.total_put_bytes, final_stats.elapsed_s),
+        final_stats.total_put_ops as f64 / rate_secs,
+        format_bandwidth(final_stats.total_put_bytes, rate_secs),
         final_stats.put_mean_us,
         final_stats.put_p50_us,
         final_stats.put_p95_us
     );
     println!(
         "META: {:.0} ops/s (mean: {:.0}µs)",
-        final_stats.total_meta_ops as f64 / final_stats.elapsed_s,
+        final_stats.total_meta_ops as f64 / rate_secs,
         final_stats.meta_mean_us
     );
 
@@ -5114,7 +5142,7 @@ async fn run_distributed_workload(
         );
     }
 
-    println!("Elapsed: {:.2}s", final_stats.elapsed_s);
+    println!("Stage elapsed: {:.2}s", rate_secs);
     println!();
 
     // v0.7.5: Write per-agent results and create consolidated TSV with histogram aggregation
@@ -5240,7 +5268,7 @@ async fn run_distributed_workload(
     }
 
     // Finalize results directory with elapsed time from final stats
-    results_dir.finalize(final_stats.elapsed_s)?;
+    results_dir.finalize(run_wall_start.elapsed().as_secs_f64())?;
 
     // v0.8.90: Write populate ledger (always-on, regardless of enable_metadata_cache)
     // Per-agent rows + one AGGREGATE row, works for both YAML-stage and legacy modes.

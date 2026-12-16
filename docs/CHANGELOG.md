@@ -23,6 +23,14 @@ All notable changes to sai3-bench are documented in this file.
 - **Unknown keys in the file of `replay --config` are an error.** They used to be ignored. (#110)
 - **`sort` names its output `NAME.sorted.tsv.zst`** also when the input is not compressed. It was `NAME.sorted.zst`, which
   no command could read. `sort --in-place` keeps an uncompressed `.tsv` uncompressed, and refuses files that are not TSV. (#91)
+- **The rates the controller prints at the end are now over the time of the measured stage** (also the live rates when
+  the window is not yet known). They were the stage's operations divided by the largest elapsed time any agent
+  reported for the whole job, which includes earlier stages and the padding the agent adds while it keeps
+  reporting after a short job: a 2 s stage showed 51,877 ops/s over 3.22 s while its results file correctly had
+  83,431 ops/s over 2.00 s. The totals and rates are those of the last stage (the counters restart with each
+  stage, so with several stages the other stages are in their own results files); the screen says which stage
+  and shows "Stage elapsed". `duration_secs` in `metadata.json` is now the wall-clock time of the run (it was the
+  same padded number). Numbers you saved from the old screen output were too low. (also in v0.9.0)
 - **Distributed runs with stages start at once.** `--start-delay` has no effect on them. (#102)
 
 ### Changed

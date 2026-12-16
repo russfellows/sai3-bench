@@ -1157,14 +1157,19 @@ Starting workload on 2 agents with live stats...
 
 
 === Live Aggregate Stats (from streaming) ===
+(totals and rates: the last stage, 'exec1')
 Total operations: 689656 GET, 296040 PUT, 0 META
 GET: 19882 ops/s, 19.4 MiB/s (mean: 95µs, p50: 96µs, p95: 135µs)
 PUT: 8541 ops/s, 16.7 MiB/s (mean: 102µs, p50: 98µs, p95: 136µs)
-Elapsed: 35.00s
+Stage elapsed: 35.00s
 
 === Distributed Results ===
 [... per-agent results ...]
 ```
+
+The counters restart with every stage, so these totals and rates are those of the **last stage**, taken over that
+stage's own time (the same time as in its `NN_<stage>_results.tsv`). With several stages, read the per-stage files for
+the others. `metadata.json` records `duration_secs` as the wall-clock time of the run.
 
 ## Startup Handshake Protocol (v0.7.12)
 
