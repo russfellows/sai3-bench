@@ -132,6 +132,13 @@ All notable changes to sai3-bench are documented in this file.
   clean-up after a closed stream, coming from a connection that does not own the running job (an old controller,
   or one whose job was refused), stopped or reset another controller's job. The separate abort call still works
   on whatever is running.
+- **An agent that waited past its barrier timeout accepts the release.** The wait accepted a release only if its
+  sequence was at least the agent's own retry counter, but a release carries only the barrier (stage) number, so
+  after one timeout (`agent_barrier_timeout`, 120 s by default) an agent at barrier 0 ignored the release for ever
+  and the run failed after 6 timeouts. The release is matched on the barrier alone. The controller's channel for
+  control messages now grows with the number of agents (it held 64: releasing more agents in one loop could
+  overwrite releases not yet read). An agent that fails while the others are still starting is reported as
+  "failed during startup" (it was "failed configuration validation").
 - **No endless waits.** New limits (see `docs/USAGE.md`, "Distributed runs: what is waited for"): the ping
   (5 s), the pre-flight validation and the opening of the workload stream (`distributed.agent_ready_timeout`),
   an agent that closes its stream without finishing, and an accepted agent that stays silent for 600 s

@@ -56,6 +56,18 @@ impl Agent {
         Agent::spawn_env(work, id, port, attempt, &[])
     }
 
+    /// `start` with extra environment variables for the agent process.
+    fn start_env(work: &Path, id: &str, env: &[(&str, &str)]) -> Agent {
+        std::fs::create_dir_all(work).unwrap();
+        for attempt in 0..5 {
+            let mut agent = Agent::spawn_env(work, id, free_port(), attempt, env);
+            if agent.wait_listening() {
+                return agent;
+            }
+        }
+        panic!("no agent could be started");
+    }
+
     fn spawn_env(work: &Path, id: &str, port: u16, attempt: u32, env: &[(&str, &str)]) -> Agent {
         std::fs::create_dir_all(work).unwrap();
         let tmp = work.join("tmp");
@@ -492,6 +504,10 @@ fn rejected_stages_are_reported_with_the_agents_reason() {
     assert!(
         !text.contains("no response"),
         "the agent answered, it is not 'no response':\n{text}"
+    );
+    assert!(
+        text.contains("failed during startup") && !text.contains("failed configuration validation"),
+        "the wording must fit a failure of the first stage too:\n{text}"
     );
     assert!(
         t0.elapsed() < Duration::from_secs(25),
@@ -1286,4 +1302,27 @@ fn a_connection_without_a_job_cannot_stop_the_running_job() {
 
     let out = ctl.finish(Duration::from_secs(90), || agent_logs(&[&agent]));
     assert_job_ok(&out, &[&agent]);
+}
+
+/// An agent that waited at a barrier longer than its own barrier timeout still accepts the
+/// release when it comes (the agent's retry counter is not part of the release).
+#[test]
+fn an_agent_that_waited_past_its_barrier_timeout_accepts_the_release() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let fast = Agent::start(&work.join("a1"), "agent-1");
+    // The second agent's first stage takes 7 s longer.
+    let slow = Agent::start_env(&work.join("a2"), "agent-2", &[("SAI3_TEST_SLOW", "1")]);
+    let stages = format!(
+        "{}{}",
+        "    - {name: wait, order: 1, type: custom, command: sh, args: [\"-c\", \"if [ -n \\\"$SAI3_TEST_SLOW\\\" ]; then sleep 7; fi\"], completion: script_exit, barrier: {type: all_or_nothing, agent_barrier_timeout: 2}}\n",
+        exec(2, 1)
+    );
+    let agents = [&fast, &slow];
+    let cfg = write_cfg(&work.join("job.yaml"), &agents, &data, Barrier::None, &stages);
+    let out = run_job(&cfg, "barrier-wait", &agents);
+    assert_job_ok(&out, &agents);
 }

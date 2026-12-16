@@ -1440,6 +1440,12 @@ fn check_agent_silence(
     (any_disconnected, reason)
 }
 
+/// Capacity of the channel that carries control messages (barrier releases, GOODBYE) to the
+/// per-agent tasks: room for a few full rounds of messages to every agent.
+fn control_broadcast_capacity(num_agents: usize) -> usize {
+    (num_agents * 4).max(64)
+}
+
 /// `LiveStats` that the controller makes up when an agent cannot be reached or ends its
 /// stream without finishing: the main loop then reports `message` for this agent.
 fn agent_failure_stats(agent_id: &str, message: String) -> LiveStats {
@@ -3096,8 +3102,12 @@ async fn run_distributed_workload(
 
     // v0.8.26: Broadcast channel for sending control messages (like RELEASE_BARRIER) to all agents
     // Each agent task subscribes and filters for its agent_id
+    // One barrier release sends a message per agent in a single loop (plus GOODBYE), so the
+    // channel must hold more than the number of agents or releases not yet read are overwritten.
     let (tx_control_broadcast, _rx_control_broadcast) =
-        tokio::sync::broadcast::channel::<ControlMessage>(64);
+        tokio::sync::broadcast::channel::<ControlMessage>(control_broadcast_capacity(
+            agent_addrs.len(),
+        ));
 
     // v0.8.7: Calculate num_agents once outside the loop (avoid borrowing agent_addrs in async tasks)
     let num_agents = agent_addrs.len() as u32;
@@ -3944,7 +3954,7 @@ async fn run_distributed_workload(
 
     if !failed_agents.is_empty() {
         eprintln!(
-            "\n❌ {} agent(s) failed configuration validation:",
+            "\n❌ {} agent(s) failed during startup (configuration or first stage):",
             failed_agents.len()
         );
         for (agent_id, error_msg_opt) in &failed_agents {
@@ -3974,7 +3984,7 @@ async fn run_distributed_workload(
         )
         .await;
 
-        anyhow::bail!("{} agent(s) failed startup validation", failed_agents.len());
+        anyhow::bail!("{} agent(s) failed during startup", failed_agents.len());
     }
 
     let ready_count = agent_trackers
@@ -6964,6 +6974,17 @@ mod tests {
         );
         let (any, reason) = check_agent_silence(&mut trackers, 60.0, 600.0);
         assert!(!any && reason.is_none());
+    }
+
+    /// Releasing every agent of a barrier in one loop must fit in the channel.
+    #[test]
+    fn control_channel_holds_a_release_for_every_agent() {
+        for agents in [1usize, 2, 63, 64, 65, 500, 5000] {
+            assert!(
+                control_broadcast_capacity(agents) > agents + 1,
+                "{agents} agents: room for a release each plus GOODBYE"
+            );
+        }
     }
 
     /// Test that per-agent multi_endpoint override correctly replaces global config

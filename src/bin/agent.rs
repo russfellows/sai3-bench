@@ -4235,8 +4235,11 @@ async fn execute_stages_workflow(
                 loop {
                     match barrier_rx.recv().await {
                         Ok((released_index, seq)) => {
-                            // Check if this release matches our barrier (numeric index comparison)
-                            if released_index == barrier_index && seq >= barrier_sequence {
+                            // A release names the barrier (stage index) only. `barrier_sequence` counts
+                            // THIS agent's own retries after a timeout and is not in the release, so it
+                            // must not be compared with it (an agent that had waited past one timeout
+                            // would ignore the release for ever).
+                            if released_index == barrier_index {
                                 return Ok(());
                             }
                             // Received release for different barrier - keep waiting
