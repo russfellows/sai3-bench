@@ -355,6 +355,8 @@ pub struct EngineCore {
     ready_at: Vec<i64>,
     started: Vec<bool>,
     load_start: Vec<i64>,
+    /// Its reads are due. The start of a load is known before that, and after a stop it may never come.
+    load_begun: Vec<bool>,
     load_end: Vec<i64>,
     load_left: Vec<u32>,
     /// First load whose start is not yet known (paced)
@@ -383,6 +385,7 @@ impl EngineCore {
             ready_at: vec![NO_TIME; n],
             started: vec![false; n],
             load_start: vec![NO_TIME; nl],
+            load_begun: vec![false; nl],
             load_end: vec![NO_TIME; nl],
             load_left: plan.loads.iter().map(|l| l.reads_len).collect(),
             next_load: 0,
@@ -471,6 +474,9 @@ impl EngineCore {
 
     fn make_due(&mut self, p: u32, time: i64) {
         self.due_at[p as usize] = time;
+        if let Some(k) = self.plan.load_of(p) {
+            self.load_begun[k as usize] = true;
+        }
         if self.pending[p as usize] == 0 {
             self.make_startable(p);
         }
@@ -628,10 +634,9 @@ impl EngineCore {
         self.done
     }
 
-    /// Actual start of load `k` (dense index), when known.
+    /// Actual start of load `k` (dense index), if it has begun.
     pub fn load_start(&self, k: u32) -> Option<i64> {
-        let t = self.load_start[k as usize];
-        (t != NO_TIME).then_some(t)
+        self.load_begun[k as usize].then(|| self.load_start[k as usize])
     }
 
     /// Actual end of load `k`, when all its reads have ended.

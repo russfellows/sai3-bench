@@ -428,6 +428,8 @@ fn what_is_due_before_the_stop_runs_to_its_end_and_nothing_after_it_starts() {
     assert_eq!(times(&r, 4), (ms(101), ms(201)));
     assert_eq!(r.ops.len(), 5, "neither x nor the second load starts");
     assert_eq!(r.loads[0].end_ns, Some(ms(300)));
+    // The second load was already scheduled, for after the stop. It never began, so it is no unfinished load.
+    assert_eq!(r.loads.len(), 1);
     assert!(r.unstarted_writes.is_empty());
 }
 

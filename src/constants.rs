@@ -422,6 +422,9 @@ pub const ENGINE_SPARE_BLOCKING_THREADS: usize = 512;
 /// number of rounds evenly over the minute.
 pub const ENGINE_ROUND_DELAY_NS: i64 = 37_082_039_325;
 
+/// An operation that starts more than this after it could have is reported as started late by the client
+pub const ENGINE_LATE_START_NS: i64 = 2_000_000;
+
 /// Exit status after a second interrupt (the shell's convention for SIGINT)
 pub const EXIT_INTERRUPTED: i32 = 130;
 

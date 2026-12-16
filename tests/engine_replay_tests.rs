@@ -980,7 +980,7 @@ fn an_interrupt_leaves_a_readable_log_and_an_error() {
     let report = dir.path().join("r.json");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
         .args(["replay", "--op-log", path.to_str().unwrap()])
-        .args(["--engines", "1", "--target"])
+        .args(["--engines", "1", "--duration", "1h", "--target"])
         .arg(format!("file://{}", dir.path().join("data").display()))
         .args(["--replay-log", log.to_str().unwrap()])
         .args(["--report", report.to_str().unwrap()])
@@ -1014,4 +1014,45 @@ fn an_interrupt_leaves_a_readable_log_and_an_error() {
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
     assert_eq!(json["overall"]["counts"]["reads"], 1);
+    assert_eq!(json["complete"], false);
+    assert_eq!(json["error"], "replay stopped: interrupted");
+    assert_eq!(json["overall"]["loads"]["incomplete"], 0);
+    // It was to run for an hour and was stopped after a few seconds.
+    let measured = json["overall"]["measured_ns"].as_i64().unwrap();
+    assert!(measured > SEC / 2 && measured < 60 * SEC, "{measured}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("NOT A VALID RESULT"), "{text}");
+    assert!(!text.contains("expected"), "{text}");
+}
+
+/// The disk of the log is full: the replay goes on, the report is printed and written, and the exit status says that
+/// something is wrong.
+#[test]
+fn a_full_log_disk_does_not_lose_the_result() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let n = forty_loads(&path) as u64;
+    let report = dir.path().join("r.json");
+    let target = format!("file://{}", dir.path().join("data").display());
+    for log in ["/dev/full", "simulated"] {
+        let mut args = vec!["--op-log", path.to_str().unwrap()];
+        args.extend(["--replay-log", "/dev/full"]);
+        args.extend(["--report", report.to_str().unwrap()]);
+        if log == "simulated" {
+            args.extend(["--simulate", "recorded"]);
+        } else {
+            args.extend(["--target", &target, "--engines", "1"]);
+        }
+        let (ok, text) = cli(&args);
+        assert!(
+            !ok && text.contains("the replay log could not be written"),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        let c = &json["overall"]["counts"];
+        let done = ["reads", "writes", "deletes"].map(|k| c[k].as_u64().unwrap());
+        assert_eq!(done.iter().sum::<u64>(), n, "{log}");
+        assert_eq!(json["complete"], false);
+    }
 }

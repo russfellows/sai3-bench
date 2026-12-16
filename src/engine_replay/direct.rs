@@ -6,6 +6,17 @@
 
 use anyhow::{bail, Result};
 use s3dlio::file_store_direct::{direct_io_counters, DirectIoCounters};
+use serde::Serialize;
+
+/// How the reads and writes of a `direct://` target were done.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct DirectCounts {
+    pub direct_reads: u64,
+    pub direct_writes: u64,
+    /// Done through the page cache after O_DIRECT failed
+    pub buffered_reads: u64,
+    pub buffered_writes: u64,
+}
 
 /// The counters at one moment, for a target that should use direct I/O.
 pub struct DirectCheck {
@@ -22,13 +33,19 @@ impl DirectCheck {
 
     /// Print what was counted since the start. An error if any operation went through the page cache: one that fell
     /// back, or one of the `reads` and `writes` that succeeded (empty objects aside) and was not counted as direct.
-    pub fn finish(&self, reads: u64, writes: u64) -> Result<()> {
+    pub fn finish(&self, reads: u64, writes: u64) -> (DirectCounts, Result<()>) {
         let d = difference(&self.before, &direct_io_counters());
         println!(
             "Direct I/O: {} reads and {} writes were direct, {} reads and {} writes fell back to buffered I/O",
             d.direct_gets, d.direct_puts, d.get_fallbacks, d.put_fallbacks
         );
-        refuse_buffered(&d, reads, writes)
+        let counts = DirectCounts {
+            direct_reads: d.direct_gets,
+            direct_writes: d.direct_puts,
+            buffered_reads: d.get_fallbacks,
+            buffered_writes: d.put_fallbacks,
+        };
+        (counts, refuse_buffered(&d, reads, writes))
     }
 }
 

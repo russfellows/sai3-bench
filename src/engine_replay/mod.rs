@@ -16,7 +16,7 @@
 pub mod buffers;
 pub mod cli;
 pub mod core;
-mod direct;
+pub mod direct;
 mod folder;
 pub mod prefill;
 pub mod real_driver;
@@ -114,6 +114,8 @@ pub struct EngineRun {
     /// The engine came to its end: the last operation of the trace, or the set end of the measured
     /// time with everything that was due before it. False for every other way to stop.
     pub finished: bool,
+    /// When the engine stopped, if it did not come to its end
+    pub stopped_at_ns: Option<i64>,
 }
 
 /// An error unless every engine came to its end and no operation failed. A replay that did only a part

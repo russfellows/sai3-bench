@@ -459,5 +459,6 @@ pub fn run_cli(args: PrefillArgs) -> Result<()> {
     let summary = rt.block_on(prefill(&args, store, &StatvfsFreeSpace))?;
     direct.map_or(Ok(()), |d| {
         d.finish(0, summary.objects_written - summary.empty_objects)
+            .1
     })
 }

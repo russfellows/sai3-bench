@@ -70,6 +70,8 @@ pub struct RealOutcome {
     pub runs: Vec<EngineRun>,
     /// The error that stopped the replay (the first failed operation), if any
     pub error: Option<String>,
+    /// Why the replay log is not complete, if it is not. The replay itself went on.
+    pub log_error: Option<String>,
 }
 
 /// URI of the folder of engine `number`.
@@ -280,7 +282,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     let mut log = params.log.take();
     let collector = std::thread::Builder::new()
         .name("sai3-replay-collector".to_string())
-        .spawn(move || -> Result<Vec<OpRecord>> {
+        .spawn(move || -> (Vec<OpRecord>, Option<anyhow::Error>) {
             let mut all = Vec::new();
             let mut log_error: Option<anyhow::Error> = None;
             while let Ok(rec) = crx.recv() {
@@ -291,13 +293,9 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
                 }
                 all.push(rec);
             }
-            if let Some(l) = log {
-                l.finish()?;
-            }
-            match log_error {
-                Some(e) => Err(e),
-                None => Ok(all),
-            }
+            // A log that cannot be written (a full disk) must not take the result with it.
+            let closed = log.map_or(Ok(()), |l| l.finish());
+            (all, log_error.or(closed.err()))
         })?;
 
     let shared = Arc::new(Shared {
@@ -351,16 +349,20 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         let _ = w.await;
     }
     drop(shared);
-    let records = collector
+    let (records, log_error) = collector
         .join()
-        .map_err(|_| anyhow!("the log thread panicked"))??;
+        .map_err(|_| anyhow!("the log thread panicked"))?;
     for r in records {
         if let Some(run) = runs.iter_mut().find(|x| x.engine == r.engine) {
             run.end_ns = run.end_ns.max(r.end_ns);
             run.ops.push(r);
         }
     }
-    Ok(RealOutcome { runs, error })
+    Ok(RealOutcome {
+        runs,
+        error,
+        log_error: log_error.map(|e| format!("the replay log could not be written: {e:#}")),
+    })
 }
 
 async fn engine_task(
@@ -466,6 +468,7 @@ async fn engine_task(
             _ = sleep => {}
         }
     }
+    let left_at = shared.now_ns();
     // Nothing is left running: after a stop, abort what is in flight; otherwise all is done.
     if shared.abort.load(Ordering::SeqCst) || stuck {
         tasks.abort_all();
@@ -489,6 +492,7 @@ async fn engine_task(
         ));
     }
     run.finished = core.is_finished() && !shared.abort.load(Ordering::SeqCst);
+    run.stopped_at_ns = (!run.finished).then_some(left_at);
     for (k, l) in plan.loads().iter().enumerate() {
         if let Some(start) = core.load_start(k as u32) {
             run.loads.push(LoadRecord {

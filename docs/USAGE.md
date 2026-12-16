@@ -361,12 +361,17 @@ Text on standard output, and JSON with `--report FILE`, per engine and for all e
 rank). With several engines it also names the worst engine for each measure: an average can hide one that is far behind. Failures
 in the warm-up are in the total of failures. With `--duration`, "operations not started" is expected: they come after the set end.
 
+The report of a replay that was stopped, or in which anything failed, starts with `NOT A VALID RESULT` and the reason; its window ends where
+the replay stopped. In JSON: `complete` (true or false), `error`, and `direct_io` with the counts of direct and buffered operations. If the
+replay log cannot be written, for example on a full disk, the replay goes on, the report is given, and the exit status is non-zero.
+
 | Field | Meaning |
 |---|---|
 | load time | from when the load's reads are due until its last read ends: count, mean, p50, p90, p99, max; the same for loads of more than `--large-load-reads` (100) reads; the number and share above `--slow-load-secs` (0.5,1,2). Loads under way when the window begins are included with their whole time, and also counted apart: on very slow storage one load can span the whole window |
 | share loading | the union of the load intervals over the measured time |
 | schedule slip | how far the engine is behind its recording, at the end of the window and the largest in it: actual minus recorded load start, growing while a load takes longer than recorded. For all engines together: that of the one furthest behind |
-| most in flight | the most reads, and the most writes, in flight at once |
+| most in flight | the most reads, and the most writes, in flight at once, and the most that were possible: due, object ready and a slot free. If clearly more were possible than were in flight, the client did not keep up |
+| started late | operations that started more than 2 ms after they could, and their share: also the client's doing |
 | write backlog | bytes of writes that are due and not finished: largest, at the end, and a series sampled every `--backlog-sample-secs` (10) |
 | start delay | actual start minus the moment the operation could start (the latest of: due, object ready, slot free for it), p50, p99, max, for reads, writes and deletes; and the part of the writes' delay spent waiting for their data to be generated |
 | counts | reads, writes, deletes and their bytes; failures |

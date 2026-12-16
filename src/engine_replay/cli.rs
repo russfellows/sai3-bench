@@ -3,7 +3,9 @@
 use super::core::{CoreConfig, EnginePlan, Timing};
 use super::direct::DirectCheck;
 use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams, Threads};
-use super::report::{build_report, render_text, write_json, write_log, ReplayLog, ReportSettings};
+use super::report::{
+    build_report, render_text, write_json, write_log, Ending, ReplayLog, ReportSettings,
+};
 use super::start::StartRange;
 use super::store::S3dlioStore;
 use super::trace::{load_trace, OpKind, TraceOptions};
@@ -173,13 +175,14 @@ fn on_interrupt() -> Result<tokio::sync::watch::Receiver<bool>> {
     Ok(rx)
 }
 
-/// The error the command ends with after a real replay, if any.
-fn what_went_wrong(stopped: Option<String>, not_direct: Option<anyhow::Error>) -> Option<String> {
-    match (stopped, not_direct) {
-        (Some(s), Some(d)) => Some(format!("replay stopped: {s}; also: {d}")),
-        (Some(s), None) => Some(format!("replay stopped: {s}")),
-        (None, d) => d.map(|d| d.to_string()),
-    }
+/// Everything that is wrong with a replay in one text, or None. Any of them makes the result invalid.
+fn what_went_wrong<const N: usize>(found: [Option<String>; N]) -> Option<String> {
+    let found: Vec<String> = found.into_iter().flatten().collect();
+    (!found.is_empty()).then(|| found.join("; also: "))
+}
+
+fn incomplete(runs: &[EngineRun]) -> Option<String> {
+    check_complete(runs).err().map(|e| e.to_string())
 }
 
 /// The replay log and the report file, opened before anything is replayed: a file that cannot be written is found then and
@@ -307,7 +310,7 @@ pub fn run(
     };
 
     let mut report_file = None;
-    let (runs, error): (Vec<EngineRun>, Option<String>) = if let Some(mode) = sim {
+    let (runs, ending): (Vec<EngineRun>, Ending) = if let Some(mode) = sim {
         println!("  simulation ({:?}): no storage is touched", mode);
         let (log, file) = open_outputs(args)?;
         report_file = file;
@@ -325,10 +328,12 @@ pub fn run(
             let mut model = mode;
             runs.push(run_virtual(s.number, plan, &mut model)?);
         }
-        if let Some(log) = log {
-            write_log(&runs, log)?;
-        }
-        (runs, None)
+        let log_error = log
+            .and_then(|l| write_log(&runs, l).err())
+            .map(|e| format!("the replay log could not be written: {e:#}"));
+        let error = what_went_wrong([log_error, incomplete(&runs)]);
+        let direct_io = None;
+        (runs, Ending { error, direct_io })
     } else {
         let target = target.ok_or_else(|| anyhow!("engine replay needs --target"))?;
         let mut params = RealParams {
@@ -384,22 +389,34 @@ pub fn run(
             ops.filter(|o| o.kind == kind && o.error.is_none() && o.bytes > 0)
                 .count() as u64
         };
-        let not_direct =
-            direct.and_then(|d| d.finish(done(OpKind::Read), done(OpKind::Write)).err());
-        (outcome.runs, what_went_wrong(outcome.error, not_direct))
+        let (direct_io, not_direct) = match &direct {
+            Some(d) => {
+                let (counts, ok) = d.finish(done(OpKind::Read), done(OpKind::Write));
+                (Some(counts), ok.err().map(|e| e.to_string()))
+            }
+            None => (None, None),
+        };
+        let stopped = outcome.error.map(|e| format!("replay stopped: {e}"));
+        let unfinished = if stopped.is_some() {
+            None // says the same less clearly
+        } else {
+            incomplete(&outcome.runs)
+        };
+        let error = what_went_wrong([stopped, unfinished, not_direct, outcome.log_error]);
+        (outcome.runs, Ending { error, direct_io })
     };
 
-    let report = build_report(&runs, &settings, trace.skipped_rows);
+    let report = build_report(&runs, &settings, trace.skipped_rows, ending);
     println!("{}", render_text(&report));
     if let (Some(file), Some(path)) = (report_file.as_mut(), &args.report) {
         write_json(&report, file)
             .with_context(|| format!("cannot write the report {}", path.display()))?;
         println!("Report written to {}", path.display());
     }
-    if let Some(e) = error {
-        bail!("{e}");
+    match report.error {
+        Some(e) => bail!("{e}"),
+        None => Ok(()),
     }
-    check_complete(&runs)
 }
 
 #[cfg(test)]
@@ -408,10 +425,10 @@ mod tests {
 
     #[test]
     fn buffered_io_on_a_direct_target_is_an_error_also_when_nothing_else_is_wrong() {
-        let direct = || Some(anyhow!("not direct"));
-        assert_eq!(what_went_wrong(None, None), None);
-        assert_eq!(what_went_wrong(None, direct()).unwrap(), "not direct");
-        let both = what_went_wrong(Some("interrupted".into()), direct()).unwrap();
-        assert!(both.contains("interrupted") && both.contains("not direct"));
+        let direct = || Some("not direct".to_string());
+        assert_eq!(what_went_wrong([None, None]), None);
+        assert_eq!(what_went_wrong([None, direct()]).unwrap(), "not direct");
+        let both = what_went_wrong([Some("interrupted".into()), None, direct()]).unwrap();
+        assert_eq!(both, "interrupted; also: not direct");
     }
 }

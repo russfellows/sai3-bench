@@ -18,8 +18,10 @@
 //! | write backlog | bytes of writes that are due and not finished: largest, at the end of the window, and a sample series |
 //! | start delay | the actual start minus the moment the operation could start (the latest of due, object ready, slot free), by kind; also the part of the writes' delay spent waiting for their data to be generated |
 
+use super::direct::DirectCounts;
 use super::trace::OpKind;
 use super::{EngineRun, OpRecord};
+use crate::constants::ENGINE_LATE_START_NS;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::io::Write;
@@ -122,6 +124,19 @@ pub struct Slip {
 pub struct InFlight {
     pub reads: u64,
     pub writes: u64,
+    /// The most that could have been in flight: due, object ready, a slot free. Not started yet counts too. If this is
+    /// clearly higher than what was in flight, the client did not keep up and the storage is not the limit.
+    pub reads_possible: u64,
+    pub writes_possible: u64,
+}
+
+/// Operations that started later than they could have, by more than a limit: the fault of the client.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Late {
+    pub limit_ns: i64,
+    pub count: u64,
+    /// Of all operations of the window
+    pub share: f64,
 }
 
 /// The engine with the worst value of one measure.
@@ -179,12 +194,27 @@ pub struct EngineReport {
     pub backlog: Backlog,
     pub start_delay: StartDelay,
     pub in_flight: InFlight,
+    pub started_late: Late,
     pub counts: Counts,
+}
+
+/// How a replay ended, besides what its engines did.
+#[derive(Debug, Clone, Default)]
+pub struct Ending {
+    /// Everything that is wrong with the result; None for a complete replay
+    pub error: Option<String>,
+    /// For a `direct://` target
+    pub direct_io: Option<DirectCounts>,
 }
 
 /// The whole report.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Report {
+    /// Everything was done and nothing failed. If false, this is not a valid result: see `error`.
+    pub complete: bool,
+    pub error: Option<String>,
+    /// How reads and writes were done, for a `direct://` target
+    pub direct_io: Option<DirectCounts>,
     pub engines: Vec<EngineReport>,
     pub overall: EngineReport,
     /// For each measure, the engine where it is worst: a mean over many engines can hide one that is far behind
@@ -202,7 +232,12 @@ pub struct Report {
 }
 
 /// Compute the report from what the engines did.
-pub fn build_report(runs: &[EngineRun], settings: &ReportSettings, skipped_rows: u64) -> Report {
+pub fn build_report(
+    runs: &[EngineRun],
+    settings: &ReportSettings,
+    skipped_rows: u64,
+    ending: Ending,
+) -> Report {
     let mut engines: Vec<EngineReport> = runs
         .iter()
         .map(|r| engine_report(std::slice::from_ref(r), settings, Some(r)))
@@ -213,6 +248,9 @@ pub fn build_report(runs: &[EngineRun], settings: &ReportSettings, skipped_rows:
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
     let failures = runs.iter().flat_map(|r| &r.ops);
     Report {
+        complete: ending.error.is_none(),
+        error: ending.error,
+        direct_io: ending.direct_io,
         worst: worst(&engines),
         failures_total: failures.filter(|o| o.error.is_some()).count() as u64,
         has_set_end: settings.duration_ns.is_some(),
@@ -299,10 +337,14 @@ fn engine_report(
     let in_window = |t: i64| t >= ws && t < nominal_end;
 
     // The measured window ends at the configured end, also when the last operation before it ended
-    // earlier. Only if every engine came to the end of the trace before that does it end there.
+    // earlier. Only if every engine came to the end of the trace before that does it end there. If the replay was
+    // stopped, it ends where it stopped: nothing was measured after that.
     let last_end = runs.iter().map(|r| r.end_ns).max().unwrap_or(0);
     let trace_ended = runs.iter().all(|r| r.ops.len() as u64 == r.planned_ops);
-    let we = if trace_ended || settings.duration_ns.is_none() {
+    let stopped_at = runs.iter().filter_map(|r| r.stopped_at_ns).max();
+    let we = if let Some(at) = stopped_at {
+        nominal_end.min(at)
+    } else if trace_ended || settings.duration_ns.is_none() {
         nominal_end.min(last_end)
     } else {
         nominal_end
@@ -415,9 +457,11 @@ fn engine_report(
     let mut counts = Counts::default();
     let (mut d_read, mut d_write, mut d_delete) = (Vec::new(), Vec::new(), Vec::new());
     let mut d_data = Vec::new();
+    let mut late = 0u64;
     for run in runs {
         for o in run.ops.iter().filter(|o| in_window(o.start_ns)) {
             let delay = o.start_ns - o.could_start_ns;
+            late += u64::from(delay > ENGINE_LATE_START_NS);
             match o.kind {
                 OpKind::Read => {
                     counts.reads += 1;
@@ -461,16 +505,30 @@ fn engine_report(
             write_data: Dist::of(d_data),
         },
         in_flight: {
-            let most = |kind: OpKind| {
+            let most = |kind: OpKind, from: fn(&OpRecord) -> i64| {
                 let of_kind = runs
                     .iter()
                     .flat_map(|r| &r.ops)
                     .filter(move |o| o.kind == kind);
-                most_at_once(of_kind.map(|o| (o.start_ns, o.end_ns)), ws, we)
+                most_at_once(of_kind.map(|o| (from(o), o.end_ns)), ws, we)
             };
             InFlight {
-                reads: most(OpKind::Read),
-                writes: most(OpKind::Write),
+                reads: most(OpKind::Read, |o| o.start_ns),
+                writes: most(OpKind::Write, |o| o.start_ns),
+                reads_possible: most(OpKind::Read, |o| o.could_start_ns),
+                writes_possible: most(OpKind::Write, |o| o.could_start_ns),
+            }
+        },
+        started_late: {
+            let all = counts.reads + counts.writes + counts.deletes;
+            Late {
+                limit_ns: ENGINE_LATE_START_NS,
+                count: late,
+                share: if all == 0 {
+                    0.0
+                } else {
+                    late as f64 / all as f64
+                },
             }
         },
         counts,
@@ -637,8 +695,18 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
     }
     let _ = writeln!(
         out,
-        "  most in flight:  {} reads, {} writes",
-        e.in_flight.reads, e.in_flight.writes
+        "  most in flight:  {} reads, {} writes (possible: {} reads, {} writes)",
+        e.in_flight.reads,
+        e.in_flight.writes,
+        e.in_flight.reads_possible,
+        e.in_flight.writes_possible
+    );
+    let _ = writeln!(
+        out,
+        "  started late:    {} operations ({:.2}%) more than {} after they could",
+        e.started_late.count,
+        e.started_late.share * 100.0,
+        ms(e.started_late.limit_ns)
     );
     let c = &e.counts;
     let _ = writeln!(
@@ -657,6 +725,9 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
 pub fn render_text(report: &Report) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
+    if let Some(e) = &report.error {
+        let _ = writeln!(out, "NOT A VALID RESULT: {e}");
+    }
     let _ = writeln!(out, "Engine replay report");
     let _ = writeln!(out, "  engines: {}", report.engines.len());
     for e in &report.engines {
@@ -680,7 +751,7 @@ pub fn render_text(report: &Report) -> String {
             "  operations not started: {} of {}{}",
             report.not_started_ops,
             report.planned_ops,
-            if report.has_set_end {
+            if report.has_set_end && report.complete {
                 " (expected: they come after the set end, --duration)"
             } else {
                 ""
@@ -730,7 +801,24 @@ pub const LOG_HEADER: &str =
 /// The replay log: one TSV row per operation, optionally zstd-compressed (a `.zst` file name).
 /// Written through a buffer.
 pub struct ReplayLog {
-    out: Box<dyn Write + Send>,
+    out: LogFile,
+}
+
+type Buffered = std::io::BufWriter<std::fs::File>;
+
+/// Not behind one `dyn Write`: closing a compressed file writes its last part, and an error there must be seen.
+enum LogFile {
+    Plain(Buffered),
+    Compressed(zstd::stream::write::Encoder<'static, Buffered>),
+}
+
+impl LogFile {
+    fn writer(&mut self) -> &mut dyn Write {
+        match self {
+            LogFile::Plain(w) => w,
+            LogFile::Compressed(w) => w,
+        }
+    }
 }
 
 impl ReplayLog {
@@ -740,13 +828,13 @@ impl ReplayLog {
             .with_context(|| format!("cannot create replay log {}", path.display()))?;
         let buffered =
             std::io::BufWriter::with_capacity(crate::constants::ENGINE_LOG_BUFFER_BYTES, file);
-        let out: Box<dyn Write + Send> = if path.extension().is_some_and(|e| e == "zst") {
-            Box::new(zstd::stream::write::Encoder::new(buffered, 1)?.auto_finish())
+        let out = if path.extension().is_some_and(|e| e == "zst") {
+            LogFile::Compressed(zstd::stream::write::Encoder::new(buffered, 1)?)
         } else {
-            Box::new(buffered)
+            LogFile::Plain(buffered)
         };
         let mut log = Self { out };
-        writeln!(log.out, "{LOG_HEADER}")?;
+        writeln!(log.out.writer(), "{LOG_HEADER}")?;
         Ok(log)
     }
 
@@ -758,7 +846,7 @@ impl ReplayLog {
             .unwrap_or("")
             .replace(['\t', '\n', '\r'], " ");
         writeln!(
-            self.out,
+            self.out.writer(),
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             o.engine,
             o.idx,
@@ -776,8 +864,12 @@ impl ReplayLog {
     }
 
     /// Flush and close (the compressed stream is finished).
-    pub fn finish(mut self) -> Result<()> {
-        self.out.flush()?;
+    pub fn finish(self) -> Result<()> {
+        let mut file = match self.out {
+            LogFile::Plain(w) => w,
+            LogFile::Compressed(w) => w.finish()?,
+        };
+        file.flush()?;
         Ok(())
     }
 }
@@ -853,13 +945,13 @@ mod tests {
             ..Default::default()
         };
         // Idle until 10 s, with more to come after it: the idle time was measured too.
-        let r = build_report(&[run(2)], &st, 0);
+        let r = build_report(&[run(2)], &st, 0, Ending::default());
         assert_eq!(r.overall.measured_ns, 10 * S);
         // Nothing more to come: there was nothing to measure after 4 s.
-        let r = build_report(&[run(1)], &st, 0);
+        let r = build_report(&[run(1)], &st, 0, Ending::default());
         assert_eq!(r.overall.measured_ns, 4 * S);
         // One engine goes on, so the window of both together goes on.
-        let r = build_report(&[run(1), run(2)], &st, 0);
+        let r = build_report(&[run(1), run(2)], &st, 0, Ending::default());
         assert_eq!(r.overall.measured_ns, 10 * S);
     }
 
@@ -875,7 +967,7 @@ mod tests {
             end_ns: 20,
             ..Default::default()
         };
-        let r = build_report(&[run], &settings(), 0);
+        let r = build_report(&[run], &settings(), 0, Ending::default());
         let d = &r.overall.start_delay;
         assert_eq!((d.write_data.count, d.write_data.max_ns), (2, Some(7)));
         assert_eq!((d.write.count, d.write.max_ns), (2, Some(10)));
@@ -903,7 +995,7 @@ mod tests {
         };
         let mut st = settings();
         st.backlog_sample_ns = S;
-        let r = build_report(&[run], &st, 0);
+        let r = build_report(&[run], &st, 0, Ending::default());
         let b = &r.overall.backlog;
         // 1 s: 100; 2 s: 150; 3 s: 100 (B ended); 4 s: 110; 5 s: 10 (A ended); 6 s: 10
         assert_eq!(b.largest_bytes, 150);
@@ -962,7 +1054,7 @@ mod tests {
         };
         let mut st = settings();
         st.warmup_ns = S; // load 1 started before the window
-        let r = build_report(&[run], &st, 0);
+        let r = build_report(&[run], &st, 0, Ending::default());
         let e = &r.overall;
         assert_eq!(e.loads.all.count, 2);
         assert_eq!(e.loads.all.p50_ns, Some(S / 4));
@@ -1017,6 +1109,7 @@ mod tests {
             &[one_load(1, (2 * S, 2 * S, 3 * S, Some(60 * S)))],
             &window(10 * S, 30 * S),
             0,
+            Ending::default(),
         );
         let e = &r.overall;
         assert_eq!(e.loads.all.count, 1);
@@ -1036,20 +1129,30 @@ mod tests {
     fn slip_grows_while_a_load_is_overdue() {
         // Recorded 10 s .. 11 s, started on time, not finished when the window ends at 30 s.
         let late = one_load(1, (10 * S, 10 * S, 11 * S, Some(50 * S)));
-        let r = build_report(std::slice::from_ref(&late), &window(0, 30 * S), 0);
+        let r = build_report(
+            std::slice::from_ref(&late),
+            &window(0, 30 * S),
+            0,
+            Ending::default(),
+        );
         assert_eq!(r.overall.slip.at_end_ns, Some(19 * S));
         // The window ends before the load is overdue: no slip yet.
-        let r = build_report(std::slice::from_ref(&late), &window(0, 10 * S + S / 2), 0);
+        let r = build_report(
+            std::slice::from_ref(&late),
+            &window(0, 10 * S + S / 2),
+            0,
+            Ending::default(),
+        );
         assert_eq!(r.overall.slip.at_end_ns, Some(0));
         // Never finished (an error or an interrupt): counted apart, and as late as it was.
         let mut cut = late;
         cut.loads[0].end_ns = None;
-        let r = build_report(&[cut], &window(0, 30 * S), 0);
+        let r = build_report(&[cut], &window(0, 30 * S), 0, Ending::default());
         assert_eq!(r.overall.loads.incomplete, 1);
         assert_eq!(r.overall.slip.at_end_ns, Some(19 * S));
         // Started 3 s late and then faster than recorded: 3 s at most, 2.5 s at the end.
         let fast = one_load(1, (13 * S, 10 * S, 11 * S, Some(13 * S + S / 2)));
-        let r = build_report(&[fast], &window(0, 30 * S), 0);
+        let r = build_report(&[fast], &window(0, 30 * S), 0, Ending::default());
         assert_eq!(r.overall.slip.largest_ns, Some(3 * S));
         assert_eq!(r.overall.slip.at_end_ns, Some(5 * S / 2));
     }
@@ -1058,7 +1161,7 @@ mod tests {
     fn one_engine_far_behind_is_named() {
         let well = |n| one_load(n, (S, S, 2 * S, Some(2 * S)));
         let runs = [well(1), one_load(2, (S, S, 2 * S, Some(9 * S))), well(3)];
-        let r = build_report(&runs, &window(0, 30 * S), 0);
+        let r = build_report(&runs, &window(0, 30 * S), 0, Ending::default());
         let of = |m: &str| r.worst.iter().find(|w| w.measure == m).unwrap();
         for m in ["load time max", "share loading", "schedule slip at the end"] {
             assert_eq!(of(m).engine, 2, "{m}");
@@ -1074,28 +1177,90 @@ mod tests {
             engine,
             ops: vec![
                 op(OpKind::Read, 0, 0, 10, 1),
-                op(OpKind::Read, 0, 5, 15, 1),
-                op(OpKind::Read, 0, 15, 20, 1), // starts as the one before ends
+                op(OpKind::Read, 5, 5, 15, 1),
+                op(OpKind::Read, 15, 15, 20, 1), // starts as the one before ends
                 op(OpKind::Write, 0, 0, 20, 1),
             ],
             end_ns: 20,
             ..Default::default()
         };
-        let r = build_report(&[reads(1), reads(2)], &settings(), 0);
-        assert_eq!(
-            r.engines[0].in_flight,
-            InFlight {
-                reads: 2,
-                writes: 1
-            }
+        let r = build_report(&[reads(1), reads(2)], &settings(), 0, Ending::default());
+        let of = |f: &InFlight| (f.reads, f.writes, f.reads_possible, f.writes_possible);
+        assert_eq!(of(&r.engines[0].in_flight), (2, 1, 2, 1));
+        assert_eq!(of(&r.overall.in_flight), (4, 2, 4, 2));
+    }
+
+    /// Four reads could run at once, but the client starts them one after the other. What was in flight alone would
+    /// not tell this from an engine that asks for one read at a time.
+    #[test]
+    fn a_client_that_cannot_keep_up_is_visible() {
+        let late = ENGINE_LATE_START_NS + 1;
+        let run = EngineRun {
+            engine: 1,
+            ops: (0..4)
+                .map(|i| op(OpKind::Read, 0, i * late, (i + 1) * late, 1))
+                .collect(),
+            end_ns: 4 * late,
+            ..Default::default()
+        };
+        let r = build_report(&[run], &settings(), 0, Ending::default());
+        let f = &r.overall.in_flight;
+        assert_eq!((f.reads, f.reads_possible), (1, 4));
+        // The first started at once, the other three more than 2 ms after they could.
+        let l = &r.overall.started_late;
+        assert_eq!((l.limit_ns, l.count, l.share), (2_000_000, 3, 0.75));
+        assert!(
+            render_text(&r).contains("started late:    3 operations (75.00%) more than 2.000 ms")
         );
-        assert_eq!(
-            r.overall.in_flight,
-            InFlight {
-                reads: 4,
-                writes: 2
-            }
-        );
+    }
+
+    /// Stopped after 6 s of a window of 60 s: the window ends there, and nobody can take it for a result.
+    #[test]
+    fn a_stopped_replay_is_not_a_valid_result() {
+        let mut run = one_load(1, (S, S, 2 * S, Some(3 * S)));
+        run.planned_ops = 9;
+        run.stopped_at_ns = Some(6 * S);
+        let ending = Ending {
+            error: Some("replay stopped: interrupted".into()),
+            direct_io: Some(DirectCounts {
+                direct_reads: 5,
+                ..Default::default()
+            }),
+        };
+        let r = build_report(&[run.clone()], &window(0, 60 * S), 0, ending);
+        assert!(!r.complete);
+        assert_eq!(r.overall.measured_ns, 6 * S);
+        assert_eq!(r.overall.share_loading, Some(2.0 / 6.0));
+        let text = render_text(&r);
+        assert!(text.starts_with("NOT A VALID RESULT: replay stopped: interrupted\n"));
+        assert!(text.contains("operations not started: 9 of 9\n"), "{text}");
+        let mut json = Vec::new();
+        write_json(&r, &mut json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["error"], "replay stopped: interrupted");
+        assert_eq!(json["direct_io"]["direct_reads"], 5);
+        // The same engine, not stopped: valid, and the whole window was measured.
+        run.stopped_at_ns = None;
+        let r = build_report(&[run], &window(0, 60 * S), 0, Ending::default());
+        assert!(r.complete && r.error.is_none());
+        assert_eq!(r.overall.measured_ns, 60 * S);
+        assert!(!render_text(&r).contains("NOT A VALID"));
+    }
+
+    /// A full disk: the error shows when the file is closed, also if the last part is still in a buffer then.
+    #[test]
+    fn closing_a_log_on_a_full_disk_is_an_error() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::Builder::new().tempdir_in(dir).unwrap();
+        for name in ["log.tsv", "log.tsv.zst"] {
+            let path = tmp.path().join(name);
+            std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+            let mut log = ReplayLog::create(&path).unwrap();
+            log.write(&op(OpKind::Read, 1, 2, 3, 4)).unwrap();
+            assert!(log.finish().is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -1110,7 +1275,7 @@ mod tests {
             planned_ops: 9,
             ..Default::default()
         };
-        let r = build_report(&[run], &window(10 * S, S), 0);
+        let r = build_report(&[run], &window(10 * S, S), 0, Ending::default());
         assert_eq!((r.overall.counts.failures, r.failures_total), (0, 1));
         let text = render_text(&r);
         assert!(text.contains("FAILED operations in the whole replay, warm-up included: 1"));
@@ -1139,7 +1304,7 @@ mod tests {
             end_ns: 3 * S,
             ..Default::default()
         };
-        let r = build_report(&[run], &settings(), 0);
+        let r = build_report(&[run], &settings(), 0, Ending::default());
         let c = &r.overall.counts;
         assert_eq!(
             (

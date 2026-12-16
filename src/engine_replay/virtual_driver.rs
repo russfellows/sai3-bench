@@ -201,6 +201,7 @@ pub fn run_virtual(
         }
     }
     run.finished = core.is_finished();
+    run.stopped_at_ns = (!run.finished).then_some(now);
     for (k, l) in plan.loads().iter().enumerate() {
         if let Some(start) = core.load_start(k as u32) {
             run.loads.push(LoadRecord {
