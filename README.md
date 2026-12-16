@@ -209,6 +209,8 @@ Capture I/O traces from production applications via s3dlio op-logs, then replay 
 
 See [docs/USAGE.md](docs/USAGE.md) for capture and replay examples including Python/Rust instrumentation, backpressure configuration, and URI remapping patterns.
 
+**Engine replay** (`replay --engines N`, `replay --simulate MODE`, `replay-prefill`) replays a trace as engines that load cached data before they compute: loads follow each other as the storage allows, with per-object order, a report and a replay log; see "Engine replay" in [docs/USAGE.md](docs/USAGE.md).
+
 ## 💾 Storage Efficiency Testing
 
 Validate vendor dedup/compression claims with controlled data patterns. `dedup_factor` and `compress_factor` both default to `1` (unique, incompressible) when omitted. Always use `fill: random` — `zero` triggers storage dedup/compression and produces unrealistic results.
