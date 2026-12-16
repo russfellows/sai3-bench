@@ -3490,13 +3490,21 @@ fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
         if let Some(ref uri) = target {
             validate_uri(uri)?;
         }
-        return sai3_bench::engine_replay::cli::run(
+        let done = sai3_bench::engine_replay::cli::run(
             op_log,
             target,
             continue_on_error,
             dry_run,
             &engine,
         );
+        // Storage that is too slow is an answer, so a script can tell it from a failure.
+        if let Err(e) = &done {
+            if e.is::<sai3_bench::engine_replay::CannotKeepUp>() {
+                eprintln!("Error: {e}");
+                std::process::exit(sai3_bench::constants::EXIT_CANNOT_KEEP_UP);
+            }
+        }
+        return done;
     }
     if let Some(option) = engine.stray_option() {
         bail!("{option} is an option of engine replay: add --engines N (or --simulate MODE)");

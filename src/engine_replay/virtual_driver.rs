@@ -7,8 +7,8 @@
 //! The store is a model that says how long each operation takes ([`SimMode`]).
 
 use super::core::{CoreConfig, EngineCore, EnginePlan, StartOp};
-use super::trace::OpKind;
-use super::{EngineRun, LoadRecord, OpRecord, UnstartedWrite};
+use super::trace::{OpKind, Trace};
+use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch, UnstartedWrite};
 use anyhow::{anyhow, bail, Result};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -115,6 +115,66 @@ pub fn run_virtual(
     plan: Arc<EnginePlan>,
     model: &mut dyn SimModel,
 ) -> Result<EngineRun> {
+    run_virtual_until(engine, plan, model, None)
+}
+
+/// What `run_stretch` found.
+pub struct StretchOutcome {
+    pub runs: Vec<EngineRun>,
+    pub cannot_keep_up: Option<CannotKeepUp>,
+}
+
+/// Run engines that measure a stretch of the recording: each goes on until all have finished theirs.
+///
+/// The engines do not affect each other on a simulated store, so this runs each one alone to find when the last one has
+/// finished, and then all of them again up to that moment. `configs` have the stretch set and no stop.
+pub fn run_stretch(
+    trace: &Arc<Trace>,
+    configs: &[(u32, CoreConfig)],
+    stretch: &Stretch,
+    mode: SimMode,
+) -> Result<StretchOutcome> {
+    let plan = |cfg: CoreConfig| EnginePlan::build(Arc::clone(trace), cfg).map(Arc::new);
+    let mut last_end = 0;
+    let mut too_slow: Option<(i64, u32)> = None;
+    for (engine, cfg) in configs {
+        let limit = stretch.limit_ns(cfg.delay);
+        let mut alone = *cfg;
+        alone.stop_issuing_at = Some(limit);
+        let run = run_virtual(*engine, plan(alone)?, &mut mode.clone())?;
+        match run.stretch_end_ns.filter(|t| *t <= limit) {
+            Some(end) => last_end = last_end.max(end),
+            None => too_slow = Some(too_slow.map_or((limit, *engine), |t| t.min((limit, *engine)))),
+        }
+    }
+    let mut runs = Vec::new();
+    for (engine, cfg) in configs {
+        let (stop, give_up) = match too_slow {
+            Some((at, _)) => (None, Some(at)),
+            None => (Some(last_end), None),
+        };
+        let mut cfg = *cfg;
+        cfg.stop_issuing_at = stop;
+        runs.push(run_virtual_until(
+            *engine,
+            plan(cfg)?,
+            &mut mode.clone(),
+            give_up,
+        )?);
+    }
+    Ok(StretchOutcome {
+        runs,
+        cannot_keep_up: too_slow.map(|(_, engine)| CannotKeepUp::new(engine, stretch)),
+    })
+}
+
+fn run_virtual_until(
+    engine: u32,
+    plan: Arc<EnginePlan>,
+    model: &mut dyn SimModel,
+    give_up_at: Option<i64>,
+) -> Result<EngineRun> {
+    let mut given_up = false;
     let cfg: CoreConfig = plan.cfg;
     let mut core = EngineCore::new(Arc::clone(&plan));
     // (time, sequence, operation): the sequence keeps equal times in start order
@@ -137,6 +197,10 @@ pub fn run_virtual(
         let next = match (completions.peek().map(|Reverse(c)| c.0), core.next_wake()) {
             (Some(c), Some(w)) => Some(c.min(w)),
             (c, w) => c.or(w),
+        };
+        let next = match give_up_at {
+            Some(at) if !given_up => Some(next.map_or(at, |n| n.min(at))),
+            _ => next,
         };
         let t = if first {
             first = false;
@@ -165,6 +229,10 @@ pub fn run_virtual(
             run.end_ns = run.end_ns.max(ct);
             run.ops.push(rec);
         }
+        if give_up_at.is_some_and(|at| now >= at) && !given_up {
+            given_up = true;
+            core.give_up();
+        }
         starts.clear();
         core.advance(now, &mut starts);
         for s in &starts {
@@ -185,6 +253,7 @@ pub fn run_virtual(
                     idx: row.idx,
                     kind: row.kind,
                     load: row.load,
+                    recorded_ns: plan.belongs_to(s.op),
                     due_ns: s.due,
                     ready_ns: s.ready.max(0),
                     could_start_ns: s.could_start.max(0),
@@ -200,7 +269,9 @@ pub fn run_virtual(
             break;
         }
     }
-    run.finished = core.is_finished();
+    run.finished = core.is_finished() && !given_up;
+    run.stretch_begin_ns = core.stretch_begin().filter(|t| *t <= now);
+    run.stretch_end_ns = core.stretch_end().filter(|t| *t <= now);
     run.stopped_at_ns = (!run.finished).then_some(now);
     for (k, l) in plan.loads().iter().enumerate() {
         if let Some(start) = core.load_start(k as u32) {

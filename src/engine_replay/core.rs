@@ -37,6 +37,10 @@
 //! *Recorded timing.* Every operation is due at its recorded time relative to the starting point.
 //! Slots and object order still apply.
 //!
+//! *A stretch of the recording* ([`CoreConfig::stretch`]) is the part between two recorded times. The engine is at a
+//! recorded time when a write recorded then would be due (see above) and every load recorded before it has ended.
+//! [`EngineCore::stretch_begin`] and [`EngineCore::stretch_end`] give these moments.
+//!
 //! *Object order.* See [`crate::object_order`]: a read waits for the last earlier write or delete
 //! of its object, a write or delete waits for all earlier operations on it, failures count as
 //! finished.
@@ -80,6 +84,20 @@ pub struct CoreConfig {
     pub delay: i64,
     /// Operations are not started at or after this time (ns since the engine started)
     pub stop_issuing_at: Option<i64>,
+    /// A part of the recording to find the actual begin and end of: from and to, ns of recorded time after the
+    /// starting point
+    pub stretch: Option<(i64, i64)>,
+}
+
+/// What must have happened before the engine is at a recorded time.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    /// The latest load boundary at or before it, as in `op_tie`, or NO_TIE
+    tie: u32,
+    /// Recorded time since that boundary (since the start of the replay without one)
+    off: i64,
+    /// Number of loads recorded before it; all must have ended
+    loads: u32,
 }
 
 /// A load of the plan.
@@ -125,6 +143,8 @@ pub struct EnginePlan {
     dep_to: Vec<u32>,
     /// Number of operations each operation waits for
     dep_count: Vec<u32>,
+    /// Begin and end of `cfg.stretch`
+    marks: Vec<Mark>,
     /// Loads that began before the starting point and are left out
     pub excluded_loads: usize,
 }
@@ -193,9 +213,9 @@ impl EnginePlan {
         let mut op_off = vec![0i64; n];
         let nb = loads.len() * 2;
         let mut tied_count = vec![0u32; nb + 1];
+        // (recorded time, load, 0 start | 1 end)
+        let mut boundaries: Vec<(i64, u32, u32)> = Vec::with_capacity(nb);
         if cfg.timing == Timing::Paced {
-            // (recorded time, load, 0 start | 1 end)
-            let mut boundaries: Vec<(i64, u32, u32)> = Vec::with_capacity(nb);
             for (k, l) in loads.iter().enumerate() {
                 boundaries.push((l.rec_start, k as u32, 0));
                 boundaries.push((l.rec_end, k as u32, 1));
@@ -222,6 +242,25 @@ impl EnginePlan {
                 op_off[p] = rows[ops[p] as usize].start - s;
             }
         }
+        let marks = cfg.stretch.map_or(Vec::new(), |(from, to)| {
+            [from, to]
+                .iter()
+                .map(|t| {
+                    let t = t + cfg.delay;
+                    let at = boundaries.partition_point(|b| b.0 <= t);
+                    let (tie, off) = match at.checked_sub(1).map(|i| boundaries[i]) {
+                        Some((bt, k, which)) => (2 * k + which, t - bt),
+                        None => (NO_TIE, t),
+                    };
+                    Mark {
+                        tie,
+                        off,
+                        loads: loads.partition_point(|l| l.rec_start < t) as u32,
+                    }
+                })
+                .collect()
+        });
+
         let mut tied_off = vec![0u32; nb + 1];
         for b in 0..nb {
             tied_off[b + 1] = tied_off[b] + tied_count[b];
@@ -277,6 +316,7 @@ impl EnginePlan {
             dep_off,
             dep_to,
             dep_count,
+            marks,
         })
     }
 
@@ -306,6 +346,16 @@ impl EnginePlan {
         self.relative(self.row(p).start)
     }
 
+    /// The recorded time operation `p` belongs to, ns since the starting point: the start of its load for a read of a
+    /// load, else its own.
+    pub fn belongs_to(&self, p: u32) -> i64 {
+        let t = match self.load_of(p) {
+            Some(k) => self.loads[k as usize].rec_start,
+            None => self.rec_start(p),
+        };
+        t - self.cfg.delay
+    }
+
     /// A trace time as the time since the start of the replay at which it is due if nothing is slower or faster
     /// than recorded.
     pub fn relative(&self, trace_ns: i64) -> i64 {
@@ -324,6 +374,8 @@ enum EventKind {
     LoadStart(u32),
     /// This operation (position) becomes due
     OpDue(u32),
+    /// The begin or end of the stretch: nothing to do, but the driver wants to be there
+    Mark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -372,6 +424,12 @@ pub struct EngineCore {
     running: usize,
     done: usize,
     stopped: bool,
+    stop_at: Option<i64>,
+    given_up: bool,
+    /// Actual times of `plan.marks`
+    mark_at: Vec<i64>,
+    /// So many loads, from the first on, have all ended
+    loads_ended: usize,
 }
 
 impl EngineCore {
@@ -399,6 +457,10 @@ impl EngineCore {
             running: 0,
             done: 0,
             stopped: false,
+            stop_at: plan.cfg.stop_issuing_at,
+            given_up: false,
+            mark_at: vec![NO_TIME; plan.marks.len()],
+            loads_ended: 0,
             plan,
         };
         match core.plan.cfg.timing {
@@ -422,7 +484,53 @@ impl EngineCore {
                 core.schedule_loads();
             }
         }
+        core.find_marks();
         core
+    }
+
+    /// Stop at `time`: what is due from then on does not start.
+    pub fn stop_at(&mut self, time: i64) {
+        self.stop_at = Some(self.stop_at.map_or(time, |t| t.min(time)));
+    }
+
+    /// Start nothing more, not even what is due already.
+    pub fn give_up(&mut self) {
+        self.given_up = true;
+    }
+
+    /// When the engine was, or will be, at the begin of `cfg.stretch`, as soon as that is known.
+    pub fn stretch_begin(&self) -> Option<i64> {
+        self.mark_at.first().copied().filter(|t| *t != NO_TIME)
+    }
+
+    /// The same for its end: every load recorded in the stretch has ended, and the recorded time has passed.
+    pub fn stretch_end(&self) -> Option<i64> {
+        self.mark_at.get(1).copied().filter(|t| *t != NO_TIME)
+    }
+
+    fn find_marks(&mut self) {
+        while self.loads_ended < self.load_left.len() && self.load_left[self.loads_ended] == 0 {
+            self.loads_ended += 1;
+        }
+        for i in 0..self.mark_at.len() {
+            let m = self.plan.marks[i];
+            if self.mark_at[i] != NO_TIME || self.loads_ended < m.loads as usize {
+                continue;
+            }
+            let boundary = if m.tie == NO_TIE {
+                0
+            } else if m.tie.is_multiple_of(2) {
+                self.load_start[(m.tie / 2) as usize]
+            } else {
+                self.load_end[(m.tie / 2) as usize]
+            };
+            if boundary == NO_TIME {
+                continue;
+            }
+            let last = self.load_end[..m.loads as usize].iter().copied().max();
+            self.mark_at[i] = (boundary + m.off).max(last.unwrap_or(NO_TIME));
+            self.push(self.mark_at[i], EventKind::Mark);
+        }
     }
 
     pub fn plan(&self) -> &Arc<EnginePlan> {
@@ -522,23 +630,23 @@ impl EngineCore {
                     self.release_tied(2 * k + 1, end);
                     self.schedule_loads();
                 }
+                self.find_marks();
             }
         }
     }
 
     /// Append to `out` the operations to start now, at time `now`.
     pub fn advance(&mut self, now: i64, out: &mut Vec<StartOp>) {
-        if let Some(stop) = self.plan.cfg.stop_issuing_at {
+        if self.given_up {
+            return;
+        }
+        if let Some(stop) = self.stop_at {
             if now >= stop {
                 self.stopped = true;
             }
         }
         let limit = if self.stopped {
-            self.plan
-                .cfg
-                .stop_issuing_at
-                .unwrap_or(i64::MAX)
-                .saturating_sub(1)
+            self.stop_at.unwrap_or(i64::MAX).saturating_sub(1)
         } else {
             now
         };
@@ -555,6 +663,7 @@ impl EngineCore {
                     }
                 }
                 EventKind::OpDue(p) => self.make_due(p, ev.time),
+                EventKind::Mark => {}
             }
         }
         // Whatever was due before the stop still runs. Cutting off a load that is under way would
@@ -594,11 +703,11 @@ impl EngineCore {
     /// The time at which the core wants `advance` called next (an operation or load becomes due,
     /// or the stop is reached). `None` when only completions can change anything.
     pub fn next_wake(&self) -> Option<i64> {
-        if self.stopped {
+        if self.stopped || self.given_up {
             return None;
         }
         let ev = self.events.peek().map(|Reverse(e)| e.time);
-        match (ev, self.plan.cfg.stop_issuing_at) {
+        match (ev, self.stop_at) {
             (Some(e), Some(s)) => Some(e.min(s)),
             (Some(e), None) => Some(e),
             (None, Some(s)) => Some(s),
@@ -609,7 +718,7 @@ impl EngineCore {
     /// Nothing is running and nothing will ever start: all operations are done, or the stop was
     /// reached and what was due before it is done. Ask after `advance`, which starts what can start.
     pub fn is_finished(&self) -> bool {
-        self.running == 0 && (self.stopped || self.done == self.plan.total_ops())
+        self.running == 0 && (self.stopped || self.given_up || self.done == self.plan.total_ops())
     }
 
     /// Nothing is running, nothing is scheduled and operations are left: the rules cannot
@@ -621,7 +730,7 @@ impl EngineCore {
             && self.startable_reads.is_empty()
             && self.startable_writes.is_empty()
             && self.startable_deletes.is_empty()
-            && self.plan.cfg.stop_issuing_at.is_none_or(|_| self.stopped)
+            && self.stop_at.is_none_or(|_| self.stopped)
     }
 
     /// Operations running now.

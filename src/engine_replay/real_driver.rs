@@ -13,12 +13,12 @@ use super::folder::{read_folder, FolderEntry};
 use super::report::ReplayLog;
 use super::store::EngineStore;
 use super::trace::{objects_present_at, OpKind, Trace};
-use super::{EngineRun, LoadRecord, OpRecord, UnstartedWrite};
+use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch, UnstartedWrite};
 use crate::constants::{ENGINE_SPARE_BLOCKING_THREADS, ENGINE_WRITE_PREP_AHEAD};
 use crate::precise_timer::PreciseTimer;
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -43,6 +43,8 @@ pub struct RealParams {
     pub writes: usize,
     /// Nothing becomes due from this time after the start on (warm-up plus duration)
     pub stop_issuing_at: Option<Duration>,
+    /// Measure this stretch of the recording: every engine goes on until all have finished theirs
+    pub stretch: Option<Stretch>,
     /// Target URI; engine `n` uses `<target>/engine-NNNN/`
     pub target: String,
     pub continue_on_error: bool,
@@ -72,6 +74,8 @@ pub struct RealOutcome {
     pub error: Option<String>,
     /// Why the replay log is not complete, if it is not. The replay itself went on.
     pub log_error: Option<String>,
+    /// The storage was too slow for the stretch of the recording
+    pub cannot_keep_up: Option<CannotKeepUp>,
 }
 
 /// URI of the folder of engine `number`.
@@ -226,7 +230,42 @@ struct Done {
     record: OpRecord,
 }
 
+/// Why all engines stop together.
+#[derive(Clone, Copy, PartialEq)]
+enum AllStop {
+    No,
+    /// Every engine has finished its stretch, the last one at this time: what is due from then on does not start
+    Finished(i64),
+    /// One engine was too slow: nothing more starts
+    GiveUp,
+}
+
+/// The engines that have not finished their stretch yet, and the word to stop for all.
+struct Together {
+    stretch: Stretch,
+    left: AtomicUsize,
+    stop: watch::Sender<AllStop>,
+    too_slow: Mutex<Option<CannotKeepUp>>,
+}
+
+impl Together {
+    /// One engine has come to the end of its stretch at `now`.
+    fn finished(&self, now: i64) {
+        if self.left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.stop.send_replace(AllStop::Finished(now));
+        }
+    }
+
+    fn too_slow(&self, engine: u32) {
+        let mut first = self.too_slow.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert_with(|| CannotKeepUp::new(engine, &self.stretch));
+        self.stop.send_replace(AllStop::GiveUp);
+    }
+}
+
 struct Shared {
+    /// Only with a stretch
+    together: Option<Together>,
     store: Arc<dyn EngineStore>,
     read_pool: BufferPool,
     prep: Arc<WritePrep>,
@@ -266,6 +305,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
             start_point: e.start_point_ns,
             delay: e.delay_ns,
             stop_issuing_at: params.stop_issuing_at.map(|d| d.as_nanos() as i64),
+            stretch: params.stretch.map(|s| s.range()),
         };
         plans.push((
             *e,
@@ -299,6 +339,12 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         })?;
 
     let shared = Arc::new(Shared {
+        together: params.stretch.map(|stretch| Together {
+            stretch,
+            left: AtomicUsize::new(plans.len()),
+            stop: watch::channel(AllStop::No).0,
+            too_slow: Mutex::new(None),
+        }),
         store,
         read_pool,
         prep,
@@ -343,6 +389,10 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let cannot_keep_up = shared.together.as_ref().and_then(|t| {
+        let first = t.too_slow.lock().unwrap_or_else(|e| e.into_inner());
+        first.clone()
+    });
     // Close the collector's channel and collect the records.
     if let Some(w) = watcher {
         w.abort();
@@ -361,6 +411,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     Ok(RealOutcome {
         runs,
         error,
+        cannot_keep_up,
         log_error: log_error.map(|e| format!("the replay log could not be written: {e:#}")),
     })
 }
@@ -390,6 +441,12 @@ async fn engine_task(
         ..Default::default()
     };
     let mut stuck = false;
+    // With a stretch: this engine has finished its own, and what the engines do together
+    let together = shared.together.as_ref();
+    let limit = together.map(|t| t.stretch.limit_ns(setup.delay_ns));
+    let mut stretch_done = false;
+    let mut given_up = false;
+    let mut all_stop = together.map(|t| t.stop.subscribe());
 
     'outer: loop {
         // Keep the data of the next writes being prepared.
@@ -398,6 +455,24 @@ async fn engine_task(
             break;
         }
         let now = shared.now_ns();
+        if let (Some(t), Some(limit), false) = (together, limit, stretch_done) {
+            match core.stretch_end() {
+                Some(end) if end <= now && end <= limit => {
+                    stretch_done = true;
+                    t.finished(now);
+                }
+                _ if now >= limit && !given_up => t.too_slow(setup.number),
+                _ => {}
+            }
+        }
+        match all_stop.as_mut().map(|s| *s.borrow_and_update()) {
+            Some(AllStop::Finished(at)) => core.stop_at(at),
+            Some(AllStop::GiveUp) => {
+                given_up = true;
+                core.give_up();
+            }
+            _ => {}
+        }
         starts.clear();
         core.advance(now, &mut starts);
         for s in &starts {
@@ -409,8 +484,10 @@ async fn engine_task(
             let dtx = dtx.clone();
             let start_op = *s;
             let engine = setup.number;
+            let recorded_ns = plan.belongs_to(s.op);
             tasks.spawn(async move {
-                let record = run_one(&shared, engine, start_op, row, uri, prep).await;
+                let mut record = run_one(&shared, engine, start_op, row, uri, prep).await;
+                record.recorded_ns = recorded_ns;
                 let _ = dtx.send(Done {
                     op: start_op.op,
                     record,
@@ -425,7 +502,22 @@ async fn engine_task(
             break;
         }
         // Wait for a completion or the next wake-up.
-        let wake = core.next_wake();
+        let wake = match (
+            core.next_wake(),
+            limit.filter(|_| !stretch_done && !given_up),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let told = async {
+            match all_stop.as_mut() {
+                // The sender lives as long as the engines do.
+                Some(s) => {
+                    let _ = s.changed().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         let sleep = async {
             match wake {
                 Some(t) => {
@@ -465,7 +557,14 @@ async fn engine_task(
                     shared.fail(format!("engine {:04}: an operation crashed: {e}", setup.number));
                 }
             }
+            _ = told => {}
             _ = sleep => {}
+        }
+    }
+    // The trace ended together with the stretch, or a little before the time of its end had come.
+    if let (Some(t), false, false) = (together, stretch_done, given_up) {
+        if core.is_finished() && core.stretch_end().is_some() {
+            t.finished(shared.now_ns().max(core.stretch_end().unwrap_or(0)));
         }
     }
     let left_at = shared.now_ns();
@@ -491,7 +590,9 @@ async fn engine_task(
             plan.total_ops()
         ));
     }
-    run.finished = core.is_finished() && !shared.abort.load(Ordering::SeqCst);
+    run.finished = core.is_finished() && !given_up && !shared.abort.load(Ordering::SeqCst);
+    run.stretch_begin_ns = core.stretch_begin().filter(|t| *t <= left_at);
+    run.stretch_end_ns = core.stretch_end().filter(|t| *t <= left_at || run.finished);
     run.stopped_at_ns = (!run.finished).then_some(left_at);
     for (k, l) in plan.loads().iter().enumerate() {
         if let Some(start) = core.load_start(k as u32) {
@@ -568,6 +669,7 @@ async fn run_one(
         idx: row.idx,
         kind: row.kind,
         load: row.load,
+        recorded_ns: 0, // the caller knows it
         due_ns: s.due,
         ready_ns: s.ready.max(0),
         could_start_ns: s.could_start.max(0),
@@ -602,6 +704,7 @@ mod tests {
             start_point: 0,
             delay: 0,
             stop_issuing_at: None,
+            stretch: None,
         };
         let plan = EnginePlan::build(Arc::new(trace), cfg).unwrap();
         let prep = WritePrep::for_memory(&Memory::new(1, 1, n as usize, 0, 100));

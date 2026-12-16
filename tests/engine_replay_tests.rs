@@ -12,6 +12,7 @@ use sai3_bench::engine_replay::store::{EngineStore, MemoryStore, S3dlioStore};
 use sai3_bench::engine_replay::trace::{
     load_trace, objects_present_at, OpKind, Trace, TraceOptions,
 };
+use sai3_bench::engine_replay::Stretch;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +78,7 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         reads: 4,
         writes: 4,
         stop_issuing_at: None,
+        stretch: None,
         target: target.to_string(),
         continue_on_error: false,
         log: None,
@@ -1054,5 +1056,151 @@ fn a_full_log_disk_does_not_lose_the_result() {
         let done = ["reads", "writes", "deletes"].map(|k| c[k].as_u64().unwrap());
         assert_eq!(done.iter().sum::<u64>(), n, "{log}");
         assert_eq!(json["complete"], false);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A stretch of the recording, on the real clock
+// ---------------------------------------------------------------------------------------
+
+/// Two engines on a store that takes 25 ms for what was recorded as 1 ms. Each plays the same recorded loads, and the first one
+/// goes on until the second, which is later, has finished.
+#[test]
+fn a_recorded_stretch_on_the_real_clock() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let t = trace(&path);
+    let mut store = MemoryStore::new();
+    store.delay = Duration::from_millis(25);
+    let engines = [0, 300].map(|d| EngineSetup {
+        number: 1 + (d > 0) as u32,
+        start_point_ns: 0,
+        delay_ns: d * MS,
+    });
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    // Loads 6 to 15 are recorded from 60 ms to 160 ms.
+    let stretch = Stretch {
+        warmup_ns: 55 * MS,
+        length_ns: 100 * MS,
+        max_slowdown: 20.0,
+    };
+    p.stretch = Some(stretch);
+    let out = runtime().block_on(run_real(p, Arc::new(store))).unwrap();
+    assert_eq!((out.error, out.cannot_keep_up), (None, None));
+    let last = out
+        .runs
+        .iter()
+        .map(|r| r.stretch_end_ns.unwrap())
+        .max()
+        .unwrap();
+    for r in &out.runs {
+        assert!(r.finished);
+        let (from, to) = stretch.range();
+        let measured: Vec<_> = r
+            .loads
+            .iter()
+            .filter(|l| (from..to).contains(&(l.recorded_start_ns - r.delay_ns)))
+            .collect();
+        assert_eq!(measured.len(), 10);
+        assert!(measured.iter().all(|l| l.end_ns.is_some()));
+        let length = r.stretch_end_ns.unwrap() - r.stretch_begin_ns.unwrap();
+        assert!(length > 10 * 25 * MS, "ten loads of 25 ms: {length}");
+        // Nothing starts long after the last engine has finished.
+        assert!(r.ops.iter().all(|o| o.due_ns <= last + 5 * MS));
+    }
+    assert!(
+        out.runs[0].loads.len() > out.runs[1].loads.len(),
+        "the first one went on"
+    );
+}
+
+#[test]
+fn a_store_that_is_too_slow_for_the_stretch_stops_soon() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let t = trace(&path);
+    let mut store = MemoryStore::new();
+    store.delay = Duration::from_millis(400);
+    let engines = [1, 2].map(|number| EngineSetup {
+        number,
+        start_point_ns: 0,
+        delay_ns: 0,
+    });
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.stretch = Some(Stretch {
+        warmup_ns: 0,
+        length_ns: 200 * MS,
+        max_slowdown: 3.0,
+    });
+    let t0 = std::time::Instant::now();
+    let out = runtime().block_on(run_real(p, Arc::new(store))).unwrap();
+    assert!(out.cannot_keep_up.is_some() && out.error.is_none());
+    // 600 ms, and what was in flight then.
+    assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert!(out
+        .runs
+        .iter()
+        .all(|r| !r.finished && r.stretch_end_ns.is_none()));
+    assert!(out
+        .runs
+        .iter()
+        .flat_map(|r| &r.ops)
+        .all(|o| o.start_ns < 700 * MS));
+}
+
+#[test]
+fn the_command_measures_a_recorded_stretch_and_has_an_exit_status_for_too_slow() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let report = dir.path().join("r.json");
+    let status = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+            .args(["replay", "--op-log", path.to_str().unwrap()])
+            .args(["--report", report.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code().unwrap(), text)
+    };
+    let stretch = ["--warmup", "55ms", "--recorded-duration", "100ms"];
+    let (code, text) = status(&[&["--simulate", "fixed:2"], &stretch[..]].concat());
+    assert_eq!(code, 0, "{text}");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let e = &json["engines"][0];
+    assert_eq!(e["recorded_length_ns"], 100 * MS);
+    assert_eq!(e["measured_loads"].as_array().unwrap().len(), 10);
+    assert_eq!(e["measured_loads"][0]["reads"], 2);
+    assert_eq!(e["load_time_sum_ns"], 10 * 2 * MS);
+    assert_eq!(json["stretch"]["full_load"], true);
+
+    let (code, text) = status(&[&["--simulate", "fixed:100"], &stretch[..]].concat());
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("CANNOT KEEP UP"), "{text}");
+    let more = ["--simulate", "fixed:100", "--max-slowdown", "50"];
+    let (code, text) = status(&[&more, &stretch[..]].concat());
+    assert_eq!(code, 0, "{text}");
+
+    // Refused: a fixed time as well, a limit without a stretch, more than the trace has.
+    let s = ["--simulate", "recorded"];
+    for (args, says) in [
+        (
+            vec!["--duration", "1s", "--recorded-duration", "100ms"],
+            "exclude each other",
+        ),
+        (vec!["--max-slowdown", "2"], "needs --recorded-duration"),
+        (
+            vec!["--recorded-duration", "100ms", "--max-slowdown", "0.5"],
+            "1 or more",
+        ),
+        (vec!["--recorded-duration", "10m"], "but the trace ends"),
+    ] {
+        let (code, text) = status(&[&s[..], &args[..]].concat());
+        assert!(code == 1 && text.contains(says), "{args:?}: {text}");
     }
 }

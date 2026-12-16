@@ -314,6 +314,31 @@ end, so a load that is under way then is measured whole; nothing that is due lat
 On storage that has fallen behind, the writes that are still waiting then are written before the command ends. The report covers the window
 `[warmup, warmup + duration)`: operations that start in it, and loads of which any part is in it. The starting points are printed in the report.
 
+### A fixed stretch of the recording
+
+With `--duration` every engine is measured for the same time. On slow storage an engine then gets through less of the recording, and so has an
+easier test. `--recorded-duration D` measures the same work instead: for each engine, what was recorded in the `D` after its warm-up,
+however long that takes. `--warmup` is recorded time too. The two options exclude each other.
+
+```bash
+sai3-bench replay --op-log trace.tsv.zst --target direct:///data/replay --engines 8 --start-from 40m --start-to 75m \
+    --warmup 5m --recorded-duration 30m --report report.json
+```
+
+- **What belongs to the stretch** is decided by recorded time alone: a load, with all its reads, by its recorded start, and a write or delete by its own.
+  So no load can fall out of the report because it was slow.
+- **The time of an engine's stretch** begins when all loads recorded before it have ended and its first recorded moment has come (as for a write
+  recorded then), and ends in the same way. Share loading, slip, write backlog and the most operations in flight are over this
+  time. For all engines together the last two are from the first begin to the last end.
+- **An engine that has finished goes on**, unmeasured, until all have finished, so that the load on the storage does not drop. If one comes to the end of
+  the trace before that, the report starts with `NOT A FULL LOAD` and says when the first one did.
+- **Too slow:** if an engine needs more than `--max-slowdown` (3) times the recorded time, warm-up included and counted from the start of its own
+  clock, everything stops, the report says `CANNOT KEEP UP`, and the exit status is 3.
+- Every engine must have enough recording after its starting point; otherwise the command refuses to start.
+
+The report gives for each engine, and added up: the recorded and the actual length, and the sum of the measured load times. In JSON also every measured load with
+its number of reads and its time.
+
 ### Storage and buffers
 
 Reads go into a reusable pool of page-aligned buffers through `ObjectStore::get_into` (the buffer is exactly the

@@ -27,7 +27,9 @@ All notable changes to sai3-bench are documented in this file.
   data is generated ahead by background threads and handed to `put()` without a copy. What is due before the
   end of `--duration` runs to its end, so the slowest loads are not missing from the report. Every read that can be
   in flight has its own thread, because reads of local stores block theirs. On `direct://` targets the run fails if any
-  operation was not direct I/O. The exit status is 0 only if everything was done and nothing failed. The report has exact percentiles. See
+  operation was not direct I/O. The exit status is 0 only if everything was done and nothing failed.
+  `--recorded-duration` measures the same stretch of the recording for every engine, however long it takes, and
+  `--max-slowdown` ends a replay on storage that cannot keep up (exit status 3). The report has exact percentiles. See
   "Engine replay" in docs/USAGE.md.
 - **`replay --object-order`**: a read waits for the last earlier write or delete of the same object, a
   write or delete waits for all earlier operations on it (reads overlap, a failed operation counts as

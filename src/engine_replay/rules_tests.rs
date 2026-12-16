@@ -5,9 +5,13 @@
 //! simple implementation of the same rules, written in this file only.
 
 use super::core::{CoreConfig, EnginePlan, Timing};
+use super::report::{build_report, render_text, Ending, Report, ReportSettings};
 use super::trace::test_support::trace_of;
 use super::trace::{OpKind, Trace};
-use super::virtual_driver::{run_virtual, SimContext, SimMode, SimModel, SimOutcome};
+use super::virtual_driver::{
+    run_stretch, run_virtual, SimContext, SimMode, SimModel, SimOutcome, StretchOutcome,
+};
+use super::Stretch;
 use super::{EngineRun, OpRecord};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +28,7 @@ fn cfg(reads: usize, writes: usize, timing: Timing) -> CoreConfig {
         start_point: 0,
         delay: 0,
         stop_issuing_at: None,
+        stretch: None,
     }
 }
 
@@ -434,6 +439,198 @@ fn what_is_due_before_the_stop_runs_to_its_end_and_nothing_after_it_starts() {
 }
 
 // ---------------------------------------------------------------------------------------
+// A stretch of the recording
+// ---------------------------------------------------------------------------------------
+
+/// Four loads of one read, at 10, 100, 200 and 300 ms, each recorded as 10 ms long, a write at 130 ms, and one at 400 ms.
+fn stretch_trace() -> Arc<Trace> {
+    Arc::new(trace_of(&[
+        ("PUT", 0, "z", 0, ms(1), 1), // times count from the first row
+        ("GET", 1, "a", ms(10), ms(20), 1),
+        ("GET", 2, "a", ms(100), ms(110), 1),
+        ("PUT", 2, "w", ms(130), ms(131), 1),
+        ("GET", 3, "a", ms(200), ms(210), 1),
+        ("GET", 4, "a", ms(300), ms(310), 1),
+        ("PUT", 4, "x", ms(400), ms(401), 1),
+    ]))
+}
+
+fn stretch(from: i64, length: i64, max_slowdown: f64) -> Stretch {
+    Stretch {
+        warmup_ns: ms(from),
+        length_ns: ms(length),
+        max_slowdown,
+    }
+}
+
+fn measure(s: Stretch, delays: &[i64], mode: SimMode) -> StretchOutcome {
+    let configs: Vec<(u32, CoreConfig)> = delays
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let c = CoreConfig {
+                delay: ms(*d),
+                stretch: Some(s.range()),
+                ..cfg(4, 4, Timing::Paced)
+            };
+            (i as u32 + 1, c)
+        })
+        .collect();
+    run_stretch(&stretch_trace(), &configs, &s, mode).unwrap()
+}
+
+fn report_of(s: Stretch, out: &StretchOutcome) -> Report {
+    let settings = ReportSettings {
+        warmup_ns: s.warmup_ns,
+        duration_ns: None,
+        large_load_reads: 100,
+        slow_load_secs: vec![0.5],
+        backlog_sample_ns: 0,
+        stretch: Some(s),
+    };
+    let ending = Ending {
+        cannot_keep_up: out.cannot_keep_up.clone(),
+        ..Ending::default()
+    };
+    build_report(&out.runs, &settings, 0, ending)
+}
+
+/// Every operation takes 40 ms. Load 1: 10 .. 50. Recorded 50 ms is 30 ms after its recorded end: 80. Load 2: 80 ms after the
+/// end of load 1: 130 .. 170. Load 3: 90 ms later: 260 .. 300. Recorded 250 ms is 40 ms after its end: 340.
+#[test]
+fn a_stretch_is_what_was_recorded_in_it_however_long_it_takes() {
+    let s = stretch(50, 200, 3.0);
+    let out = measure(s, &[0], SimMode::FixedMs(40.0));
+    assert!(out.cannot_keep_up.is_none());
+    let run = &out.runs[0];
+    assert_eq!(run.stretch_begin_ns, Some(ms(80)));
+    assert_eq!(run.stretch_end_ns, Some(ms(340)));
+    assert!(run.finished);
+    assert_eq!(
+        run.loads.len(),
+        3,
+        "load 4 would start at 390 ms, after all have finished"
+    );
+    let r = report_of(s, &out);
+    let e = &r.engines[0];
+    assert_eq!(e.recorded_length_ns, Some(ms(200)));
+    assert_eq!(e.actual_length_ns, ms(260));
+    let loads: Vec<_> = e
+        .measured_loads
+        .iter()
+        .map(|l| (l.load, l.reads, l.time_ns))
+        .collect();
+    assert_eq!(loads, vec![(2, 1, Some(ms(40))), (3, 1, Some(ms(40)))]);
+    assert_eq!(e.load_time_sum_ns, ms(80));
+    assert_eq!(e.share_loading, Some(80.0 / 260.0));
+    assert_eq!((e.counts.reads, e.counts.writes), (2, 1));
+    assert_eq!(e.slip.at_end_ns, Some(ms(90)));
+    assert!(r.complete && r.stretch.unwrap().full_load);
+}
+
+/// The stretch begins inside load 1 (recorded 10 .. 20 ms). That load is warm-up, also when it takes much longer, so the
+/// measured time begins only when it has ended. And a load that was recorded in the stretch is measured to its end.
+#[test]
+fn a_load_belongs_to_where_it_was_recorded() {
+    let s = stretch(15, 190, 9.0);
+    let out = measure(s, &[0], SimMode::FixedMs(40.0));
+    assert_eq!(out.runs[0].stretch_begin_ns, Some(ms(50)));
+    // Recorded 205 ms is 5 ms after the start of load 3 (260), which ends at 300.
+    assert_eq!(out.runs[0].stretch_end_ns, Some(ms(300)));
+    let r = report_of(s, &out);
+    let loads: Vec<_> = r.engines[0].measured_loads.iter().map(|l| l.load).collect();
+    assert_eq!(loads, vec![2, 3]);
+    assert_eq!(r.overall.loads.incomplete, 0);
+}
+
+#[test]
+fn at_recorded_speed_the_actual_length_is_the_recorded_length() {
+    for (from, length) in [(50, 200), (0, 350), (15, 190), (105, 100)] {
+        let s = stretch(from, length, 1.0);
+        for delay in [0, 7] {
+            let out = measure(s, &[delay], SimMode::RecordedLoads);
+            // A begin inside a load waits for the end of that load, 5 ms later.
+            let inside = if from % 10 == 5 { 5 } else { 0 };
+            let e = &report_of(s, &out).engines[0];
+            // and so does an end inside a load
+            let inside_end = if (from + length) % 10 == 5 { 5 } else { 0 };
+            assert_eq!(
+                e.actual_length_ns,
+                ms(length - inside + inside_end),
+                "{from} {length}"
+            );
+            assert_eq!(e.slip.largest_ns, Some(0));
+        }
+    }
+}
+
+/// Engine 2 finishes 60 ms after engine 1, which goes on, unmeasured, until then.
+#[test]
+fn an_engine_that_has_finished_goes_on_until_all_have() {
+    let s = stretch(50, 200, 3.0);
+    let out = measure(s, &[0, 60], SimMode::FixedMs(40.0));
+    let [a, b] = &out.runs[..] else { panic!() };
+    assert_eq!(
+        (a.stretch_end_ns, b.stretch_end_ns),
+        (Some(ms(340)), Some(ms(400)))
+    );
+    assert_eq!(
+        a.loads.len(),
+        4,
+        "load 4, at 390 ms, is load on the storage but not measured"
+    );
+    assert_eq!(b.loads.len(), 3);
+    let r = report_of(s, &out);
+    assert_eq!(r.engines[0].measured_loads.len(), 2);
+    assert_eq!(r.overall.actual_length_ns, 2 * ms(260));
+    assert_eq!(r.overall.recorded_length_ns, Some(2 * ms(200)));
+    assert!(r.stretch.unwrap().full_load);
+}
+
+/// Engine 1 comes to the end of the trace while engine 2, whose clock is much later, is still being measured.
+#[test]
+fn an_engine_that_runs_out_of_trace_is_not_a_full_load() {
+    let s = stretch(50, 200, 3.0);
+    let out = measure(s, &[0, 500], SimMode::FixedMs(40.0));
+    // The last operation of engine 1: the write 90 ms after load 4 (390 .. 430), so 520 .. 560.
+    assert_eq!(out.runs[0].trace_ended_at(), Some(ms(560)));
+    let r = report_of(s, &out);
+    let st = r.stretch.clone().unwrap();
+    assert_eq!((st.full_load, st.ran_out), (false, 1));
+    assert_eq!(
+        (st.first_ran_out_engine, st.first_ran_out_ns),
+        (Some(1), Some(ms(560)))
+    );
+    assert!(r.complete, "it is valid, but not a full load");
+    assert!(render_text(&r).starts_with("NOT A FULL LOAD: 1 of 2 engines"));
+}
+
+/// 250 ms of recorded time, warm-up included, may take 300 ms; it would take 340. Everything stops at 300 ms, and the answer is
+/// "cannot keep up", counted from each engine's own clock.
+#[test]
+fn storage_that_is_too_slow_ends_the_replay() {
+    let s = stretch(50, 200, 1.2);
+    let out = measure(s, &[0, 10], SimMode::FixedMs(40.0));
+    let e = out.cannot_keep_up.clone().expect("too slow");
+    assert!(e.0.contains("engine 0001"), "{e}");
+    assert!(out.runs.iter().all(|r| !r.finished));
+    assert!(out
+        .runs
+        .iter()
+        .flat_map(|r| &r.ops)
+        .all(|o| o.start_ns < ms(300)));
+    let r = report_of(s, &out);
+    assert!(!r.complete && r.stretch.as_ref().unwrap().cannot_keep_up);
+    assert!(render_text(&r).starts_with("CANNOT KEEP UP"));
+    // Just enough: 340 ms are 1.36 times 250 ms.
+    assert!(
+        measure(stretch(50, 200, 1.36), &[0, 10], SimMode::FixedMs(40.0))
+            .cannot_keep_up
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // Property test against a second, simple implementation
 // ---------------------------------------------------------------------------------------
 
@@ -783,6 +980,7 @@ fn check_against_naive(seed: u64, timing: Timing, mode: SimMode) {
         start_point,
         delay,
         stop_issuing_at: None,
+        stretch: None,
     };
     let plan = Arc::new(EnginePlan::build(Arc::new(trace), c).unwrap());
     // durations in recorded order for the operations the engine replays

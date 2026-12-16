@@ -425,6 +425,12 @@ pub const ENGINE_ROUND_DELAY_NS: i64 = 37_082_039_325;
 /// An operation that starts more than this after it could have is reported as started late by the client
 pub const ENGINE_LATE_START_NS: i64 = 2_000_000;
 
+/// --recorded-duration: the replay gives up when it takes more than this many times the recorded time
+pub const DEFAULT_ENGINE_MAX_SLOWDOWN: f64 = 3.0;
+
+/// Exit status when the storage cannot keep up (--max-slowdown)
+pub const EXIT_CANNOT_KEEP_UP: i32 = 3;
+
 /// Exit status after a second interrupt (the shell's convention for SIGINT)
 pub const EXIT_INTERRUPTED: i32 = 130;
 

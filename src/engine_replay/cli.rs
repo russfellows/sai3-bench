@@ -9,8 +9,8 @@ use super::report::{
 use super::start::StartRange;
 use super::store::S3dlioStore;
 use super::trace::{load_trace, OpKind, TraceOptions};
-use super::virtual_driver::{run_virtual, SimMode};
-use super::{check_complete, EngineRun};
+use super::virtual_driver::{run_stretch, run_virtual, SimMode};
+use super::{check_complete, EngineRun, Stretch};
 use crate::constants::*;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, ValueEnum};
@@ -69,6 +69,16 @@ pub struct EngineReplayArgs {
     #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
     pub duration: Option<Duration>,
 
+    /// Engine replay: measure this much of the recording (e.g. 30m) instead of a fixed time. --warmup is recorded time too.
+    /// Each engine replays the same recorded stretch, however long it takes, and goes on until all have finished theirs
+    #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
+    pub recorded_duration: Option<Duration>,
+
+    /// With --recorded-duration: give up when an engine takes more than F times the recorded time (warm-up included);
+    /// the exit status is then 3 [default: 3]
+    #[arg(long, value_name = "F")]
+    pub max_slowdown: Option<f64>,
+
     /// Engine replay: write the report as JSON to this file
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
@@ -114,6 +124,8 @@ impl EngineReplayArgs {
             (self.start_to.is_some(), "--start-to"),
             (self.warmup.is_some(), "--warmup"),
             (self.duration.is_some(), "--duration"),
+            (self.recorded_duration.is_some(), "--recorded-duration"),
+            (self.max_slowdown.is_some(), "--max-slowdown"),
             (self.report.is_some(), "--report"),
             (self.replay_log.is_some(), "--replay-log"),
         ]
@@ -173,6 +185,31 @@ fn on_interrupt() -> Result<tokio::sync::watch::Receiver<bool>> {
         }
     });
     Ok(rx)
+}
+
+/// The stretch of the recording to measure, from `--recorded-duration`, `--warmup` and `--max-slowdown`.
+fn the_stretch(args: &EngineReplayArgs, warmup: Duration) -> Result<Option<Stretch>> {
+    let Some(length) = args.recorded_duration else {
+        if args.max_slowdown.is_some() {
+            bail!("--max-slowdown needs --recorded-duration");
+        }
+        return Ok(None);
+    };
+    if args.duration.is_some() {
+        bail!("--duration (a fixed time) and --recorded-duration (a fixed part of the recording) exclude each other");
+    }
+    if length.is_zero() {
+        bail!("--recorded-duration must be more than 0");
+    }
+    let max_slowdown = args.max_slowdown.unwrap_or(DEFAULT_ENGINE_MAX_SLOWDOWN);
+    if !(max_slowdown.is_finite() && max_slowdown >= 1.0) {
+        bail!("--max-slowdown must be 1 or more");
+    }
+    Ok(Some(Stretch {
+        warmup_ns: warmup.as_nanos() as i64,
+        length_ns: length.as_nanos() as i64,
+        max_slowdown,
+    }))
 }
 
 /// Everything that is wrong with a replay in one text, or None. Any of them makes the result invalid.
@@ -235,6 +272,7 @@ pub fn run(
     }
     let warmup = args.warmup.unwrap_or(Duration::ZERO);
     let stop = args.duration.map(|d| warmup + d);
+    let stretch = the_stretch(args, warmup)?;
 
     let trace = Arc::new(load_trace(
         &op_log,
@@ -288,6 +326,19 @@ pub fn run(
             s.start_point_ns / 60_000_000_000
         );
     }
+    if let Some(s) = &stretch {
+        // Every engine must be able to finish its stretch.
+        let needs = |e: &EngineSetup| e.start_point_ns + s.warmup_ns + s.length_ns;
+        if let Some(e) = setups.iter().find(|e| needs(e) > trace.last_start()) {
+            bail!(
+                "engine {:04} starts at minute {} and needs {:.1} minutes of the recording, but the trace ends at minute {:.1}",
+                e.number,
+                e.start_point_ns / 60_000_000_000,
+                (s.warmup_ns + s.length_ns) as f64 / 6e10,
+                trace.last_start() as f64 / 6e10
+            );
+        }
+    }
     if dry_run {
         println!("Dry run: nothing was replayed.");
         return Ok(());
@@ -307,6 +358,7 @@ pub fn run(
             .backlog_sample_secs
             .unwrap_or(DEFAULT_REPORT_BACKLOG_SAMPLE_SECS) as i64
             * 1_000_000_000,
+        stretch,
     };
 
     let mut report_file = None;
@@ -314,26 +366,49 @@ pub fn run(
         println!("  simulation ({:?}): no storage is touched", mode);
         let (log, file) = open_outputs(args)?;
         report_file = file;
-        let mut runs = Vec::new();
-        for s in &setups {
-            let cfg = CoreConfig {
-                reads,
-                writes,
-                timing,
-                start_point: s.start_point_ns,
-                delay: s.delay_ns,
-                stop_issuing_at: stop.map(|d| d.as_nanos() as i64),
-            };
-            let plan = Arc::new(EnginePlan::build(Arc::clone(&trace), cfg)?);
-            let mut model = mode;
-            runs.push(run_virtual(s.number, plan, &mut model)?);
-        }
+        let configs: Vec<(u32, CoreConfig)> = setups
+            .iter()
+            .map(|s| {
+                let cfg = CoreConfig {
+                    reads,
+                    writes,
+                    timing,
+                    start_point: s.start_point_ns,
+                    delay: s.delay_ns,
+                    stop_issuing_at: stop.map(|d| d.as_nanos() as i64),
+                    stretch: stretch.map(|s| s.range()),
+                };
+                (s.number, cfg)
+            })
+            .collect();
+        let (runs, cannot_keep_up) = match &stretch {
+            Some(s) => {
+                let out = run_stretch(&trace, &configs, s, mode)?;
+                (out.runs, out.cannot_keep_up)
+            }
+            None => {
+                let mut runs = Vec::new();
+                for (number, cfg) in configs {
+                    let plan = Arc::new(EnginePlan::build(Arc::clone(&trace), cfg)?);
+                    runs.push(run_virtual(number, plan, &mut mode.clone())?);
+                }
+                (runs, None)
+            }
+        };
         let log_error = log
             .and_then(|l| write_log(&runs, l).err())
             .map(|e| format!("the replay log could not be written: {e:#}"));
-        let error = what_went_wrong([log_error, incomplete(&runs)]);
-        let direct_io = None;
-        (runs, Ending { error, direct_io })
+        let unfinished = if cannot_keep_up.is_some() {
+            None
+        } else {
+            incomplete(&runs)
+        };
+        let ending = Ending {
+            error: what_went_wrong([log_error, unfinished]),
+            direct_io: None,
+            cannot_keep_up,
+        };
+        (runs, ending)
     } else {
         let target = target.ok_or_else(|| anyhow!("engine replay needs --target"))?;
         let mut params = RealParams {
@@ -343,6 +418,7 @@ pub fn run(
             reads,
             writes,
             stop_issuing_at: stop,
+            stretch,
             target: target.clone(),
             continue_on_error,
             log: None,
@@ -397,21 +473,32 @@ pub fn run(
             None => (None, None),
         };
         let stopped = outcome.error.map(|e| format!("replay stopped: {e}"));
-        let unfinished = if stopped.is_some() {
+        let unfinished = if stopped.is_some() || outcome.cannot_keep_up.is_some() {
             None // says the same less clearly
         } else {
             incomplete(&outcome.runs)
         };
-        let error = what_went_wrong([stopped, unfinished, not_direct, outcome.log_error]);
-        (outcome.runs, Ending { error, direct_io })
+        let ending = Ending {
+            error: what_went_wrong([stopped, unfinished, not_direct, outcome.log_error]),
+            direct_io,
+            cannot_keep_up: outcome.cannot_keep_up,
+        };
+        (outcome.runs, ending)
     };
 
+    let too_slow = match &ending.error {
+        None => ending.cannot_keep_up.clone(),
+        Some(_) => None, // something worse
+    };
     let report = build_report(&runs, &settings, trace.skipped_rows, ending);
     println!("{}", render_text(&report));
     if let (Some(file), Some(path)) = (report_file.as_mut(), &args.report) {
         write_json(&report, file)
             .with_context(|| format!("cannot write the report {}", path.display()))?;
         println!("Report written to {}", path.display());
+    }
+    if let Some(e) = too_slow {
+        return Err(e.into());
     }
     match report.error {
         Some(e) => bail!("{e}"),

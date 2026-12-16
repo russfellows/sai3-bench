@@ -37,6 +37,9 @@ pub struct OpRecord {
     pub kind: OpKind,
     /// Load number of the trace (0: none)
     pub load: u32,
+    /// The recorded time it belongs to, ns since the starting point: its own start, and for a read of a load the start
+    /// of that load
+    pub recorded_ns: i64,
     pub due_ns: i64,
     /// When the object became ready (0 if the operation waited for nothing)
     pub ready_ns: i64,
@@ -116,6 +119,60 @@ pub struct EngineRun {
     pub finished: bool,
     /// When the engine stopped, if it did not come to its end
     pub stopped_at_ns: Option<i64>,
+    /// When it began and ended the measured stretch of the recording (`--recorded-duration`), if it did
+    pub stretch_begin_ns: Option<i64>,
+    pub stretch_end_ns: Option<i64>,
+}
+
+impl EngineRun {
+    /// When the engine came to the end of the trace, if it did.
+    pub fn trace_ended_at(&self) -> Option<i64> {
+        (self.finished && self.ops.len() as u64 == self.planned_ops).then_some(self.end_ns)
+    }
+}
+
+/// A stretch of the recording that every engine replays and that is measured, however long it takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stretch {
+    /// Recorded time before it, ns after the starting point
+    pub warmup_ns: i64,
+    pub length_ns: i64,
+    /// Give up after this many times the recorded time
+    pub max_slowdown: f64,
+}
+
+impl Stretch {
+    /// From and to, ns of recorded time after the starting point.
+    pub fn range(&self) -> (i64, i64) {
+        (self.warmup_ns, self.warmup_ns + self.length_ns)
+    }
+
+    /// When an engine with this clock delay must have come to the end of the stretch, ns since the start of the replay.
+    pub fn limit_ns(&self, delay_ns: i64) -> i64 {
+        delay_ns + ((self.warmup_ns + self.length_ns) as f64 * self.max_slowdown).round() as i64
+    }
+}
+
+/// The storage was too slow: an engine did not come to the end of its stretch in time. A result, but not a measurement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CannotKeepUp(pub String);
+
+impl std::fmt::Display for CannotKeepUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot keep up: {}", self.0)
+    }
+}
+
+impl std::error::Error for CannotKeepUp {}
+
+impl CannotKeepUp {
+    fn new(engine: u32, s: &Stretch) -> Self {
+        Self(format!(
+            "engine {engine:04} did not finish its {:.1} s of recorded time (warm-up included) in {} times that time",
+            (s.warmup_ns + s.length_ns) as f64 / 1e9,
+            s.max_slowdown
+        ))
+    }
 }
 
 /// An error unless every engine came to its end and no operation failed. A replay that did only a part

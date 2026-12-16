@@ -20,7 +20,7 @@
 
 use super::direct::DirectCounts;
 use super::trace::OpKind;
-use super::{EngineRun, OpRecord};
+use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch};
 use crate::constants::ENGINE_LATE_START_NS;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -40,6 +40,8 @@ pub struct ReportSettings {
     pub slow_load_secs: Vec<f64>,
     /// Interval of the write backlog samples
     pub backlog_sample_ns: i64,
+    /// Measure this stretch of the recording instead of a window of time
+    pub stretch: Option<Stretch>,
 }
 
 impl ReportSettings {
@@ -177,6 +179,32 @@ pub struct Counts {
     pub failures: u64,
 }
 
+/// One load that was measured.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MeasuredLoad {
+    /// Load number of the trace
+    pub load: u32,
+    pub reads: u32,
+    pub start_ns: i64,
+    /// None if it had not ended when the replay stopped
+    pub time_ns: Option<i64>,
+}
+
+/// How the measurement of a stretch of the recording went.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct StretchReport {
+    pub warmup_ns: i64,
+    pub length_ns: i64,
+    pub max_slowdown: f64,
+    pub cannot_keep_up: bool,
+    /// No engine came to the end of the trace while another one was still being measured
+    pub full_load: bool,
+    /// Engines that did
+    pub ran_out: u64,
+    pub first_ran_out_engine: Option<u32>,
+    pub first_ran_out_ns: Option<i64>,
+}
+
 /// The report of one engine, or of all together.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct EngineReport {
@@ -184,9 +212,19 @@ pub struct EngineReport {
     pub engine: Option<u32>,
     /// Starting point in the trace, ns (None for all engines together)
     pub start_point_ns: Option<i64>,
+    /// With a stretch of the recording, each engine has its own window: the time in which it played the stretch. For all
+    /// engines together it is from the first begin to the last end.
     pub window_start_ns: i64,
     pub window_end_ns: i64,
     pub measured_ns: i64,
+    /// With a stretch: its recorded length, for all engines together the sum
+    pub recorded_length_ns: Option<i64>,
+    /// The time the engine took to play it, or the length of the window; for all engines together the sum
+    pub actual_length_ns: i64,
+    /// Load times of the measured loads, added up
+    pub load_time_sum_ns: i64,
+    /// The measured loads one by one, in order (empty for all engines together)
+    pub measured_loads: Vec<MeasuredLoad>,
     pub loads: LoadSection,
     /// Union of the load intervals over the measured time
     pub share_loading: Option<f64>,
@@ -205,6 +243,8 @@ pub struct Ending {
     pub error: Option<String>,
     /// For a `direct://` target
     pub direct_io: Option<DirectCounts>,
+    /// The storage was too slow for the stretch of the recording: a result of its own kind
+    pub cannot_keep_up: Option<CannotKeepUp>,
 }
 
 /// The whole report.
@@ -215,6 +255,8 @@ pub struct Report {
     pub error: Option<String>,
     /// How reads and writes were done, for a `direct://` target
     pub direct_io: Option<DirectCounts>,
+    /// Only with `--recorded-duration`
+    pub stretch: Option<StretchReport>,
     pub engines: Vec<EngineReport>,
     pub overall: EngineReport,
     /// For each measure, the engine where it is worst: a mean over many engines can hide one that is far behind
@@ -247,18 +289,49 @@ pub fn build_report(
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
     let failures = runs.iter().flat_map(|r| &r.ops);
+    let keeps_up = ending.cannot_keep_up.is_none();
     Report {
-        complete: ending.error.is_none(),
-        error: ending.error,
+        complete: ending.error.is_none() && keeps_up,
+        error: ending
+            .error
+            .or(ending.cannot_keep_up.map(|e| e.to_string())),
+        stretch: settings
+            .stretch
+            .map(|s| stretch_report(runs, &s, !keeps_up)),
         direct_io: ending.direct_io,
         worst: worst(&engines),
         failures_total: failures.filter(|o| o.error.is_some()).count() as u64,
-        has_set_end: settings.duration_ns.is_some(),
+        has_set_end: settings.duration_ns.is_some() || settings.stretch.is_some(),
         engines,
         overall,
         skipped_rows,
         planned_ops: planned,
         not_started_ops: planned.saturating_sub(started),
+    }
+}
+
+fn stretch_report(runs: &[EngineRun], s: &Stretch, cannot_keep_up: bool) -> StretchReport {
+    // The moment until which any engine was measured.
+    let measured_until = runs
+        .iter()
+        .map(|r| r.stretch_end_ns.or(r.stopped_at_ns).unwrap_or(r.end_ns))
+        .max()
+        .unwrap_or(0);
+    let mut out: Vec<(i64, u32)> = runs
+        .iter()
+        .filter_map(|r| r.trace_ended_at().map(|at| (at, r.engine)))
+        .filter(|(at, _)| *at < measured_until)
+        .collect();
+    out.sort_unstable();
+    StretchReport {
+        warmup_ns: s.warmup_ns,
+        length_ns: s.length_ns,
+        max_slowdown: s.max_slowdown,
+        cannot_keep_up,
+        full_load: out.is_empty(),
+        ran_out: out.len() as u64,
+        first_ran_out_engine: out.first().map(|o| o.1),
+        first_ran_out_ns: out.first().map(|o| o.0),
     }
 }
 
@@ -326,19 +399,13 @@ fn most_at_once(intervals: impl Iterator<Item = (i64, i64)>, from: i64, to: i64)
     most as u64
 }
 
-/// The report of `runs` taken together (one engine, or all).
-fn engine_report(
-    runs: &[EngineRun],
-    settings: &ReportSettings,
-    single: Option<&EngineRun>,
-) -> EngineReport {
+/// The window of time that is measured: after the warm-up, for the set duration or to the end.
+fn time_window(runs: &[EngineRun], settings: &ReportSettings) -> (i64, i64) {
     let ws = settings.warmup_ns;
     let nominal_end = settings.nominal_end();
-    let in_window = |t: i64| t >= ws && t < nominal_end;
-
-    // The measured window ends at the configured end, also when the last operation before it ended
-    // earlier. Only if every engine came to the end of the trace before that does it end there. If the replay was
-    // stopped, it ends where it stopped: nothing was measured after that.
+    // It ends at the configured end, also when the last operation before it ended earlier. Only if every engine came to
+    // the end of the trace before that does it end there. If the replay was stopped, it ends where it stopped: nothing
+    // was measured after that.
     let last_end = runs.iter().map(|r| r.end_ns).max().unwrap_or(0);
     let trace_ended = runs.iter().all(|r| r.ops.len() as u64 == r.planned_ops);
     let stopped_at = runs.iter().filter_map(|r| r.stopped_at_ns).max();
@@ -348,43 +415,95 @@ fn engine_report(
         nominal_end.min(last_end)
     } else {
         nominal_end
-    }
-    .max(ws);
-    let measured = we - ws;
+    };
+    (ws, we.max(ws))
+}
+
+/// The report of `runs` taken together (one engine, or all).
+fn engine_report(
+    runs: &[EngineRun],
+    settings: &ReportSettings,
+    single: Option<&EngineRun>,
+) -> EngineReport {
+    // The window of each engine. Without a stretch it is the same for all.
+    let windows: Vec<(i64, i64)> = match settings.stretch {
+        None => vec![time_window(runs, settings); runs.len()],
+        Some(_) => runs
+            .iter()
+            .map(|r| {
+                let end = r.stretch_end_ns.or(r.stopped_at_ns).unwrap_or(r.end_ns);
+                (r.stretch_begin_ns.unwrap_or(end), end)
+            })
+            .collect(),
+    };
+    let ws = windows.iter().map(|w| w.0).min().unwrap_or(0);
+    let we = windows.iter().map(|w| w.1).max().unwrap_or(0);
+    let nominal_end = settings.nominal_end();
+    // What is measured. With a stretch: what was recorded in it, wherever it landed in real time.
+    let recorded_in = |t: i64| {
+        settings
+            .stretch
+            .map(|s| s.range())
+            .is_some_and(|(from, to)| t >= from && t < to)
+    };
+    let op_counts = |o: &OpRecord| match settings.stretch {
+        Some(_) => recorded_in(o.recorded_ns),
+        None => o.start_ns >= ws && o.start_ns < nominal_end,
+    };
+    let load_counts =
+        |run: &EngineRun, l: &LoadRecord, (from, to): (i64, i64)| match settings.stretch {
+            Some(_) => recorded_in(l.recorded_start_ns - run.delay_ns),
+            None => {
+                l.start_ns < to.max(from + 1)
+                    && (l.start_ns >= from || l.end_ns.is_none_or(|e| e > from))
+            }
+        };
 
     // Loads
+    let mut measured_loads = Vec::new();
     let mut all_times = Vec::new();
     let mut large_times = Vec::new();
     let mut incomplete = 0u64;
     let mut under_way = Vec::new();
     let mut slip_largest: Option<i64> = None;
     let mut slip_at_end: Option<i64> = None;
-    for run in runs {
+    for (run, &(from, to)) in runs.iter().zip(&windows) {
         let mut at_end: Option<i64> = None;
-        // Loads are in order of their start.
-        for l in run.loads.iter().filter(|l| l.start_ns < we.max(ws + 1)) {
+        for l in &run.loads {
+            if load_counts(run, l, (from, to)) {
+                measured_loads.push(MeasuredLoad {
+                    load: l.number,
+                    reads: l.reads,
+                    start_ns: l.start_ns,
+                    time_ns: l.end_ns.map(|e| e - l.start_ns),
+                });
+                match l.end_ns {
+                    Some(e) => {
+                        let t = e - l.start_ns;
+                        all_times.push(t);
+                        if settings.stretch.is_none() && l.start_ns < from {
+                            under_way.push(t);
+                        }
+                        if l.reads as usize > settings.large_load_reads {
+                            large_times.push(t);
+                        }
+                    }
+                    None => incomplete += 1,
+                }
+            }
+            // Slip, over the window in real time. Loads are in order of their start.
+            if l.start_ns >= to.max(from + 1) {
+                continue;
+            }
             // Behind the recording at the window's end: what the last load that began before it says.
-            at_end = Some(l.slip_at(we));
-            if l.end_ns.is_some_and(|e| e <= ws) && l.start_ns < ws {
+            at_end = Some(l.slip_at(to));
+            if l.end_ns.is_some_and(|e| e <= from) && l.start_ns < from {
                 continue; // over before the window
             }
             // Slip only grows while a load is overdue, so its largest value is at one of these moments.
-            let first = l.slip_at(l.start_ns.max(ws));
-            let last = l.slip_at(l.end_ns.unwrap_or(we).min(we));
+            let first = l.slip_at(l.start_ns.max(from));
+            let last = l.slip_at(l.end_ns.unwrap_or(to).min(to));
             slip_largest = Some(slip_largest.map_or(first.max(last), |m| m.max(first).max(last)));
-            match l.end_ns {
-                Some(e) => {
-                    let t = e - l.start_ns;
-                    all_times.push(t);
-                    if l.start_ns < ws {
-                        under_way.push(t);
-                    }
-                    if l.reads as usize > settings.large_load_reads {
-                        large_times.push(t);
-                    }
-                }
-                None => incomplete += 1,
-            }
         }
         // Before the first load of the window the slip is still that of the last one before it.
         if let Some(s) = at_end {
@@ -392,6 +511,8 @@ fn engine_report(
             slip_at_end = Some(slip_at_end.map_or(s, |m: i64| m.max(s)));
         }
     }
+    let load_time_sum_ns = all_times.iter().sum();
+    let actual_length_ns: i64 = windows.iter().map(|w| w.1 - w.0).sum();
     let over = |times: &[i64]| -> Vec<Over> {
         settings
             .slow_load_secs
@@ -421,9 +542,9 @@ fn engine_report(
     };
 
     // Share of time loading: union of the load intervals of each engine over the measured time.
-    let share_loading = if measured > 0 {
+    let share_loading = if actual_length_ns > 0 {
         let mut total = 0i64;
-        for run in runs {
+        for (run, &(ws, we)) in runs.iter().zip(&windows) {
             let mut iv: Vec<(i64, i64)> = run
                 .loads
                 .iter()
@@ -448,7 +569,7 @@ fn engine_report(
             }
             total += covered;
         }
-        Some(total as f64 / (measured as f64 * runs.len() as f64))
+        Some(total as f64 / actual_length_ns as f64)
     } else {
         None
     };
@@ -459,7 +580,7 @@ fn engine_report(
     let mut d_data = Vec::new();
     let mut late = 0u64;
     for run in runs {
-        for o in run.ops.iter().filter(|o| in_window(o.start_ns)) {
+        for o in run.ops.iter().filter(|o| op_counts(o)) {
             let delay = o.start_ns - o.could_start_ns;
             late += u64::from(delay > ENGINE_LATE_START_NS);
             match o.kind {
@@ -490,7 +611,15 @@ fn engine_report(
         start_point_ns: single.map(|r| r.start_point_ns),
         window_start_ns: ws,
         window_end_ns: we,
-        measured_ns: measured,
+        measured_ns: we - ws,
+        recorded_length_ns: settings.stretch.map(|s| s.length_ns * runs.len() as i64),
+        actual_length_ns,
+        load_time_sum_ns,
+        measured_loads: if single.is_some() {
+            measured_loads
+        } else {
+            Vec::new()
+        },
         loads,
         share_loading,
         slip: Slip {
@@ -636,6 +765,21 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
         ms(e.window_end_ns),
         ms(e.measured_ns)
     );
+    if let Some(recorded) = e.recorded_length_ns {
+        let _ = writeln!(
+            out,
+            "  stretch:         recorded length {}, actual length {} ({:.3} times)",
+            ms(recorded),
+            ms(e.actual_length_ns),
+            e.actual_length_ns as f64 / recorded as f64
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  loads in all:    {} loads, {} added up",
+        e.loads.all.count,
+        ms(e.load_time_sum_ns)
+    );
     let _ = writeln!(out, "  load time:       {}", dist_line(&e.loads.all));
     let _ = writeln!(out, "                   {}", overs_line(&e.loads.over_all));
     let _ = writeln!(out, "  large loads:     {}", dist_line(&e.loads.large));
@@ -726,7 +870,22 @@ pub fn render_text(report: &Report) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     if let Some(e) = &report.error {
-        let _ = writeln!(out, "NOT A VALID RESULT: {e}");
+        // Too slow is an answer, if nothing else is wrong. The numbers below are still no measurement.
+        if e.starts_with("cannot keep up") {
+            let _ = writeln!(out, "CANNOT KEEP UP, NOT A VALID MEASUREMENT: {e}");
+        } else {
+            let _ = writeln!(out, "NOT A VALID RESULT: {e}");
+        }
+    }
+    if let Some(s) = report.stretch.as_ref().filter(|s| !s.full_load) {
+        let _ = writeln!(
+            out,
+            "NOT A FULL LOAD: {} of {} engines came to the end of the trace while another was still being measured, the first (engine {:04}) after {:.1} s",
+            s.ran_out,
+            report.engines.len(),
+            s.first_ran_out_engine.unwrap_or(0),
+            s.first_ran_out_ns.unwrap_or(0) as f64 / 1e9
+        );
     }
     let _ = writeln!(out, "Engine replay report");
     let _ = writeln!(out, "  engines: {}", report.engines.len());
@@ -896,6 +1055,7 @@ mod tests {
             large_load_reads: 100,
             slow_load_secs: vec![0.5, 1.0, 2.0],
             backlog_sample_ns: 10_000_000_000,
+            stretch: None,
         }
     }
 
@@ -905,6 +1065,7 @@ mod tests {
             idx: 0,
             kind,
             load: 0,
+            recorded_ns: start,
             due_ns: due,
             ready_ns: 0,
             could_start_ns: due,
@@ -1226,6 +1387,7 @@ mod tests {
                 direct_reads: 5,
                 ..Default::default()
             }),
+            cannot_keep_up: None,
         };
         let r = build_report(&[run.clone()], &window(0, 60 * S), 0, ending);
         assert!(!r.complete);
