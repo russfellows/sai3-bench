@@ -199,6 +199,7 @@ pub fn run_virtual(
             break;
         }
     }
+    run.finished = core.is_finished();
     for (k, l) in plan.loads().iter().enumerate() {
         if let Some(start) = core.load_start(k as u32) {
             run.loads.push(LoadRecord {

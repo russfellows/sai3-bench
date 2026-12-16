@@ -1,6 +1,7 @@
 //! Engine replay on real storage (`file://` and `direct://` under the build's target directory).
 //! The traces are made up.
 
+use sai3_bench::engine_replay::check_complete;
 use sai3_bench::engine_replay::core::Timing;
 use sai3_bench::engine_replay::real_driver::{
     engine_folder, run_real, verify_start_state, EngineSetup, RealParams,
@@ -504,4 +505,233 @@ fn a_load_under_way_at_the_end_of_the_measured_time_is_finished() {
     assert_eq!(out.runs[0].ops.len(), 6, "the second load does not start");
     let end = out.runs[0].loads[0].end_ns.expect("the first load ended");
     assert!(end >= 200 * MS, "two rounds of 100 ms: {end}");
+}
+
+// ---------------------------------------------------------------------------------------
+// Never best effort, never a part of the work reported as a success
+// ---------------------------------------------------------------------------------------
+
+/// Forty loads of two reads 10 ms apart, each with a write after it. Recorded times: 1 ms each.
+fn forty_loads(path: &Path) -> usize {
+    let mut rows = Vec::new();
+    let names: Vec<String> = (0..40).map(|i| format!("n{i:02}")).collect();
+    rows.push(("PUT", 0, "a", 0, MS, 64));
+    rows.push(("PUT", 0, "b", 0, MS, 64));
+    for (i, n) in names.iter().enumerate() {
+        let at = (10 + 10 * i as i64) * MS;
+        rows.push(("GET", i as u32 + 1, "a", at, at + MS, 64));
+        rows.push(("GET", i as u32 + 1, "b", at, at + MS, 64));
+        rows.push(("PUT", 0, n.as_str(), at + 2 * MS, at + 3 * MS, 64));
+    }
+    write_trace(path, &rows);
+    rows.len()
+}
+
+fn cli(args: &[&str]) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+        .arg("replay")
+        .args(args)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
+}
+
+/// Storage so slow that the engine falls hours behind, in both timings: every operation still runs, none starts
+/// before it is due, and the limits on what runs at once still hold.
+#[test]
+fn however_far_behind_every_operation_runs_by_the_rules() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let n = forty_loads(&path);
+    let log = dir.path().join("log.tsv");
+    for timing in ["paced", "recorded"] {
+        let (ok, text) = cli(&[
+            "--op-log",
+            path.to_str().unwrap(),
+            "--simulate",
+            "fixed:600000",
+            "--engine-timing",
+            timing,
+            "--reads-per-engine",
+            "1",
+            "--writes-per-engine",
+            "1",
+            "--replay-log",
+            log.to_str().unwrap(),
+        ]);
+        assert!(ok, "{text}");
+        let rows: Vec<Vec<String>> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').map(str::to_string).collect())
+            .collect();
+        assert_eq!(rows.len(), n, "{timing}");
+        let mut reads = Vec::new();
+        for r in &rows {
+            let t = |i: usize| r[i].parse::<i64>().unwrap();
+            assert!(
+                t(4) <= t(6) && t(6) == t(7),
+                "starts as soon as it can: {r:?}"
+            );
+            if r[2] == "GET" {
+                reads.push((t(7), t(8)));
+            }
+        }
+        reads.sort_unstable();
+        assert!(
+            reads.windows(2).all(|w| w[1].0 >= w[0].1),
+            "one read at once"
+        );
+        assert!(reads.last().unwrap().1 > 13 * 3600 * SEC, "hours behind");
+    }
+}
+
+/// Lateness is measured from the moment an operation could start. On slow storage the engine is far behind its
+/// schedule, but the replay itself is not late.
+#[test]
+fn being_behind_is_schedule_slip_and_not_start_delay() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let n = forty_loads(&path);
+    let t = trace(&path);
+    let mut store = MemoryStore::new();
+    store.delay = Duration::from_millis(30);
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.reads = 1;
+    let out = runtime().block_on(run_real(p, Arc::new(store))).unwrap();
+    assert_eq!(out.error, None);
+    assert!(out.runs[0].finished);
+    let ops = &out.runs[0].ops;
+    assert_eq!(ops.len(), n);
+    let last = out.runs[0].loads.last().unwrap();
+    assert!(last.start_ns - last.recorded_start_ns > SEC, "far behind");
+    let mut delays: Vec<i64> = ops.iter().map(|o| o.start_ns - o.could_start_ns).collect();
+    delays.sort_unstable();
+    assert!(delays[0] >= 0);
+    assert!(delays[n / 2] < 10 * MS, "median delay {} ns", delays[n / 2]);
+    // The second read of a load waits 30 ms for the only slot. That is not a delay of the replay.
+    assert!(ops.iter().any(|o| o.could_start_ns - o.due_ns > 25 * MS));
+}
+
+#[test]
+fn the_exit_status_is_a_success_only_if_everything_was_done() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let p = path.to_str().unwrap();
+    let target = |n: &str| format!("file://{}", dir.path().join(n).display());
+
+    let (ok, text) = cli(&[
+        "--op-log",
+        p,
+        "--target",
+        &target("whole"),
+        "--engines",
+        "2",
+    ]);
+    assert!(ok, "{text}");
+
+    // The set end of the measured time is an end that was asked for.
+    let (ok, text) = cli(&[
+        "--op-log",
+        p,
+        "--target",
+        &target("part"),
+        "--engines",
+        "1",
+        "--duration",
+        "100ms",
+    ]);
+    assert!(ok, "{text}");
+    assert!(text.contains("operations not started"), "{text}");
+
+    // An engine that would have nothing to do.
+    let (ok, text) = cli(&[
+        "--op-log",
+        p,
+        "--target",
+        &target("late"),
+        "--engines",
+        "1",
+        "--start-from",
+        "5m",
+    ]);
+    assert!(!ok && text.contains("it would do nothing"), "{text}");
+
+    // One read of an object that nobody wrote: an error with and without --continue-on-error.
+    let bad = dir.path().join("bad.tsv");
+    write_trace(
+        &bad,
+        &[
+            ("GET", 1, "nobody-wrote-me", 0, MS, 64),
+            ("PUT", 0, "w", 20 * MS, 21 * MS, 64),
+        ],
+    );
+    let b = bad.to_str().unwrap();
+    let (ok, text) = cli(&["--op-log", b, "--target", &target("stop"), "--engines", "1"]);
+    assert!(!ok && text.contains("replay stopped"), "{text}");
+    let t = target("on");
+    let (ok, text) = cli(&[
+        "--op-log",
+        b,
+        "--target",
+        &t,
+        "--engines",
+        "1",
+        "--continue-on-error",
+    ]);
+    assert!(!ok && text.contains("1 operations failed"), "{text}");
+    assert!(dir.path().join("on/engine-0001/w").exists());
+}
+
+/// A store that crashes inside a read.
+struct Crashes(MemoryStore);
+
+#[async_trait::async_trait]
+impl EngineStore for Crashes {
+    async fn read_into(&self, _: &str, _: &mut [u8]) -> anyhow::Result<()> {
+        panic!("made-up crash")
+    }
+    async fn write(&self, uri: &str, data: bytes::Bytes) -> anyhow::Result<()> {
+        self.0.write(uri, data).await
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.0.delete(uri).await
+    }
+    async fn size_of(&self, uri: &str) -> anyhow::Result<Option<u64>> {
+        self.0.size_of(uri).await
+    }
+    async fn names_in(&self, uri: &str) -> anyhow::Result<Vec<String>> {
+        self.0.names_in(uri).await
+    }
+}
+
+#[test]
+fn an_operation_that_crashes_stops_the_replay_with_an_error() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let t = trace(&path);
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+    }];
+    let p = params(&t, &engines, "mem://x", Timing::Paced);
+    let store: Arc<dyn EngineStore> = Arc::new(Crashes(MemoryStore::new()));
+    let out = runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), run_real(p, store))
+            .await
+            .expect("it waits for ever for the crashed operation")
+            .unwrap()
+    });
+    assert!(out.error.unwrap().contains("crashed"));
+    assert!(!out.runs[0].finished);
+    assert!(check_complete(&out.runs).is_err());
 }

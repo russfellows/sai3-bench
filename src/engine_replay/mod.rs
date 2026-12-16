@@ -92,6 +92,31 @@ pub struct EngineRun {
     pub skipped_before_start: u64,
     /// Loads left out because they began before the starting point
     pub excluded_loads: u64,
+    /// The engine came to its end: the last operation of the trace, or the set end of the measured
+    /// time with everything that was due before it. False for every other way to stop.
+    pub finished: bool,
+}
+
+/// An error unless every engine came to its end and no operation failed. A replay that did only a part
+/// of its work is never a success, whatever the reason.
+pub fn check_complete(runs: &[EngineRun]) -> anyhow::Result<()> {
+    if let Some(r) = runs.iter().find(|r| !r.finished) {
+        anyhow::bail!(
+            "the replay is not complete: engine {:04} did {} of {} operations",
+            r.engine,
+            r.ops.len(),
+            r.planned_ops
+        );
+    }
+    let failed = runs
+        .iter()
+        .flat_map(|r| &r.ops)
+        .filter(|o| o.error.is_some())
+        .count();
+    if failed > 0 {
+        anyhow::bail!("{failed} operations failed");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

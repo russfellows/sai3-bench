@@ -368,6 +368,13 @@ async fn engine_task(
                     let _ = shared.collector.lock().unwrap_or_else(|e| e.into_inner()).send(d.record);
                 }
             }
+            // Finished tasks are taken out here. One that panicked has sent no result, and without this
+            // the engine would wait for it for ever.
+            ended = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(e)) = ended {
+                    shared.fail(format!("engine {:04}: an operation crashed: {e}", setup.number));
+                }
+            }
             _ = sleep => {}
         }
     }
@@ -393,6 +400,7 @@ async fn engine_task(
             plan.total_ops()
         ));
     }
+    run.finished = core.is_finished() && !shared.abort.load(Ordering::SeqCst);
     for (k, l) in plan.loads().iter().enumerate() {
         if let Some(start) = core.load_start(k as u32) {
             run.loads.push(LoadRecord {

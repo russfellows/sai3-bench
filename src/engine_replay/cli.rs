@@ -7,7 +7,7 @@ use super::start::StartRange;
 use super::store::S3dlioStore;
 use super::trace::{load_trace, TraceOptions};
 use super::virtual_driver::{run_virtual, SimMode};
-use super::EngineRun;
+use super::{check_complete, EngineRun};
 use crate::constants::*;
 use anyhow::{anyhow, bail, Result};
 use clap::{Args, ValueEnum};
@@ -201,8 +201,15 @@ pub fn run(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    if setups.iter().any(|s| s.start_point_ns > trace.last_start()) {
-        println!("  warning: a starting point is after the last row of the trace; that engine has nothing to do");
+    if let Some(s) = setups
+        .iter()
+        .find(|s| s.start_point_ns > trace.last_start())
+    {
+        bail!(
+            "engine {:04} starts at minute {}, after the last operation of the trace: it would do nothing",
+            s.number,
+            s.start_point_ns / 60_000_000_000
+        );
     }
     if dry_run {
         println!("Dry run: nothing was replayed.");
@@ -292,5 +299,5 @@ pub fn run(
     if let Some(e) = error {
         bail!("replay stopped: {e}");
     }
-    Ok(())
+    check_complete(&runs)
 }

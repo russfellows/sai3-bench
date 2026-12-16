@@ -272,6 +272,12 @@ All times are integer nanoseconds. A load's *recorded start* is its first read's
 - Without `--continue-on-error` the first failed operation stops the replay and nothing is left running (what
   is in flight is cancelled). With it, failures are recorded and counted.
 
+- **Engine replay never gives up the schedule.** It has no best-effort mode and no lag limit (the options of
+  `--config` belong to the old replay): however far an engine falls behind, every operation still runs by the rules
+  above. The exit status is 0 only if every engine came to its end (the last operation of the trace, or the set end
+  of the measured time with everything that was due before it) and no operation failed, also with
+  `--continue-on-error`.
+
 The rules are implemented once, as `EngineCore`, a pure state machine without clock or I/O; the real driver and
 the virtual driver (`--simulate`) both use it.
 
