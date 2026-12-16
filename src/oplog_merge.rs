@@ -7,6 +7,15 @@
 //!
 //! **Note**: s3dlio op-log files are zstd-compressed by default, so this module
 //! handles decompression on read and compression on write.
+//!
+//! ## What is copied
+//!
+//! A TSV file with the 13 op-log columns is copied as text: every column of every row is
+//! written back as it was read, including operations the replay does not model (`HEAD`,
+//! `GET_RANGE`, `DELETE_PREFIX`, ...); only `idx` is renumbered to the position in the output.
+//! Any other input (JSONL, a TSV with another header, a file with more columns) goes through
+//! `OpLogStreamReader`, which does not carry every column: the output is a *reduced copy*, and
+//! the functions say so in their report ([`OplogCopyReport::reduced`]).
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -73,7 +82,7 @@ impl PartialOrd for MergeEntry {
 impl Ord for MergeEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Reversed for min-heap
-        (other.record.entry.start, other.worker_id).cmp(&(self.record.entry.start, self.worker_id))
+        (other.record.start, other.worker_id).cmp(&(self.record.start, self.worker_id))
     }
 }
 
@@ -91,12 +100,28 @@ impl Ord for MergeEntry {
 /// * `keep_worker_files` - If true, keep individual worker files; if false, delete them
 ///
 /// # Returns
-/// Path to the merged op-log file
+/// Path to the merged op-log file. If a worker file could not be copied as it is (see the
+/// module documentation) the merge says so with a warning; use
+/// [`merge_worker_oplogs_report`] to get that as a value.
 pub fn merge_worker_oplogs(
     base_path: &Path,
     num_workers: usize,
     keep_worker_files: bool,
 ) -> Result<PathBuf> {
+    let (path, report) = merge_worker_oplogs_report(base_path, num_workers, keep_worker_files)?;
+    if let Some(reason) = &report.reduced {
+        warn!("{} (the merged op-log is a reduced copy)", reason);
+    }
+    Ok(path)
+}
+
+/// [`merge_worker_oplogs`], returning what was copied too.
+pub fn merge_worker_oplogs_report(
+    base_path: &Path,
+    num_workers: usize,
+    keep_worker_files: bool,
+) -> Result<(PathBuf, OplogCopyReport)> {
+    let mut reduced: Option<String> = None;
     info!(
         "Merging {} worker op-log files using streaming k-way merge...",
         num_workers
@@ -113,6 +138,11 @@ pub fn merge_worker_oplogs(
 
         let stream = OplogRecordReader::open(&worker_path)
             .with_context(|| format!("Failed to open worker file: {}", worker_path.display()))?;
+        if reduced.is_none() {
+            reduced = stream
+                .reduced_reason()
+                .map(|r| format!("{}: {}", worker_path.display(), r));
+        }
         streams.push((worker_id, stream));
     }
 
@@ -184,64 +214,82 @@ pub fn merge_worker_oplogs(
         info!("Removed {} worker files", num_workers);
     }
 
-    Ok(output_path)
+    Ok((
+        output_path,
+        OplogCopyReport {
+            entries: output_count,
+            reduced,
+        },
+    ))
+}
+
+/// What a sort or merge wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OplogCopyReport {
+    /// Rows written
+    pub entries: u64,
+    /// `None` if every row was copied as text (a 13-column TSV). Otherwise why the output is
+    /// only a reduced copy: columns the input cannot give (`thread`, `client_id`, `n_objects`,
+    /// `first_byte`, `end`) are written as defaults (0, empty, 1, empty, empty), `HEAD` is
+    /// written as `STAT`, and `start` is written in RFC 3339 form.
+    pub reduced: Option<String>,
 }
 
 /// The header line of the op-log files this module writes (13 tab-separated columns).
 const OPLOG_HEADER: &str =
     "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns";
 
-/// The columns of the 13-column op-log format that `OpLogEntry` does not carry, plus the
-/// original text of `start` and `duration_ns`, so that merging or sorting a TSV file
-/// writes every column back as it was read (only `idx` is renumbered).
+/// One op-log row as text: the 13 columns in the standard order, and the parsed `start` that
+/// the rows are ordered by. Merging or sorting a 13-column TSV writes every column back as it
+/// was read (only `idx` is renumbered), so nothing depends on which operations the replay
+/// models.
 #[derive(Debug, Clone)]
 pub struct OplogRecord {
-    /// The parsed entry (its `idx` is the index in the input file)
-    pub entry: OpLogEntry,
-    /// `thread` column, as text
-    pub thread: String,
-    /// `client_id` column, as text
-    pub client_id: String,
-    /// `n_objects` column, as text
-    pub n_objects: String,
-    /// `first_byte` column, as text (empty when the input has none)
-    pub first_byte: String,
-    /// `end` column, as text (empty when the input has none)
-    pub end: String,
-    /// `start` column, as text, so that its precision is not changed
-    pub start_text: String,
-    /// `duration_ns` column, as text
-    pub duration_text: String,
+    /// The `start` column, parsed (the sort key)
+    pub start: DateTime<Utc>,
+    /// The 13 columns as text, in the order of [`TSV_COLUMNS`] (`idx` first)
+    pub columns: [String; 13],
 }
 
 impl OplogRecord {
     /// A record for an entry read from a format without the extra columns (JSONL, or a TSV
-    /// with another header): thread 0, no client_id, one object, no first_byte and no end.
+    /// with another header): thread 0, no client_id, one object, no first_byte and no end;
+    /// `HEAD` becomes `STAT` and `start` is written in RFC 3339 form. This is a reduced copy.
     pub fn from_entry(entry: OpLogEntry) -> Self {
         let start_text = entry
             .start
             .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-        let duration_text = entry.duration_ns.unwrap_or(0).to_string();
-        Self {
-            entry,
-            thread: "0".to_string(),
-            client_id: String::new(),
-            n_objects: "1".to_string(),
-            first_byte: String::new(),
-            end: String::new(),
+        let columns = [
+            entry.idx.to_string(),
+            "0".to_string(),
+            entry.op.to_string(),
+            String::new(),
+            "1".to_string(),
+            entry.bytes.to_string(),
+            entry.endpoint,
+            entry.file,
+            entry.error.unwrap_or_default(),
             start_text,
-            duration_text,
+            String::new(),
+            String::new(),
+            entry.duration_ns.unwrap_or(0).to_string(),
+        ];
+        Self {
+            start: entry.start,
+            columns,
         }
     }
 }
 
 /// Reads op-log rows with all 13 columns.
 ///
-/// A TSV file whose header names the 13 columns is read here, column by column. Any other
-/// file (JSONL, or a TSV with another header such as a Warp CSV) goes through
-/// `OpLogStreamReader`, and its rows get the defaults of [`OplogRecord::from_entry`].
+/// A TSV file whose header names the 13 columns is read here, column by column, as text. Any
+/// other file (JSONL, or a TSV with another header such as a Warp CSV) goes through
+/// `OpLogStreamReader`, and its rows get the defaults of [`OplogRecord::from_entry`]; see
+/// [`OplogRecordReader::reduced_reason`].
 pub struct OplogRecordReader {
     inner: RecordSource,
+    reduced: Option<String>,
 }
 
 enum RecordSource {
@@ -253,7 +301,8 @@ enum RecordSource {
     Stream(OpLogStreamReader),
 }
 
-const TSV_COLUMNS: [&str; 13] = [
+/// The columns of the 13-column op-log format, in order.
+pub const TSV_COLUMNS: [&str; 13] = [
     "idx",
     "thread",
     "op",
@@ -274,6 +323,11 @@ impl OplogRecordReader {
     pub fn open(path: &Path) -> Result<Self> {
         let name = path.to_string_lossy();
         let is_tsv = name.ends_with(".tsv") || name.ends_with(".tsv.zst");
+        let reduced = if is_tsv {
+            "its header does not name the 13 op-log columns".to_string()
+        } else {
+            "it is not a TSV file (JSONL and CSV rows carry only some of the columns)".to_string()
+        };
         if is_tsv {
             let file = File::open(path)
                 .with_context(|| format!("Failed to open file: {}", path.display()))?;
@@ -285,25 +339,42 @@ impl OplogRecordReader {
             let mut lines = reader.lines();
             if let Some(header) = lines.next() {
                 let header = header?;
-                let columns: HashMap<String, usize> = header
+                let names: Vec<String> = header
                     .split('\t')
+                    .map(|h| h.trim().to_lowercase())
+                    .collect();
+                let columns: HashMap<String, usize> = names
+                    .iter()
                     .enumerate()
-                    .map(|(i, h)| (h.trim().to_lowercase(), i))
+                    .map(|(i, h)| (h.clone(), i))
                     .collect();
                 if TSV_COLUMNS.iter().all(|c| columns.contains_key(*c)) {
+                    let extra = names.len().saturating_sub(TSV_COLUMNS.len());
                     return Ok(Self {
                         inner: RecordSource::Tsv {
                             lines,
                             columns,
                             line_no: 1,
                         },
+                        reduced: (extra > 0).then(|| {
+                            format!(
+                                "its header has {extra} column(s) beyond the 13 op-log columns, which are not copied"
+                            )
+                        }),
                     });
                 }
             }
         }
         Ok(Self {
             inner: RecordSource::Stream(OpLogStreamReader::from_file(path)?),
+            reduced: Some(reduced),
         })
+    }
+
+    /// Why the rows of this file cannot be copied as they are, or `None` if they can (a TSV
+    /// with the 13 columns). The output of a sort or merge of such a file is a reduced copy.
+    pub fn reduced_reason(&self) -> Option<&str> {
+        self.reduced.as_deref()
     }
 }
 
@@ -332,6 +403,8 @@ impl Iterator for OplogRecordReader {
     }
 }
 
+/// Read one TSV row as text. Only `start` is parsed (it is the sort key); the operation is
+/// kept as written, so operations the replay does not model are copied like any other.
 fn parse_tsv_record(
     line: &str,
     columns: &HashMap<String, usize>,
@@ -345,68 +418,21 @@ fn parse_tsv_record(
             .copied()
             .unwrap_or("")
     };
-    let num = |name: &str| -> Result<u64> {
-        let text = get(name);
-        if text.is_empty() {
-            return Ok(0);
-        }
-        text.parse::<u64>()
-            .with_context(|| format!("line {line_no}: invalid {name} value '{text}'"))
-    };
-    let op = get("op")
-        .parse::<OpType>()
-        .with_context(|| format!("line {line_no}: invalid operation '{}'", get("op")))?;
     let start_text = get("start");
     let start = DateTime::parse_from_rfc3339(start_text)
         .with_context(|| format!("line {line_no}: invalid start value '{start_text}'"))?
         .with_timezone(&Utc);
-    let duration_text = get("duration_ns");
-    let entry = OpLogEntry {
-        idx: num("idx")?,
-        op,
-        bytes: num("bytes")?,
-        endpoint: get("endpoint").to_string(),
-        file: get("file").to_string(),
-        start,
-        duration_ns: if duration_text.is_empty() {
-            None
-        } else {
-            Some(num("duration_ns")?)
-        },
-        error: Some(get("error").to_string()).filter(|e| !e.is_empty()),
-    };
-    Ok(OplogRecord {
-        entry,
-        thread: get("thread").to_string(),
-        client_id: get("client_id").to_string(),
-        n_objects: get("n_objects").to_string(),
-        first_byte: get("first_byte").to_string(),
-        end: get("end").to_string(),
-        start_text: start_text.to_string(),
-        duration_text: duration_text.to_string(),
-    })
+    let columns: [String; 13] = std::array::from_fn(|i| get(TSV_COLUMNS[i]).to_string());
+    Ok(OplogRecord { start, columns })
 }
 
-/// Helper function to write a record to the encoder: all 13 columns, `idx` renumbered.
+/// Helper function to write a record to the encoder: all 13 columns as text, `idx` renumbered.
 fn write_entry<W: Write>(encoder: &mut W, record: &OplogRecord, idx: u64) -> Result<()> {
-    let entry = &record.entry;
-    writeln!(
-        encoder,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        idx,
-        record.thread,
-        entry.op,
-        record.client_id,
-        record.n_objects,
-        entry.bytes,
-        entry.endpoint,
-        entry.file,
-        entry.error.as_deref().unwrap_or(""),
-        record.start_text,
-        record.first_byte,
-        record.end,
-        record.duration_text
-    )?;
+    write!(encoder, "{idx}")?;
+    for column in &record.columns[1..] {
+        write!(encoder, "\t{column}")?;
+    }
+    writeln!(encoder)?;
     Ok(())
 }
 
@@ -425,7 +451,7 @@ pub fn check_oplog_sorted(
     path: &Path,
     max_lines: Option<usize>,
 ) -> Result<(bool, usize, Option<usize>)> {
-    let stream = OpLogStreamReader::from_file(path)
+    let stream = OplogRecordReader::open(path)
         .with_context(|| format!("Failed to open op-log file: {}", path.display()))?;
 
     let mut prev_time: Option<DateTime<Utc>> = None;
@@ -463,11 +489,18 @@ pub fn check_oplog_sorted(
 /// * `output_path` - Path for sorted output file (will be zstd-compressed)
 /// * `window_size` - Number of entries to buffer (default: 10000)
 ///
+/// Rows are copied as text (see the module documentation): only `idx` is renumbered, to the
+/// position in the output. The returned report says whether the output is a reduced copy.
+///
 /// # Algorithm
-/// 1. Read entries into a sorted window buffer (Vec<OpLogEntry>)
+/// 1. Read entries into a sorted window buffer (Vec<OplogRecord>)
 /// 2. When window is full, output the earliest entry
 /// 3. At EOF, output all remaining entries in sorted order
-pub fn sort_oplog_file(input_path: &Path, output_path: &Path, window_size: usize) -> Result<()> {
+pub fn sort_oplog_file(
+    input_path: &Path,
+    output_path: &Path,
+    window_size: usize,
+) -> Result<OplogCopyReport> {
     info!(
         "Sorting op-log file: {} -> {} (window_size={})",
         input_path.display(),
@@ -477,6 +510,7 @@ pub fn sort_oplog_file(input_path: &Path, output_path: &Path, window_size: usize
 
     let stream = OplogRecordReader::open(input_path)
         .with_context(|| format!("Failed to open input file: {}", input_path.display()))?;
+    let reduced = stream.reduced_reason().map(str::to_owned);
 
     // Create output file with zstd compression
     let output_file = File::create(output_path)
@@ -496,7 +530,7 @@ pub fn sort_oplog_file(input_path: &Path, output_path: &Path, window_size: usize
 
         // Insert into sorted position: after the entries with the same start, so that
         // equal starts keep their input order
-        let insert_pos = window.partition_point(|e| e.entry.start <= record.entry.start);
+        let insert_pos = window.partition_point(|e| e.start <= record.start);
         window.insert(insert_pos, record);
 
         // If window is full, output the earliest entry
@@ -520,7 +554,10 @@ pub fn sort_oplog_file(input_path: &Path, output_path: &Path, window_size: usize
         output_count,
         output_path.display()
     );
-    Ok(())
+    Ok(OplogCopyReport {
+        entries: output_count,
+        reduced,
+    })
 }
 
 #[cfg(test)]
@@ -621,5 +658,208 @@ mod tests {
         assert_eq!(cols[3], "");
         assert_eq!(cols[10], "");
         assert_eq!(cols[11], "");
+    }
+
+    // ---- Issue #91: sort and merge copy rows as text ------------------------------------
+
+    /// The row text without its `idx` column.
+    fn without_idx(line: &str) -> String {
+        line.split_once('\t').unwrap().1.to_string()
+    }
+
+    /// Made-up rows in the shape of the issue: a HEAD, a LIST of two objects, operations the
+    /// replay does not model, distinct thread ids and client ids, measured first_byte and end,
+    /// and start times in more than one notation. Not in start order.
+    fn issue_rows() -> Vec<String> {
+        vec![
+            "9\t7981520858864097140\tLIST\t\t2\t0\ts3://bkt\tbkt/\t\t2030-05-05T10:00:03.500000000Z\t\t\t789226".to_string(),
+            "4\t5357406925723651718\tHEAD\t\t1\t9\ts3://bkt\tbkt/data/x\t\t2030-05-05T10:00:01.449324038Z\t\t2030-05-05T10:00:01.463989263Z\t14665225".to_string(),
+            "5\t42\tGET_RANGE\tclient-7\t1\t512\ts3://bkt\tbkt/data/y\t\t2030-05-05T10:00:02.000000000Z\t2030-05-05T10:00:02.000300000Z\t2030-05-05T10:00:02.000900000Z\t900000".to_string(),
+            "6\t42\tDELETE_PREFIX\tclient-7\t3\t0\tfile://\t/tmp/dir/\t\t2030-05-05T10:00:02.500+00:00\t\t\t12".to_string(),
+            "7\t43\tPUT\tclient-8\t1\t100\tfile://\t/tmp/z\tdisk full\t2030-05-05T10:00:04Z\t2030-05-05T10:00:04.000100000Z\t2030-05-05T10:00:04.000200000Z\t200000".to_string(),
+        ]
+    }
+
+    #[test]
+    fn sort_copies_rows_as_text_whatever_the_operation() {
+        let dir = scratch_dir();
+        let input = dir.path().join("in.tsv");
+        let output = dir.path().join("out.tsv.zst");
+        let rows = issue_rows();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        write_plain(&input, &refs);
+        let report = sort_oplog_file(&input, &output, 10).unwrap();
+        assert_eq!(report.entries, 5);
+        assert_eq!(report.reduced, None, "a 13-column TSV is copied as it is");
+
+        let lines = read_zst_lines(&output);
+        assert_eq!(lines[0], HEADER);
+        // in start order: HEAD (1.449), GET_RANGE (2.0), DELETE_PREFIX (2.5), LIST (3.5), PUT (4.0)
+        let order = [1usize, 2, 3, 0, 4];
+        for (out_idx, &in_idx) in order.iter().enumerate() {
+            assert_eq!(
+                without_idx(&lines[1 + out_idx]),
+                without_idx(&rows[in_idx]),
+                "row {out_idx} is not the input row {in_idx} as text"
+            );
+            // idx is the position in the output
+            assert!(lines[1 + out_idx].starts_with(&format!("{out_idx}\t")));
+        }
+        // the things the issue lists, spelled out
+        assert!(
+            lines[1].contains("\tHEAD\t"),
+            "HEAD stays HEAD: {}",
+            lines[1]
+        );
+        assert!(lines[1].starts_with("0\t5357406925723651718\t"));
+        assert!(
+            lines[4].contains("\tLIST\t\t2\t0\t"),
+            "n_objects of the LIST: {}",
+            lines[4]
+        );
+        assert!(lines[2].contains("\tGET_RANGE\t"));
+        assert!(lines[3].contains("\tDELETE_PREFIX\t"));
+        assert!(
+            lines[3].contains("2030-05-05T10:00:02.500+00:00"),
+            "start notation kept"
+        );
+        assert!(lines[5].contains("\tdisk full\t"));
+    }
+
+    #[test]
+    fn sort_of_a_log_already_in_order_gives_the_same_rows_byte_for_byte() {
+        let dir = scratch_dir();
+        let input = dir.path().join("in.tsv");
+        let output = dir.path().join("out.tsv.zst");
+        let mut rows = issue_rows();
+        rows.sort_by(|a, b| {
+            let start = |r: &str| r.split('\t').nth(9).unwrap().to_string();
+            DateTime::parse_from_rfc3339(&start(a))
+                .unwrap()
+                .cmp(&DateTime::parse_from_rfc3339(&start(b)).unwrap())
+        });
+        // number the rows as the sort will
+        let rows: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{i}\t{}", without_idx(r)))
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        write_plain(&input, &refs);
+        sort_oplog_file(&input, &output, 10).unwrap();
+        let lines = read_zst_lines(&output);
+        assert_eq!(&lines[1..], &rows[..]);
+    }
+
+    #[test]
+    fn merge_copies_rows_as_text_whatever_the_operation() {
+        let dir = scratch_dir();
+        let base = dir.path().join("merged.tsv");
+        let rows = issue_rows();
+        write_plain(
+            &worker_oplog_path(&base, 0),
+            &[rows[1].as_str(), rows[3].as_str()],
+        );
+        write_plain(
+            &worker_oplog_path(&base, 1),
+            &[rows[2].as_str(), rows[0].as_str(), rows[4].as_str()],
+        );
+        let (out, report) = merge_worker_oplogs_report(&base, 2, true).unwrap();
+        assert_eq!(report.reduced, None);
+        let lines = read_zst_lines(&out);
+        assert_eq!(lines.len(), 6);
+        // both worker files are in start order, as the k-way merge assumes
+        let expected = [1usize, 2, 3, 0, 4];
+        for (i, &r) in expected.iter().enumerate() {
+            assert_eq!(without_idx(&lines[1 + i]), without_idx(&rows[r]), "row {i}");
+        }
+    }
+
+    #[test]
+    fn a_header_with_the_columns_in_another_order_is_copied_in_the_standard_order() {
+        let dir = scratch_dir();
+        let input = dir.path().join("in.tsv");
+        let output = dir.path().join("out.tsv.zst");
+        // same 13 columns, start and op first
+        std::fs::write(
+            &input,
+            "start\top\tidx\tthread\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tfirst_byte\tend\tduration_ns\n\
+             2030-01-01T00:00:00Z\tHEAD\t3\t17\tc\t1\t9\ts3://b\tb/k\t\t\t\t5\n",
+        )
+        .unwrap();
+        let report = sort_oplog_file(&input, &output, 10).unwrap();
+        assert_eq!(report.reduced, None);
+        let lines = read_zst_lines(&output);
+        assert_eq!(
+            lines[1],
+            "0\t17\tHEAD\tc\t1\t9\ts3://b\tb/k\t\t2030-01-01T00:00:00Z\t\t\t5"
+        );
+    }
+
+    #[test]
+    fn an_input_that_cannot_be_copied_as_text_is_reported_as_a_reduced_copy() {
+        let dir = scratch_dir();
+        let output = dir.path().join("out.tsv.zst");
+
+        // JSONL
+        let jsonl = dir.path().join("in.jsonl");
+        std::fs::write(
+            &jsonl,
+            "{\"op\":\"GET\",\"bytes\":10,\"endpoint\":\"file://\",\"file\":\"x\",\"start\":\"2030-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let report = sort_oplog_file(&jsonl, &output, 10).unwrap();
+        let reason = report.reduced.expect("JSONL gives a reduced copy");
+        assert!(reason.contains("not a TSV"), "{reason}");
+
+        // a TSV with another header
+        let other = dir.path().join("other.tsv");
+        std::fs::write(
+            &other,
+            "operation\tfile\tbytes\tduration_ns\tstart\nGET\tx\t10\t5\t2030-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+        let report = sort_oplog_file(&other, &output, 10).unwrap();
+        assert!(report.reduced.unwrap().contains("13 op-log columns"));
+
+        // more columns than the 13: the extra ones are not copied, and that is said
+        let wide = dir.path().join("wide.tsv");
+        std::fs::write(&wide, format!("{HEADER}\textra\n{ROW_B}\tmore\n")).unwrap();
+        let report = sort_oplog_file(&wide, &output, 10).unwrap();
+        assert!(report.reduced.unwrap().contains("beyond the 13"));
+        let lines = read_zst_lines(&output);
+        assert_eq!(without_idx(&lines[1]), without_idx(ROW_B));
+    }
+
+    #[test]
+    fn a_row_with_no_valid_start_is_an_error_naming_its_line() {
+        let dir = scratch_dir();
+        let input = dir.path().join("in.tsv");
+        let output = dir.path().join("out.tsv.zst");
+        write_plain(
+            &input,
+            &[ROW_A, "1\t0\tGET\t\t1\t1\tfile://\tx\t\tyesterday\t\t\t1"],
+        );
+        let err = sort_oplog_file(&input, &output, 10)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 3") && err.contains("start"), "{err}");
+    }
+
+    #[test]
+    fn the_sort_check_accepts_operations_the_replay_does_not_model() {
+        let dir = scratch_dir();
+        let input = dir.path().join("in.tsv");
+        let rows = issue_rows();
+        write_plain(
+            &input,
+            &[rows[1].as_str(), rows[2].as_str(), rows[3].as_str()],
+        );
+        assert_eq!(check_oplog_sorted(&input, None).unwrap(), (true, 3, None));
+        write_plain(&input, &[rows[2].as_str(), rows[1].as_str()]);
+        assert_eq!(
+            check_oplog_sorted(&input, None).unwrap(),
+            (false, 2, Some(2))
+        );
     }
 }

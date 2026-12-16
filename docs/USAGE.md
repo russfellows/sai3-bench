@@ -1483,6 +1483,26 @@ Operation logs are NOT sorted during capture due to concurrent writes. To sort c
 ./sai3-bench replay --op-log /data/oplogs/trace-agent1.sorted.tsv.zst --dry-run
 ```
 
+**What sort and merge write**:
+
+- A TSV with the 13 op-log columns is **copied as it is**: every column of every row is written
+  back as text, exactly as it was read (`thread`, `client_id`, `n_objects`, `first_byte`, `end`,
+  the notation of the timestamps, `HEAD` as `HEAD`), including rows whose operation the replay does
+  not model (`GET_RANGE`, `DELETE_PREFIX`, ...). Only `idx` changes: it is renumbered to the row's
+  position in the output, so it differs from the input where the input was not in start order.
+  The sort needs only a valid `start` in each row (an unreadable one is an error that names the
+  line). Columns are written in the standard order; if the input header has the 13 columns in
+  another order the values are kept and put in the standard order.
+- Any **other input** (JSONL, CSV, a TSV with another header, or a header with columns beyond the 13)
+  gives a **reduced copy**, and `sort` says so (`REDUCED COPY: ...`) after each file. Such rows do
+  not carry every column: `thread` is written as 0, `client_id` empty, `n_objects` as 1,
+  `first_byte` and `end` empty, `HEAD` as `STAT`, `start` in RFC 3339 form, and a missing
+  duration as 0. Do not use a reduced copy for analysis that depends on those columns.
+- The same applies to the merge of the per-worker op-logs of a multi-process run (a reduced copy
+  is reported with a warning).
+- The sort is a window sort (`--window-size`, 10000 rows): it fully orders a log whose disorder
+  stays within the window.
+
 **Benefits of Sorting**:
 
 - Better compression (sorted files are ~30-40% smaller)

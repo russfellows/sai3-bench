@@ -310,6 +310,11 @@ enum Commands {
     /// Creates new sorted files with ".sorted" suffix before extension.
     /// Original files are not modified.
     ///
+    /// A TSV file with the 13 op-log columns is copied as it is: every column of every row
+    /// is kept (including HEAD and operations such as GET_RANGE or DELETE_PREFIX); only idx
+    /// is renumbered to the position in the output. Any other input (JSONL, CSV, another
+    /// TSV header) gives a reduced copy, and the command says so.
+    ///
     /// Examples:
     ///   sai3-bench sort --files /tmp/ops.tsv.zst
     ///   sai3-bench sort --files worker0.tsv.zst worker1.tsv.zst worker2.tsv.zst
@@ -1566,6 +1571,29 @@ fn validate_uri(uri: &str) -> Result<String> {
 // Commands implementations - Multi-backend support
 // -----------------------------------------------------------------------------
 
+/// Say what a sort wrote: rows copied as they are, or a reduced copy (and why).
+fn print_sort_report(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    report: &sai3_bench::oplog_merge::OplogCopyReport,
+) {
+    match &report.reduced {
+        None => println!(
+            "Sorted {} -> {}: {} rows copied as they are (only idx is renumbered)",
+            input.display(),
+            output.display(),
+            report.entries
+        ),
+        Some(reason) => println!(
+            "Sorted {} -> {}: {} rows. REDUCED COPY: {}. The thread, client_id, n_objects, first_byte and end columns are written as 0, empty, 1, empty and empty, HEAD is written as STAT, and start is written in RFC 3339 form",
+            input.display(),
+            output.display(),
+            report.entries,
+            reason
+        ),
+    }
+}
+
 fn sort_oplog_files(
     files: &[std::path::PathBuf],
     in_place: bool,
@@ -1592,7 +1620,7 @@ fn sort_oplog_files(
         let output_path = if in_place {
             // Create temp file, then rename
             let temp_path = file_path.with_extension("tmp.zst");
-            oplog_merge::sort_oplog_file(file_path, &temp_path, window_size)
+            let report = oplog_merge::sort_oplog_file(file_path, &temp_path, window_size)
                 .with_context(|| format!("Failed to sort file: {}", file_path.display()))?;
 
             // Replace original with sorted
@@ -1605,6 +1633,7 @@ fn sort_oplog_files(
             })?;
 
             info!("✓ Sorted in-place: {}", file_path.display());
+            print_sort_report(file_path, file_path, &report);
             continue;
         } else {
             // Create .sorted version
@@ -1628,7 +1657,7 @@ fn sort_oplog_files(
             file_path.with_file_name(sorted_name)
         };
 
-        oplog_merge::sort_oplog_file(file_path, &output_path, window_size)
+        let report = oplog_merge::sort_oplog_file(file_path, &output_path, window_size)
             .with_context(|| format!("Failed to sort file: {}", file_path.display()))?;
 
         info!(
@@ -1636,6 +1665,7 @@ fn sort_oplog_files(
             file_path.display(),
             output_path.display()
         );
+        print_sort_report(file_path, &output_path, &report);
     }
 
     info!("Successfully sorted {} file(s)", files.len());

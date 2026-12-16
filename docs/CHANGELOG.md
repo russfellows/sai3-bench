@@ -21,6 +21,15 @@ All notable changes to sai3-bench are documented in this file.
   The object is the destination URI after `--target` or `--remap`. It holds in best-effort mode
   too. This is the default; `--no-object-order` turns it off (`--object-order`, added earlier on
   this branch and not in a release, is still accepted).
+- **`sort` and the worker op-log merge copy rows as text (#91).** The 13 columns were already kept
+  for a TSV input, but `HEAD` still became `STAT` and a row with an operation the reader does not
+  model (`GET_RANGE`, `DELETE_PREFIX`, ...) made the sort fail. Rows of a 13-column TSV are now
+  copied as text whatever their operation; only `idx` is renumbered (to the position in the
+  output, documented). The `sort` check used by `replay --dry-run` accepts such rows too. Any other
+  input (JSONL, CSV, another header, extra columns) still gives a reduced copy, now reported
+  plainly by `sort` ("REDUCED COPY: ...") and in the guide. Library: `sort_oplog_file` returns an
+  `OplogCopyReport`, `merge_worker_oplogs_report` is added, and `OplogRecord` holds the 13 columns
+  as text.
 - **`replay --config` takes the settings as the guide shows them, and rejects what it does not
   know (#110).** The guide wrote the settings under `replay:`, but the program read them at the top
   level and dropped everything else without a message, so a file written as documented was
