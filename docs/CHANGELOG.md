@@ -139,6 +139,9 @@ All notable changes to sai3-bench are documented in this file.
   control messages now grows with the number of agents (it held 64: releasing more agents in one loop could
   overwrite releases not yet read). An agent that fails while the others are still starting is reported as
   "failed during startup" (it was "failed configuration validation").
+- **A lost agent is reported in plain words.** When an agent dies or the connection to it breaks, the error opened with
+  "h2 protocol error: error reading a body from connection". It now opens with "the agent stopped or the connection to
+  it was lost" and keeps the technical text after it.
 - **No endless waits.** New limits (see `docs/USAGE.md`, "Distributed runs: what is waited for"): the ping
   (5 s), the pre-flight validation and the opening of the workload stream (`distributed.agent_ready_timeout`),
   an agent that closes its stream without finishing, and an accepted agent that stays silent for 600 s

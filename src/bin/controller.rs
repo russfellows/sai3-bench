@@ -3628,7 +3628,12 @@ async fn run_distributed_workload(
                                     break;
                                 }
                                 Err(e) => {
-                                    return Err(anyhow::anyhow!("Stream error: {}", e));
+                                    // Plain words first; the technical text (often just "h2 protocol
+                                    // error: error reading a body from connection") after it.
+                                    return Err(anyhow::anyhow!(
+                                        "the agent stopped or the connection to it was lost ({})",
+                                        e
+                                    ));
                                 }
                             }
                         }
@@ -3700,7 +3705,7 @@ async fn run_distributed_workload(
                     completed: true,
                     final_summary: None,
                     status: 3, // ERROR
-                    error_message: format!("Agent workload failed: {}", e),
+                    error_message: format!("{}", e),
                     in_prepare_phase: false,
                     prepare_objects_created: 0,
                     prepare_objects_total: 0,

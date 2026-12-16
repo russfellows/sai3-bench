@@ -660,6 +660,11 @@ fn agent_killed_in_the_middle_of_a_stage_is_reported() {
     agent.kill(libc::SIGKILL);
     let out = ctl.finish(Duration::from_secs(60), || agent_logs(&[&agent]));
     assert_failed_naming_agent(&out, &agent, t0, Duration::from_secs(40));
+    let text = text_of(&out, &[&agent]);
+    assert!(
+        text.contains("failed: the agent stopped or the connection to it was lost ("),
+        "the message must open with plain words, the technical text after them:\n{text}"
+    );
 }
 
 /// A stopped process keeps its TCP connection but answers nothing, not even HTTP/2 PINGs:
