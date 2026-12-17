@@ -130,6 +130,21 @@ All notable changes to sai3-bench are documented in this file.
   10 s "start countdown" before its first barrier release when the job uses stages (the countdown only
   matters for the legacy format); a 2 s job takes about 10 s less than before. `--start-delay` has no effect on
   stage runs.
+- **A stopped job really stops, and the agent is busy until it has.** After an abort (the ABORT command, the abort call,
+  RESET, GOODBYE, or a lost connection) the agent used to say it was free within 5 s at most, but the job kept loading
+  the storage until its stage ended: a job started soon after an aborted one was measured on top of the old load,
+  and its results looked valid. **Results of runs that were started within the stage time of an aborted run on the
+  same agents, without restarting the agents, are suspect.** Now no operation starts after the stop, those under way
+  finish, and only when the last one and every task of the job have ended does the agent accept the next job. Until
+  then it refuses with "an earlier job is still stopping" and says how many operations it waits for. There is no
+  time limit: an operation that never returns keeps the agent busy, and restarting the agent is then the right
+  answer. This holds for every kind of stage. A custom command is told to stop together with everything it started
+  (SIGTERM to its process group, SIGKILL after 5 s). The same wait follows a job that failed, and an operation that
+  was given up after a timeout counts until it really returns. A validation whose controller has gone also has to end
+  before a job is accepted. An agent whose controller falls silent (powered off, network cut) noticed that after 40 s
+  at most, but its job ran on all the same; it stops now. (also in v0.9.0)
+- **A crash in a stage is reported.** The agent went on saying RUNNING for ever, so the run never ended. The controller now
+  gets an error that names the stage, and the agent is free again. (also in v0.9.0)
 - **An agent no longer stays "busy" for ever, and a connection can only act on its own job.** Every job the agent
   accepts now gets a number, kept with the agent's state, and a task may change the state, set the error text or
   send an abort only while its own job is the current one (checked under the same lock as the change). This fixes
@@ -139,8 +154,7 @@ All notable changes to sai3-bench are documented in this file.
   connection stayed open (it is released at once now); (3) GOODBYE, RESET, ABORT, a barrier release or the
   clean-up after a closed stream, coming from a connection that does not own the running job (an old controller,
   or one whose job was refused), stopped or reset another controller's job. The separate abort call still works
-  on whatever is running, but the timer it leaves behind, which after 15 s reset the agent under the job that
-  followed, now only acts on the aborted job.
+  on whatever is running.
 - **An agent that waited past its barrier timeout accepts the release.** The wait accepted a release only if its
   sequence was at least the agent's own retry counter, but a release carries only the barrier (stage) number, so
   after one timeout (`agent_barrier_timeout`, 120 s by default) an agent at barrier 0 ignored the release for ever

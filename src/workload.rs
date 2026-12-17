@@ -209,17 +209,17 @@ pub fn create_store_for_uri_with_config(
     range_config: Option<&crate::config::RangeEngineConfig>,
     page_cache_mode: Option<crate::config::PageCacheMode>,
 ) -> anyhow::Result<Box<dyn ObjectStore>> {
-    Ok(with_op_logger(build_configured_store(
-        uri,
-        range_config,
-        page_cache_mode,
-    )?))
+    Ok(crate::job_gate::gated(with_op_logger(
+        build_configured_store(uri, range_config, page_cache_mode)?,
+    )))
 }
 
 /// Create the configured ObjectStore for `uri` WITHOUT op-log wrapping (replay helpers,
 /// which must not record their own operations in an active op-log).
 pub fn create_store_for_uri_unlogged(uri: &str) -> anyhow::Result<Box<dyn ObjectStore>> {
-    build_configured_store(uri, None, None)
+    Ok(crate::job_gate::gated(build_configured_store(
+        uri, None, None,
+    )?))
 }
 
 /// Build the configured (never op-log-wrapped) ObjectStore for `uri`.
@@ -378,7 +378,9 @@ pub fn create_store_from_config(
                 config.page_cache_mode,
             )?;
             // Coerce Arc<MultiEndpointStore> to Box<dyn ObjectStore>
-            return Ok(Box::new(ArcMultiEndpointWrapper(multi_store)));
+            return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
+            multi_store,
+        ))));
         }
     }
 
@@ -394,7 +396,9 @@ pub fn create_store_from_config(
             config.range_engine.as_ref(),
             config.page_cache_mode,
         )?;
-        return Ok(Box::new(ArcMultiEndpointWrapper(multi_store)));
+        return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
+            multi_store,
+        ))));
     }
 
     // Priority 2.5: S3_ENDPOINT_URIS environment variable fallback
@@ -411,7 +415,9 @@ pub fn create_store_from_config(
                 "Using S3_ENDPOINT_URIS env var fallback: {} endpoint(s)",
                 store.endpoint_count()
             );
-            return Ok(Box::new(ArcMultiEndpointWrapper(Arc::new(store))));
+            return Ok(crate::job_gate::gated(Box::new(
+                ArcMultiEndpointWrapper(Arc::new(store)),
+            )));
         }
     }
 
@@ -1957,7 +1963,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
 
         // v0.8.24: Create multi-endpoint store for pattern resolution if configured
         // This is needed to list objects distributed across multiple endpoints
-        let multi_store_for_resolution: Option<s3dlio::MultiEndpointStore> = if let Some(
+        let multi_store_for_resolution: Option<Box<dyn ObjectStore>> = if let Some(
             ref me_cfg,
         ) =
             cfg.multi_endpoint
@@ -1976,7 +1982,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         "Created MultiEndpointStore for pattern resolution ({} endpoints)",
                         me_cfg.endpoints.len()
                     );
-                    Some(store)
+                    Some(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
+                        Arc::new(store),
+                    ))))
                 }
                 Err(e) => {
                     warn!("Failed to create MultiEndpointStore for pattern resolution: {}. Falling back to single-endpoint.", e);
@@ -2004,7 +2012,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                     // Use multi-endpoint resolution whenever a multi_endpoint block is present.
                     let prefetch_result = if cfg.multi_endpoint.is_some() {
                         if let Some(ref multi_store) = multi_store_for_resolution {
-                            prefetch_uris_multi_endpoint(&uri, multi_store).await
+                            prefetch_uris_multi_endpoint(&uri, multi_store.as_ref()).await
                         } else {
                             prefetch_uris_multi_backend(&uri).await
                         }
@@ -2072,7 +2080,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                     // Use multi-endpoint resolution whenever a multi_endpoint block is present.
                     let prefetch_result = if cfg.multi_endpoint.is_some() {
                         if let Some(ref multi_store) = multi_store_for_resolution {
-                            prefetch_uris_multi_endpoint(&uri, multi_store).await
+                            prefetch_uris_multi_endpoint(&uri, multi_store.as_ref()).await
                         } else {
                             prefetch_uris_multi_backend(&uri).await
                         }
@@ -2115,7 +2123,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                     // Use multi-endpoint resolution whenever a multi_endpoint block is present.
                     let prefetch_result = if cfg.multi_endpoint.is_some() {
                         if let Some(ref multi_store) = multi_store_for_resolution {
-                            prefetch_uris_multi_endpoint(&uri, multi_store).await
+                            prefetch_uris_multi_endpoint(&uri, multi_store.as_ref()).await
                         } else {
                             prefetch_uris_multi_backend(&uri).await
                         }
@@ -2231,7 +2239,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     // v0.7.13: Add cancellation channel for progress task
     let (tx_cancel_progress, mut rx_cancel_progress) = tokio::sync::oneshot::channel::<()>();
 
-    let progress_handle = tokio::spawn(async move {
+    let progress_handle = crate::job_gate::spawn(async move {
         let progress_start = Instant::now();
         let update_interval = Duration::from_millis(100); // Update every 100ms
         let mut last_ops = 0u64;
@@ -2406,7 +2414,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
         let multi_store_for_stats = multi_store.clone();
         store_map.insert(
             MULTI_EP_STORE_KEY.to_string(),
-            Arc::new(Box::new(ArcMultiEndpointWrapper(multi_store)) as Box<dyn ObjectStore>),
+            Arc::new(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
+                multi_store,
+            )))),
         );
         multi_ep_put_store = Some(multi_store_for_stats);
     }
@@ -2445,7 +2455,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                 let error_tracker_clone = error_tracker.clone();
                 let ops_clone_for_early = live_ops.clone();
 
-                tokio::spawn(async move {
+                crate::job_gate::spawn(async move {
                     // Wait 5 seconds for workload warmup
                     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -2501,7 +2511,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
         let multi_ep_cache = multi_ep_cache.clone(); // Clone multi-endpoint cache for this worker
         let error_tracker = error_tracker.clone(); // Clone error tracker for this worker
 
-        handles.push(tokio::spawn(async move {
+        handles.push(crate::job_gate::spawn(async move {
             //let mut ws = WorkerStats::new();
             let mut ws: WorkerStats = Default::default();
 
@@ -3469,13 +3479,11 @@ async fn prefetch_uris_multi_backend(base_uri: &str) -> Result<Vec<String>> {
 /// * `multi_store` - The MultiEndpointStore to use for listing all endpoints
 async fn prefetch_uris_multi_endpoint(
     base_uri: &str,
-    multi_store: &s3dlio::MultiEndpointStore,
+    multi_store: &dyn ObjectStore,
 ) -> Result<Vec<String>> {
     // For shared storage (on-premises S3/NAS with multiple endpoints for load balancing),
     // all endpoints see the same files. We just need to list from any one endpoint.
     // The MultiEndpointStore.list() handles URI rewriting for relative paths.
-    use s3dlio::ObjectStore;
-
     if base_uri.contains('*') {
         let (list_prefix, recursive) = glob_list_params(base_uri);
         debug!(
@@ -3519,7 +3527,6 @@ async fn prefetch_uris_multi_endpoint(
         Ok(matched_uris)
     } else if base_uri.ends_with('/') {
         // Directory listing
-        use s3dlio::ObjectStore;
         multi_store.list(base_uri, false).await
     } else {
         // Exact URI - no special handling needed

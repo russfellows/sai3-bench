@@ -23,6 +23,7 @@ use s3dlio::object_store::store_for_uri;
 
 // v0.7.11: CPU utilization monitoring
 use sai3_bench::cpu_monitor::{CpuMonitor, CpuUtilization};
+use sai3_bench::job_gate::gate;
 
 pub mod pb {
     pub mod iobench {
@@ -58,6 +59,15 @@ fn ready_stats(agent_id: &str) -> LiveStats {
     }
 }
 
+/// Why no job is accepted while an earlier one is stopping
+fn still_stopping() -> String {
+    format!(
+        "Agent is busy: an earlier job is still stopping ({}). Try again when it has ended; if an operation never \
+         returns, restart the agent.",
+        gate().waiting_for()
+    )
+}
+
 /// Refuse a job: log the reason, remember it and tell the controller. Used for every reason
 /// to stop before the first stage, so the controller always learns the agent's own words
 /// (and does not have to wait for its startup timeout).
@@ -70,7 +80,7 @@ async fn reject_job(
 ) {
     error!("Control reader: rejecting job: {}", reason);
     state.set_error_for(job, reason.clone()).await;
-    state.release_job(job, false, "job refused").await;
+    state.give_up_job(job, "job refused").await;
     let _ = tx_stats.send(error_stats(agent_id, reason)).await;
 }
 
@@ -169,8 +179,6 @@ struct Cli {
 /// Agent state for workload management and cancellation
 #[derive(Clone)]
 struct AgentState {
-    /// Broadcast channel for abort signals (controller calls AbortWorkload)
-    abort_tx: broadcast::Sender<()>,
     /// Current workload state
     state: Arc<Mutex<WorkloadState>>,
     /// Error message (if state is Failed)
@@ -203,6 +211,9 @@ struct AgentState {
     /// (state change, error text, abort) checks its number under that same lock, so a task
     /// left over from an earlier job or connection can never act on a later job.
     job_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// True from the moment a job is accepted until nothing of it is left that could touch the storage. Only changed
+    /// while `state` is locked. The next job is accepted only when this is false, whatever `state` says.
+    job_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,10 +268,8 @@ enum WorkloadState {
 
 impl AgentState {
     fn new(agent_op_log_path: Option<std::path::PathBuf>) -> Self {
-        let (abort_tx, _) = broadcast::channel(16);
         let (barrier_release_tx, _) = broadcast::channel(16); // v0.8.26: Barrier release notifications
         Self {
-            abort_tx,
             state: Arc::new(Mutex::new(WorkloadState::Idle)),
             error_message: Arc::new(Mutex::new(None)),
             agent_op_log_path,
@@ -275,6 +284,7 @@ impl AgentState {
             stages: Arc::new(Mutex::new(None)),
             barrier_release_tx,
             job_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            job_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -484,14 +494,22 @@ impl AgentState {
     /// whose last messages are still being flushed). Returns the new job's number.
     async fn claim_job(&self, first: WorkloadState) -> Result<u64, String> {
         let mut state = self.state.lock().await;
-        if !matches!(
-            *state,
-            WorkloadState::Idle | WorkloadState::Completed | WorkloadState::Failed
-        ) {
-            return Err(format!(
-                "Agent is busy (state {:?}): an earlier job is still running on it.",
-                *state
-            ));
+        if self.job_is_active() {
+            return Err(if gate().is_closed() {
+                still_stopping()
+            } else {
+                format!(
+                    "Agent is busy (state {:?}): an earlier job is still running on it.",
+                    *state
+                )
+            });
+        }
+        if gate().validations() > 0 || gate().operations() > 0 {
+            return Err(
+                "Agent is busy: storage operations of an earlier validation are still under way. Try again \
+                 when they have ended; if one never returns, restart the agent."
+                    .to_string(),
+            );
         }
         let job = self.job_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         info!(
@@ -499,6 +517,8 @@ impl AgentState {
             *state, first, job
         );
         *state = first;
+        self.job_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         *self.error_message.lock().await = None;
         Ok(job)
     }
@@ -526,19 +546,80 @@ impl AgentState {
         Self::apply_transition(&mut state, new_state, reason)
     }
 
-    /// Give the agent back (Idle) if `job` still owns it; `only_finished` limits that to a
-    /// Completed or Failed job. The check and the change happen under one lock.
-    async fn release_job(&self, job: u64, only_finished: bool, reason: &str) {
+    /// The job that owns the agent is over and reported: back to Idle. While operations or tasks of it are left, the
+    /// agent is not free, and says Aborting.
+    async fn release_finished_job(&self, job: u64, reason: &str) {
         let mut state = self.state.lock().await;
-        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) != job {
+        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) != job
+            || !matches!(*state, WorkloadState::Completed | WorkloadState::Failed)
+        {
             return;
         }
-        if only_finished && !matches!(*state, WorkloadState::Completed | WorkloadState::Failed) {
-            return;
+        let next = if self.job_is_active() {
+            WorkloadState::Aborting
+        } else {
+            WorkloadState::Idle
+        };
+        info!("Agent state transition: {:?} → {:?} ({})", *state, next, reason);
+        *state = next;
+    }
+
+    /// True from the moment a job is accepted until nothing of it is left that could touch the storage
+    fn job_is_active(&self) -> bool {
+        self.job_active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Nothing of `job` is left: no operation, no task. Only now can the next job be accepted.
+    async fn job_is_over(&self, job: u64) {
+        let mut state = self.state.lock().await;
+        assert_eq!(self.job_gen.load(std::sync::atomic::Ordering::SeqCst), job);
+        self.job_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if *state == WorkloadState::Aborting {
+            info!("Agent state transition: Aborting → Idle (nothing of job {} is left)", job);
+            *state = WorkloadState::Idle;
+        }
+        gate().reopen();
+    }
+
+    /// Stop `job` (None: whatever job is running). Nothing of it starts any more; the agent is free as soon as what is
+    /// under way has ended, see `job_is_over`. Returns the number of the job that is stopping.
+    async fn stop_job(&self, job: Option<u64>, reason: &str) -> Option<u64> {
+        let mut state = self.state.lock().await;
+        let current = self.job_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if job.is_some_and(|j| j != current) {
+            info!("The agent belongs to another job now ({})", reason);
+            return None;
+        }
+        if self.job_is_active() {
+            gate().close();
+            if matches!(*state, WorkloadState::AtStage { .. }) {
+                info!("Agent state transition: {:?} → Aborting ({})", *state, reason);
+                *state = WorkloadState::Aborting;
+            }
+            return Some(current);
         }
         if *state != WorkloadState::Idle {
             info!("Agent state transition: {:?} → Idle ({})", *state, reason);
             *state = WorkloadState::Idle;
+        }
+        None
+    }
+
+    /// `job` ends before any of its stages was started.
+    async fn give_up_job(&self, job: u64, reason: &str) {
+        gate().finish().await;
+        self.job_is_over(job).await;
+        self.stop_job(Some(job), reason).await;
+    }
+
+    /// `job` has failed. A job that was told to stop stays in Aborting.
+    async fn fail_job(&self, job: u64, error: &str) {
+        let mut state = self.state.lock().await;
+        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job
+            && matches!(*state, WorkloadState::AtStage { .. })
+        {
+            let _ = Self::apply_transition(&mut state, WorkloadState::Failed, error);
         }
     }
 
@@ -550,76 +631,8 @@ impl AgentState {
         }
     }
 
-    /// Abort whatever job is running now and return its number; None if there is none to abort.
-    async fn abort_running_job(&self) -> Option<u64> {
-        let mut state = self.state.lock().await;
-        if !matches!(*state, WorkloadState::AtStage { .. }) {
-            return None;
-        }
-        info!("Agent state transition: {:?} → Aborting (abort RPC received)", *state);
-        *state = WorkloadState::Aborting;
-        self.send_abort();
-        Some(self.job_gen.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    /// Give the agent back if `job` still owns it and is still aborting.
-    async fn release_aborting_job(&self, job: u64, reason: &str) {
-        let mut state = self.state.lock().await;
-        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job
-            && *state == WorkloadState::Aborting
-        {
-            info!("Agent state transition: Aborting → Idle ({})", reason);
-            *state = WorkloadState::Idle;
-        }
-    }
-
-    /// Abort the running workload, but only if `job` owns the agent.
-    async fn abort_for(&self, job: u64) {
-        let _state = self.state.lock().await;
-        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job {
-            self.send_abort();
-        }
-    }
-
-    /// The control stream of `job` has ended. Stop and release the job if it is still running,
-    /// all under one lock; do nothing when another job owns the agent now.
-    async fn disconnect_cleanup(&self, job: u64) {
-        let mut state = self.state.lock().await;
-        if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) != job {
-            info!("Control reader: stream of job {} ended; the agent belongs to another job now", job);
-            return;
-        }
-        match &*state {
-            WorkloadState::Idle | WorkloadState::Completed | WorkloadState::Failed => {}
-            WorkloadState::Aborting => {
-                warn!("Control reader: Disconnect during abort");
-                *state = WorkloadState::Idle;
-            }
-            WorkloadState::AtStage { ready_for_next: true, stage_name, .. } => {
-                info!("Control reader: Disconnect while at barrier '{}' (normal if final stage)", stage_name);
-                *state = WorkloadState::Idle;
-            }
-            WorkloadState::AtStage { ready_for_next: false, stage_name, .. } => {
-                warn!("Control reader: Abnormal disconnect during stage '{}'", stage_name);
-                self.send_abort();
-                *state = WorkloadState::Idle;
-            }
-        }
-    }
-
     async fn get_state(&self) -> WorkloadState {
         self.state.lock().await.clone()
-    }
-
-    /// Send abort signal to running workload
-    fn send_abort(&self) {
-        let _ = self.abort_tx.send(());
-        info!("Abort signal broadcast to workload");
-    }
-
-    /// Subscribe to abort signals (used in execute_stages_workflow for proper abort handling)
-    fn subscribe_abort(&self) -> broadcast::Receiver<()> {
-        self.abort_tx.subscribe()
     }
 
     /// v0.8.14: Mark completion message as sent (before flush delay)
@@ -969,6 +982,10 @@ impl Agent for AgentSvc {
             agent_id,
         } = req.into_inner();
 
+        // Its operations would wait for the job that is stopping.
+        if gate().is_closed() {
+            return Err(Status::failed_precondition(still_stopping()));
+        }
         info!("Running pre-flight validation for agent {}", agent_id);
 
         // Parse the YAML configuration
@@ -1009,59 +1026,15 @@ impl Agent for AgentSvc {
             sai3_bench::config::auto_apply_rt_threads(config.concurrency as usize);
         }
 
-        // Run filesystem validation only if target is file:// or direct://
-        let fs_path = extract_filesystem_path_from_config(&config);
-        let fs_summary = if let Some(path) = fs_path {
-            sai3_bench::preflight::filesystem::validate_filesystem(
-                &path,
-                true,              // check_write = true
-                Some(1024 * 1024), // require at least 1 MB free space
-            )
-            .await
-            .map_err(|e| {
-                error!("Filesystem validation failed: {}", e);
-                Status::internal(format!("Filesystem validation error: {}", e))
-            })?
-        } else {
-            // Object storage target — do a quick bucket accessibility check.
-            // Pass agent_id so we validate ONLY this agent's own endpoints, not the full
-            // global multi_endpoint list (which may cover all agents' buckets).
-            let obj_endpoints =
-                extract_object_storage_endpoints_from_config(&config, Some(&agent_id));
-            if !obj_endpoints.is_empty() {
-                // Run a write probe only when the workload has PUT/DELETE ops.
-                // Skip for GET-only workloads where write permission is irrelevant.
-                let has_write_ops = config.workload.iter().any(|w| {
-                    matches!(
-                        w.spec,
-                        sai3_bench::config::OpSpec::Put { .. }
-                            | sai3_bench::config::OpSpec::Delete { .. }
-                    )
-                });
-                sai3_bench::preflight::object_storage::validate_object_storage(
-                    &obj_endpoints,
-                    has_write_ops,
-                )
-                .await
-                .map_err(|e| {
-                    error!("Object storage validation failed: {}", e);
-                    Status::internal(format!("Object storage validation error: {}", e))
-                })?
-            } else {
-                // No recognizable target found — report as info
-                sai3_bench::preflight::ValidationSummary::new(vec![
-                    sai3_bench::preflight::ValidationResult {
-                        level: sai3_bench::preflight::ResultLevel::Info,
-                        error_type: None,
-                        message: "Skipping filesystem validation (target is object storage)"
-                            .to_string(),
-                        suggestion: String::new(),
-                        details: None,
-                        test_phase: "filesystem".to_string(),
-                    },
-                ])
-            }
-        };
+        // In a task of its own: when the controller goes away, this call is dropped, but not what it has begun on the
+        // storage. No job is accepted before that has ended.
+        let validation = gate().validation();
+        let fs_summary = tokio::spawn(async move {
+            let _validation = validation;
+            validate_targets(&config, &agent_id).await
+        })
+        .await
+        .map_err(|e| Status::internal(format!("Validation crashed: {e}")))??;
 
         // Convert ValidationSummary to proto response
         let results: Vec<ValidationResult> = fs_summary
@@ -1929,22 +1902,10 @@ impl Agent for AgentSvc {
 
     // v0.7.12: Abort ongoing workload (controller failure, user interrupt, etc.)
     async fn abort_workload(&self, _req: Request<Empty>) -> Result<Response<Empty>, Status> {
-        let Some(job) = self.state.abort_running_job().await else {
-            info!("Abort requested but no job is running, or its abort is already in progress");
-            return Ok(Response::new(Empty {}));
-        };
-        warn!("⚠️  Abort workload requested - cancellation signal sent to job {}", job);
-
-        // Give the agent back even if the job does not react: after 5 s if it is still aborting, and
-        // after 15 s whatever its state. Only for the aborted job; a later one is left alone.
-        use sai3_bench::constants::{ABORT_FORCED_RELEASE_DELAY, ABORT_RELEASE_DELAY};
-        let state = self.state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(ABORT_RELEASE_DELAY).await;
-            state.release_aborting_job(job, "abort timeout 5s").await;
-            tokio::time::sleep(ABORT_FORCED_RELEASE_DELAY - ABORT_RELEASE_DELAY).await;
-            state.release_job(job, false, "abort timeout 15s").await;
-        });
+        match self.state.stop_job(None, "abort call").await {
+            Some(job) => warn!("⚠️  Abort call: job {} is stopping", job),
+            None => info!("Abort call, but no job is running"),
+        }
         Ok(Response::new(Empty {}))
     }
 
@@ -2256,7 +2217,7 @@ impl Agent for AgentSvc {
 
                                     // Back to Idle, only if this job still owns the agent and is finished
                                     // (checked and changed under one lock).
-                                    agent_state.release_job(job, true, "workload completed").await;
+                                    agent_state.release_finished_job(job, "workload completed").await;
 
                                     break;
                                 }
@@ -2305,11 +2266,11 @@ impl Agent for AgentSvc {
                                         error!("Stats writer: Failed to send ERROR message");
                                     }
 
-                                    // The failed job gives the agent back at once (only if it still owns it);
+                                    // The failed job gives the agent back as soon as nothing of it is left;
                                     // the next job must not wait for the flush below.
                                     agent_state.set_error_for(job, e.to_string()).await;
-                                    let _ = agent_state.transition_for(job, WorkloadState::Failed, &e).await;
-                                    agent_state.release_job(job, true, "error sent").await;
+                                    agent_state.fail_job(job, &e).await;
+                                    agent_state.release_finished_job(job, "error sent").await;
 
                                     // v0.8.12: Give gRPC stream time to flush error message to controller
                                     // This prevents race condition where stream closes before controller receives error
@@ -2752,12 +2713,17 @@ impl Agent for AgentSvc {
                                                 final_op_log_path.as_ref().map(|p| p.display().to_string())
                                             ).await;
 
+                                            if gate().is_closed() {
+                                                reject_job(&agent_state_reader, &tx_stats_for_control, &agent_id, job, "The job was stopped before its first stage".to_string()).await;
+                                                return;
+                                            }
+
                                             // The job is accepted: tell the controller (READY) BEFORE any stage
                                             // can report anything, then hand the tracker to the stats writer.
                                             if tx_stats_for_control.send(ready_stats(&agent_id)).await.is_err() {
                                                 warn!("Control reader: controller went away before READY could be sent");
                                                 // No stage was started: give the agent back, or every later job is refused as busy.
-                                                agent_state_reader.release_job(job, false, "controller went away before READY").await;
+                                                agent_state_reader.give_up_job(job, "controller went away before READY").await;
                                                 return;
                                             }
                                             if let Some(tx_start) = tx_start.take() {
@@ -2789,7 +2755,7 @@ impl Agent for AgentSvc {
                                                 info!("Starting YAML-driven stage execution ({} stages)", stages.len());
 
                                                 // Execute stage-driven workflow
-                                                let stage_result = execute_stages_workflow(
+                                                let work = execute_stages_workflow(
                                                     stages,
                                                     config_exec.clone(),
                                                     agent_state_for_task.clone(),
@@ -2802,10 +2768,38 @@ impl Agent for AgentSvc {
                                                     num_agents,
                                                     shared_storage,
                                                     job,
-                                                ).await;
+                                                );
+                                                let work = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work));
+                                                let stage_result = match gate().run_job(work).await {
+                                                    Some(Ok(result)) => result,
+                                                    Some(Err(panic)) => {
+                                                        let what = panic
+                                                            .downcast_ref::<String>()
+                                                            .map(String::as_str)
+                                                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                                                            .unwrap_or("no message");
+                                                        let place = match agent_state_for_task.get_state().await {
+                                                            WorkloadState::AtStage { stage_name, .. } => format!("in stage '{stage_name}'"),
+                                                            _ => "while it was stopping".to_string(),
+                                                        };
+                                                        Err(format!("The job has crashed {place}: {what}"))
+                                                    }
+                                                    None => Err("The job was stopped".to_string()),
+                                                };
 
-                                                // Send completion signal
+                                                // The job is over when nothing of it is left, and not before: workers of a failed job
+                                                // and operations that were given up (timeouts) may still be under way. The result does
+                                                // not wait for that for long.
+                                                let over = async {
+                                                    gate().finish().await;
+                                                    agent_state_for_task.job_is_over(job).await;
+                                                };
+                                                tokio::pin!(over);
+                                                let ended = tokio::time::timeout(sai3_bench::constants::JOB_RESULT_GRACE, &mut over).await.is_ok();
                                                 let _ = tx_done_exec.send(stage_result).await;
+                                                if !ended {
+                                                    over.await;
+                                                }
                                             });
 
                                             info!("Control reader: Stage 0 execution task spawned");
@@ -2825,13 +2819,7 @@ impl Agent for AgentSvc {
                                         let current_state = agent_state_reader.get_state().await;
                                         info!("Control reader: Current state is {:?}, initiating abort", current_state);
 
-                                        // Send abort signal (workload task listening via subscribe_abort())
-                                        agent_state_reader.abort_for(job).await;
-
-                                        // Transition to Aborting
-                                        if let Err(e) = agent_state_reader.transition_for(job, WorkloadState::Aborting, "ABORT command").await {
-                                            error!("Control reader: Failed to transition to Aborting: {}", e);
-                                        }
+                                        agent_state_reader.stop_job(Some(job), "ABORT command").await;
 
                                         // Send ABORTED status immediately
                                         let agent_id = agent_state_reader.get_agent_id().await.unwrap_or_else(|| "unknown".to_string());
@@ -2871,17 +2859,7 @@ impl Agent for AgentSvc {
                                             error!("Control reader: Failed to send ABORTED status: {}", e);
                                         }
 
-                                        // v0.8.12: Give gRPC stream time to flush abort message to controller
-                                        // before transitioning to Idle and closing the stream
-                                        info!("Control reader: Waiting {}s for ABORTED message to flush", sai3_bench::constants::AGENT_ERROR_FLUSH_DELAY_SECS);
-                                        tokio::time::sleep(tokio::time::Duration::from_secs(
-                                            sai3_bench::constants::AGENT_ERROR_FLUSH_DELAY_SECS
-                                        )).await;
-
-                                        // Reset to Idle
-                                        agent_state_reader.release_job(job, false, "abort complete").await;
-
-                                        info!("Control reader: Abort complete, agent returned to Idle");
+                                        // The agent is free again when nothing of the job is left (see `job_is_over`).
                                     }
                                     Ok(Command::Preflight) => {
                                         info!("Control reader: Received PREFLIGHT command - running validation");
@@ -3034,7 +3012,7 @@ impl Agent for AgentSvc {
                                         // Transition to Idle state (ready for new connection)
                                         // Only the job this connection started (if it still owns the agent).
                                         if let Some(j) = my_job {
-                                            agent_state_reader.release_job(j, false, "graceful disconnect from controller").await;
+                                            agent_state_reader.stop_job(Some(j), "graceful disconnect from controller").await;
                                         }
 
                                         // Break out of control reader loop - stream will close cleanly
@@ -3054,15 +3032,10 @@ impl Agent for AgentSvc {
                                         let current_state = agent_state_reader.get_state().await;
                                         info!("Control reader: Current state is {:?} before reset", current_state);
 
-                                        // Cancel any ongoing work
-                                        agent_state_reader.abort_for(job).await;
 
                                         // Clear error state directly
                                         *agent_state_reader.error_message.lock().await = None;
 
-                                        // Force transition to Idle (bypasses normal state machine validation)
-                                        // This is safe because controller is authoritative - we trust its view
-                                        agent_state_reader.release_job(job, false, "RESET").await;
                                         *agent_state_reader.completion_sent.lock().await = false;
 
                                         // Clear cached config and tracker state
@@ -3073,7 +3046,10 @@ impl Agent for AgentSvc {
                                         *agent_state_reader.shared_storage.lock().await = None;
                                         *agent_state_reader.stages.lock().await = None;
 
-                                        info!("✅ RESET complete - agent now in Idle state, ready for new coordination");
+                                        // Last, so that a job accepted from here on keeps its settings. The agent is free when the work has ended.
+                                        agent_state_reader.stop_job(Some(job), "RESET").await;
+
+                                        info!("RESET done: the agent is free as soon as nothing of its job is left");
 
                                         // Send acknowledgement that reset completed
                                         let agent_id = agent_state_reader.get_agent_id().await.unwrap_or_else(|| "unknown".to_string());
@@ -3124,7 +3100,7 @@ impl Agent for AgentSvc {
 
                                         {
                                             let mut st = agent_state_reader.state.lock().await;
-                                            if agent_state_reader.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job {
+                                            if agent_state_reader.job_gen.load(std::sync::atomic::Ordering::SeqCst) == job && !gate().is_closed() {
                                                 *st = target_state.clone();
                                             }
                                         }
@@ -3291,7 +3267,7 @@ impl Agent for AgentSvc {
                             // Transition to Failed, then immediately back to Idle so agent can accept new connections
                             if let Some(j) = my_job {
                                 agent_state_reader.set_error_for(j, "READY state timeout".to_string()).await;
-                                agent_state_reader.release_job(j, false, "auto-reset after READY timeout").await;
+                                agent_state_reader.stop_job(Some(j), "auto-reset after READY timeout").await;
                             }
 
                             break;
@@ -3311,7 +3287,11 @@ impl Agent for AgentSvc {
                 agent_state_reader.is_completion_sent().await
             );
             match my_job {
-                Some(job) => agent_state_reader.disconnect_cleanup(job).await,
+                Some(job) => {
+                    agent_state_reader
+                        .stop_job(Some(job), "the control stream has ended")
+                        .await;
+                }
                 None => info!("Control reader: stream ended, no job was started on it"),
             }
         });
@@ -3321,6 +3301,67 @@ impl Agent for AgentSvc {
 
         Ok(Response::new(Box::pin(output_stream)))
     }
+}
+
+/// Check that the target of `config` can be reached and used.
+async fn validate_targets(
+    config: &sai3_bench::config::Config,
+    agent_id: &str,
+) -> Result<sai3_bench::preflight::ValidationSummary, Status> {
+    // Run filesystem validation only if target is file:// or direct://
+    let fs_path = extract_filesystem_path_from_config(config);
+    let summary = if let Some(path) = fs_path {
+        sai3_bench::preflight::filesystem::validate_filesystem(
+            &path,
+            true,              // check_write = true
+            Some(1024 * 1024), // require at least 1 MB free space
+        )
+        .await
+        .map_err(|e| {
+            error!("Filesystem validation failed: {}", e);
+            Status::internal(format!("Filesystem validation error: {}", e))
+        })?
+    } else {
+        // Object storage target — do a quick bucket accessibility check.
+        // Pass agent_id so we validate ONLY this agent's own endpoints, not the full
+        // global multi_endpoint list (which may cover all agents' buckets).
+        let obj_endpoints =
+            extract_object_storage_endpoints_from_config(config, Some(agent_id));
+        if !obj_endpoints.is_empty() {
+            // Run a write probe only when the workload has PUT/DELETE ops.
+            // Skip for GET-only workloads where write permission is irrelevant.
+            let has_write_ops = config.workload.iter().any(|w| {
+                matches!(
+                    w.spec,
+                    sai3_bench::config::OpSpec::Put { .. }
+                        | sai3_bench::config::OpSpec::Delete { .. }
+                )
+            });
+            sai3_bench::preflight::object_storage::validate_object_storage(
+                &obj_endpoints,
+                has_write_ops,
+            )
+            .await
+            .map_err(|e| {
+                error!("Object storage validation failed: {}", e);
+                Status::internal(format!("Object storage validation error: {}", e))
+            })?
+        } else {
+            // No recognizable target found — report as info
+            sai3_bench::preflight::ValidationSummary::new(vec![
+                sai3_bench::preflight::ValidationResult {
+                    level: sai3_bench::preflight::ResultLevel::Info,
+                    error_type: None,
+                    message: "Skipping filesystem validation (target is object storage)"
+                        .to_string(),
+                    suggestion: String::new(),
+                    details: None,
+                    test_phase: "filesystem".to_string(),
+                },
+            ])
+        }
+    };
+    Ok(summary)
 }
 
 /// Op-log file written for a staged (`ExecuteWorkload`) job: `<stem>_<agent_id>.tsv.zst`,
@@ -3408,9 +3449,6 @@ async fn execute_stages_workflow(
     // Wire tracker into config
     config.live_stats_tracker = Some(tracker.clone());
 
-    // v0.8.60: Wire abort signal for graceful shutdown during stage execution
-    let mut abort_rx = agent_state.subscribe_abort();
-
     // Storage for prepared objects (needed for cleanup stages)
     let mut prepared_objects: Vec<sai3_bench::prepare::PreparedObject> = Vec::new();
     let mut tree_manifest = None; // Type inferred from prepare_objects return
@@ -3479,14 +3517,6 @@ async fn execute_stages_workflow(
     // Stage index 0 is always reserved for pre-flight; YAML stages start at 1.
     for (i, stage) in stages.iter().enumerate() {
         let stage_index = i + 1; // 0 = preflight, 1+ = YAML stages
-                                 // Check for abort before starting next stage
-        tokio::select! {
-            _ = abort_rx.recv() => {
-                warn!("Abort signal received during stage workflow - stopping at stage {}/{}", stage_index, stages.len());
-                return Err("Workload aborted by user".to_string());
-            }
-            _ = async {} => {}
-        }
         info!(
             "=== Stage {}/{}: {} ===",
             stage_index,
@@ -3731,9 +3761,10 @@ async fn execute_stages_workflow(
                 tracker.set_stage(WorkloadStage::Custom, 0);
 
                 // Execute custom command
-                let output = tokio::process::Command::new(command)
-                    .args(args)
-                    .output()
+                let mut own = tokio::process::Command::new(command);
+                own.args(args);
+                let output = gate()
+                    .run_command(own)
                     .await
                     .map_err(|e| {
                         format!("Custom command '{}' failed to execute: {}", command, e)
@@ -4814,6 +4845,9 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
+    // Every store and every task of a job passes the gate, so that a job can be stopped (see `job_gate`).
+    sai3_bench::job_gate::enable();
+
     // Initialize logging based on verbosity level
     // Map verbosity to appropriate levels for both agent/sai3_bench and s3dlio:
     // -v (1): agent=info, s3dlio=warn (default passthrough)
@@ -4901,6 +4935,7 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
                 info!("Received {} - initiating graceful shutdown", sig);
             })
             .await;
+        gate().kill_commands();
         finalize_op_log_session();
         served.context("tonic server failed")?;
         info!("Agent shutdown complete");
@@ -4963,6 +4998,7 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
             info!("Received {} - initiating graceful shutdown", sig);
         })
         .await;
+    gate().kill_commands();
     finalize_op_log_session();
     served.context("tonic server (TLS) failed")?;
 

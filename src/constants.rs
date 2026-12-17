@@ -277,11 +277,20 @@ pub const DEFAULT_AGENT_HEARTBEAT_SECS: u64 = 1;
 /// If exceeded, agent returns to IDLE state and is ready for new connections
 pub const AGENT_READY_TIMEOUT_SECS: u64 = 60;
 
-/// After an abort call, an agent whose job is still aborting is given back after this time
-pub const ABORT_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often a stopping job looks whether its last operations and tasks have ended
+pub const JOB_STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// After an abort call, an agent that the aborted job still holds is given back after this time, whatever its state
-pub const ABORT_FORCED_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often a job that has not stopped yet says what it is waiting for
+pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The result of a finished job is reported without waiting longer than this for operations it has given up (timeouts)
+pub const JOB_RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Entries of a listing that are fetched ahead of their reader
+pub const LISTING_READ_AHEAD: usize = 1000;
+
+/// A custom command that was told to stop is killed after this time
+pub const CUSTOM_COMMAND_KILL_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Controller connection timeout (seconds)
 /// Controller waits this long for gRPC connection to agent

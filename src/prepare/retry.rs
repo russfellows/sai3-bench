@@ -149,7 +149,7 @@ pub(crate) async fn retry_failed_objects(
         let retry_cfg = retry_config.clone();
         let tracker = live_stats_tracker.cloned();
 
-        futs.push(tokio::spawn(async move {
+        futs.push(crate::job_gate::spawn(async move {
             let _permit = sem2.acquire_owned().await.unwrap();
 
             // Extract store_uri from full URI (scheme://bucket or file:///path)

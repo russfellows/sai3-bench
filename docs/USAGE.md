@@ -971,6 +971,12 @@ the length of the work**: a stage of any length is fine while its agent keeps re
 An agent refuses a job that arrives while another job is running on it, and says so. Only the connection that started a job can stop, reset or release it (GOODBYE, RESET, ABORT, barrier releases, closing the stream); the separate abort call works on whatever runs. A finished job does not
 block the next one.
 
+**Stopping a job.** When a job is aborted, fails, or loses its controller, no new storage operation starts. Operations
+already under way finish, which takes about as long as the slowest one. Until then the agent refuses the next job with
+"an earlier job is still stopping"; start it again after that. If the message does not go away, an operation never
+returned: restart the agent. A custom command is stopped with everything it started, unless it moved a process to
+another process group or session.
+
 For complete timeout documentation including best practices, timeout hierarchy, and troubleshooting, see **[CONFIG_SYNTAX.md § Timeout Configuration](CONFIG_SYNTAX.md#timeout-configuration)**.
 
 # 2 Data Generation Methods

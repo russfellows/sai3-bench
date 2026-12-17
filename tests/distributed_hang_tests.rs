@@ -102,7 +102,10 @@ impl Agent {
                 eprintln!("agent exited early ({status}), new port\n{}", self.agent_log());
                 return false;
             }
-            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+            // Its own word first: another test's agent may have got the same port and answer there.
+            let says_so = self.agent_log().contains(&format!("on 127.0.0.1:{}", self.port))
+                && self.agent_log().contains("listening");
+            if says_so && TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
                 return true;
             }
             assert!(
@@ -1069,7 +1072,7 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
 mod raw {
     use sai3_bench::pb::iobench::agent_client::AgentClient;
     use sai3_bench::pb::iobench::control_message::Command;
-    use sai3_bench::pb::iobench::{ControlMessage, Empty, LiveStats};
+    use sai3_bench::pb::iobench::{ControlMessage, Empty, LiveStats, PreFlightRequest};
     use std::time::Duration;
     use tokio_stream::wrappers::ReceiverStream;
 
@@ -1119,6 +1122,20 @@ mod raw {
             });
         }
 
+        /// Let the agent go on from barrier `stage`.
+        pub fn release(&self, agent_id: &str, stage: u32) {
+            let msg = ControlMessage {
+                command: Command::ReleaseBarrier as i32,
+                agent_id: agent_id.to_string(),
+                barrier_sequence: stage,
+                ..Default::default()
+            };
+            let tx = self.tx.as_ref().unwrap().clone();
+            self.rt.block_on(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
+
         /// The next message, or None after `limit` / at the end of the stream.
         pub fn next(&mut self, limit: Duration) -> Option<LiveStats> {
             let rx = self.rx.as_mut().unwrap();
@@ -1154,6 +1171,28 @@ mod raw {
                 let mut client = AgentClient::connect(addr).await.expect("connect");
                 client.abort_workload(Empty {}).await.expect("abort");
             });
+        }
+
+        /// Ask for a validation of `config_yaml`, and go away as soon as `leave` says so. True if it was answered before
+        /// that.
+        pub fn validate(&self, addr: &str, config_yaml: &str, leave: impl Fn() -> bool) -> bool {
+            let addr = format!("http://{addr}");
+            let request = PreFlightRequest {
+                config_yaml: config_yaml.to_string(),
+                agent_id: "agent-1".to_string(),
+            };
+            self.rt.block_on(async move {
+                let mut client = AgentClient::connect(addr).await.expect("connect");
+                let gone = async {
+                    while !leave() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = client.pre_flight_validation(request) => true,
+                    _ = gone => false,
+                }
+            })
         }
 
         /// Close the stream (the controller "went away").
@@ -1431,4 +1470,590 @@ fn final_summary_uses_the_time_of_the_measured_stage() {
         (saved - wall).abs() < 0.6,
         "metadata duration_secs {saved:.2} s, wall clock {wall:.2} s"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// A job that is stopped really stops, and the agent is busy until it has
+// ---------------------------------------------------------------------------------------
+
+/// A small S3 server that takes its time and remembers when each request began and ended.
+mod slow_s3 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Debug)]
+    pub struct Seen {
+        pub method: String,
+        pub path: String,
+        pub began: Instant,
+        pub ended: Option<Instant>,
+    }
+
+    pub struct SlowS3 {
+        pub port: u16,
+        pub seen: Arc<Mutex<Vec<Seen>>>,
+        /// While this is set, requests for objects get no answer
+        pub hang: Arc<AtomicBool>,
+        /// So many requests get their answer all the same
+        pub let_go: Arc<AtomicUsize>,
+        /// Requests for objects are refused at once
+        pub refuse: Arc<AtomicBool>,
+    }
+
+    /// How long a request for an object takes
+    pub const DELAY: Duration = Duration::from_millis(700);
+
+    impl SlowS3 {
+        /// Requests with one of the `slow` methods for an object take `DELAY`, all others are answered at once.
+        pub fn start(slow: &'static [&'static str]) -> SlowS3 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let hang = Arc::new(AtomicBool::new(false));
+            let (let_go, refuse) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let (s, h, g, f) =
+                (Arc::clone(&seen), Arc::clone(&hang), Arc::clone(&let_go), Arc::clone(&refuse));
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (s, h, g, f) =
+                        (Arc::clone(&s), Arc::clone(&h), Arc::clone(&g), Arc::clone(&f));
+                    std::thread::spawn(move || serve(stream, slow, &s, &h, &g, &f));
+                }
+            });
+            SlowS3 { port, seen, hang, let_go, refuse }
+        }
+
+        /// Requests for objects below `prefix`
+        pub fn objects(&self, prefix: &str) -> Vec<Seen> {
+            let seen = self.seen.lock().unwrap();
+            seen.iter().filter(|r| r.path.contains(prefix)).cloned().collect()
+        }
+    }
+
+    fn serve(
+        stream: TcpStream,
+        slow: &[&str],
+        seen: &Mutex<Vec<Seen>>,
+        hang: &AtomicBool,
+        let_go: &AtomicUsize,
+        refuse: &AtomicBool,
+    ) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut out = stream;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let began = Instant::now();
+            let mut words = line.split_whitespace();
+            let (Some(method), Some(target)) = (words.next(), words.next()) else {
+                return;
+            };
+            let (method, target) = (method.to_string(), target.to_string());
+            let (mut length, mut chunked, mut proceed) = (0usize, false, false);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                    return;
+                }
+                let header = header.trim().to_ascii_lowercase();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(v) = header.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                chunked |= header.starts_with("transfer-encoding:") && header.contains("chunked");
+                proceed |= header.starts_with("expect:");
+            }
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            let mut of_object = path.trim_matches('/').contains('/');
+            let mut method = method;
+            let at = {
+                let mut seen = seen.lock().unwrap();
+                let path = if of_object { path.to_string() } else { "a listing".to_string() };
+                seen.push(Seen { method: method.clone(), path, began, ended: None });
+                seen.len() - 1
+            };
+            if proceed {
+                let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            let mut body = Vec::new();
+            if chunked {
+                loop {
+                    let mut size = String::new();
+                    reader.read_line(&mut size).unwrap_or(0);
+                    let size = size.trim().split(';').next().unwrap_or("0").to_string();
+                    let size = usize::from_str_radix(&size, 16).unwrap_or(0);
+                    let mut chunk = vec![0u8; size + 2];
+                    if reader.read_exact(&mut chunk).is_err() || size == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..size]);
+                }
+            } else {
+                body = vec![0u8; length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+            }
+            // Objects are deleted with a list of keys in the body.
+            let bulk_delete = method == "POST" && query.split('&').any(|q| q.starts_with("delete"));
+            if bulk_delete {
+                let text = String::from_utf8_lossy(&body).to_string();
+                let key = text.split("<Key>").nth(1).and_then(|k| k.split('<').next()).unwrap_or("?");
+                method = "DELETE".to_string();
+                of_object = true;
+                let mut seen = seen.lock().unwrap();
+                seen[at].method = method.clone();
+                seen[at].path = format!("/bucket/{key}");
+            }
+            if of_object && refuse.load(Ordering::SeqCst) {
+                seen.lock().unwrap()[at].ended = Some(Instant::now());
+                let _ = out.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            }
+            let listing = method == "GET" && !of_object;
+            if (of_object && slow.contains(&method.as_str())) || (listing && slow.contains(&"LIST")) {
+                std::thread::sleep(DELAY);
+                while hang.load(Ordering::SeqCst)
+                    && let_go
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_err()
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let body: Vec<u8> = if method == "GET" && !of_object {
+                let prefix = query
+                    .split('&')
+                    .find_map(|q| q.strip_prefix("prefix="))
+                    .unwrap_or("")
+                    .replace("%2F", "/");
+                let prefix = format!("{}/", prefix.trim_matches('/'));
+                let items: String = (0..6)
+                    .map(|i| {
+                        format!("<Contents><Key>{prefix}prepared-{i:08}.dat</Key><LastModified>2020-01-01T00:00:00.000Z</LastModified><ETag>\"0\"</ETag><Size>1024</Size><StorageClass>STANDARD</StorageClass></Contents>")
+                    })
+                    .collect();
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>b</Name><Prefix>{prefix}</Prefix><KeyCount>6</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{items}</ListBucketResult>").into_bytes()
+            } else if method == "GET" {
+                vec![7u8; 1024]
+            } else if bulk_delete {
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>".to_vec()
+            } else {
+                Vec::new()
+            };
+            let status = if method == "DELETE" && !bulk_delete { "204 No Content" } else { "200 OK" };
+            let size = if method == "HEAD" { 1024 } else { body.len() };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {size}\r\nETag: \"0\"\r\nLast-Modified: Wed, 01 Jan 2020 00:00:00 GMT\r\nContent-Type: application/xml\r\n\r\n");
+            // Ended for us when the answer goes out: from then on the client may act on it.
+            seen.lock().unwrap()[at].ended = Some(Instant::now());
+            if out.write_all(head.as_bytes()).and_then(|_| out.write_all(&body)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The ways in which a controller stops a job
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    AbortCommand,
+    AbortCall,
+    Reset,
+    Goodbye,
+    ConnectionLost,
+}
+
+const ALL_STOPS: [Stop; 5] = [
+    Stop::AbortCommand,
+    Stop::AbortCall,
+    Stop::Reset,
+    Stop::Goodbye,
+    Stop::ConnectionLost,
+];
+
+struct StopTest {
+    s3: slow_s3::SlowS3,
+    agent: Agent,
+    tmp: TempDir,
+}
+
+impl StopTest {
+    fn new(slow: &'static [&'static str]) -> StopTest {
+        let s3 = slow_s3::SlowS3::start(slow);
+        let tmp = TempDir::new().unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", s3.port);
+        let agent = Agent::start_env(
+            &tmp.path().join("a1"),
+            "agent-1",
+            &[
+                ("AWS_ENDPOINT_URL", &endpoint),
+                ("AWS_ACCESS_KEY_ID", "test"),
+                ("AWS_SECRET_ACCESS_KEY", "test"),
+                ("AWS_REGION", "us-east-1"),
+                ("AWS_EC2_METADATA_DISABLED", "true"),
+            ],
+        );
+        StopTest { s3, agent, tmp }
+    }
+
+    /// A job on the objects below `name`
+    fn job(&self, name: &str, stages: &str) -> String {
+        let file = self.tmp.path().join(format!("{name}.yaml"));
+        let data = Path::new("/DATA");
+        write_cfg(&file, &[&self.agent], data, Barrier::None, stages);
+        cfg_text(&file)
+            .replace("file:///DATA/", &format!("s3://bucket/{name}/"))
+            .replace("count: 6", "count: 200")
+    }
+
+    fn start(&self, yaml: &str) -> raw::Conn {
+        let conn = raw::Conn::open(&self.agent.address());
+        conn.send(Command_::Start, "agent-1", yaml);
+        conn
+    }
+
+    /// Start the job `yaml` on a new connection: None if it is accepted, else the reason of the refusal.
+    fn try_next(&self, yaml: &str) -> (raw::Conn, Option<String>) {
+        let mut conn = self.start(yaml);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(20) {
+            match conn.next(Duration::from_millis(500)) {
+                Some(m) if m.status == 3 => return (conn, Some(m.error_message)),
+                Some(m) if m.status == 1 => return (conn, None),
+                _ => {}
+            }
+        }
+        panic!("no answer to START\n{}", self.agent.agent_log());
+    }
+
+    /// Stop the job of `conn`. The returned connection must be kept: its end would be another stop.
+    fn stop(&self, conn: raw::Conn, how: Stop) -> Option<raw::Conn> {
+        match how {
+            Stop::AbortCommand => conn.send(Command_::Abort, "agent-1", ""),
+            Stop::AbortCall => conn.abort_rpc(&self.agent.address()),
+            Stop::Reset => conn.send(Command_::Reset, "agent-1", ""),
+            Stop::Goodbye => conn.send(Command_::Goodbye, "agent-1", ""),
+            Stop::ConnectionLost => {
+                conn.close();
+                return None;
+            }
+        }
+        Some(conn)
+    }
+}
+
+use sai3_bench::pb::iobench::control_message::Command as Command_;
+
+/// The time a message to the agent and a request on its way to the server may take
+const ON_THE_WAY: Duration = Duration::from_millis(250);
+
+/// Stop a job in the middle of `stages`, in every way, and start the next one at once. `method` is the kind of request
+/// the stage in question makes.
+fn check_stop(stages: &str, method: &'static str) {
+    std::thread::scope(|scope| {
+        for how in ALL_STOPS {
+            scope.spawn(move || {
+                let t = StopTest::new(match method {
+                    "GET" => &["GET"],
+                    "PUT" => &["PUT"],
+                    _ => &["DELETE"],
+                });
+                let conn = t.start(&t.job("old", stages));
+                let of_stage = || {
+                    let mut all = t.s3.objects("/old/");
+                    all.retain(|r| r.method == method);
+                    all
+                };
+                let t0 = Instant::now();
+                while of_stage().iter().filter(|r| r.ended.is_some()).count() < 2
+                    || of_stage().iter().all(|r| r.ended.is_some())
+                {
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(60),
+                        "{how:?}: no requests\n{}",
+                        t.agent.agent_log()
+                    );
+                    if t.agent.agent_log().contains("waiting at barrier") {
+                        // The first barrier has the number 0.
+                        conn.release("agent-1", 0);
+                        std::thread::sleep(Duration::from_millis(190));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let stopped = Instant::now();
+                let _keep = t.stop(conn, how);
+
+                // The next job, at once and until it is accepted.
+                let next = t.job("new", &exec(1, 1));
+                let (mut refusals, mut accepted) = (Vec::new(), None);
+                while accepted.is_none() {
+                    assert!(
+                        stopped.elapsed() < Duration::from_secs(30),
+                        "{how:?}: never free again\n{}",
+                        t.agent.agent_log()
+                    );
+                    let (conn, refused) = t.try_next(&next);
+                    match refused {
+                        Some(reason) => refusals.push(reason),
+                        None => accepted = Some((conn, Instant::now())),
+                    }
+                }
+                let (_conn, accepted) = accepted.unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+                let old = t.s3.objects("/old/");
+                let late = old.iter().filter(|r| r.began > stopped + ON_THE_WAY).count();
+                let under_way = old
+                    .iter()
+                    .filter(|r| r.ended.is_none_or(|e| e > accepted))
+                    .count();
+                assert_eq!(
+                    (late, under_way),
+                    (0, 0),
+                    "{how:?}: requests of the old job that began after the stop, and that were under way when the next \
+                     job was accepted\n{}",
+                    t.agent.agent_log()
+                );
+                assert!(
+                    accepted - stopped < slow_s3::DELAY + Duration::from_secs(3),
+                    "{how:?}: free after {:?}",
+                    accepted - stopped
+                );
+                assert!(
+                    refusals.first().is_some_and(|r| r.contains("still stopping")),
+                    "{how:?}: the first try must be refused: {refusals:?}"
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn a_stopped_execute_stage_is_over_before_the_next_job() {
+    check_stop(&exec(1, 60), "GET");
+}
+
+#[test]
+fn a_stopped_prepare_stage_is_over_before_the_next_job() {
+    check_stop(PREP, "PUT");
+}
+
+#[test]
+fn a_stopped_cleanup_stage_is_over_before_the_next_job() {
+    check_stop(
+        &format!("{PREP}    - {{name: clean, order: 2, type: cleanup, completion: tasks_done}}\n"),
+        "DELETE",
+    );
+}
+
+/// A custom command is stopped with everything it has started.
+#[test]
+fn a_stopped_custom_stage_is_over_before_the_next_job() {
+    std::thread::scope(|scope| {
+        for how in ALL_STOPS {
+            scope.spawn(move || {
+                let t = StopTest::new(&[]);
+                let file = t.tmp.path().join("written");
+                let stage = format!(
+                    "    - {{name: own, order: 1, type: custom, command: sh, args: [\"-c\", \"(while true; do echo x >> {}; sleep 0.05; done) & wait\"], completion: script_exit}}\n",
+                    file.display()
+                );
+                let conn = t.start(&t.job("old", &stage));
+                let t0 = Instant::now();
+                while !file.exists() {
+                    assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _keep = t.stop(conn, how);
+                let next = t.job("new", &exec(1, 1));
+                let t0 = Instant::now();
+                let _conn = loop {
+                    assert!(t0.elapsed() < Duration::from_secs(30), "{}", t.agent.agent_log());
+                    if let (conn, None) = t.try_next(&next) {
+                        break conn;
+                    }
+                };
+                let size = std::fs::metadata(&file).unwrap().len();
+                std::thread::sleep(Duration::from_millis(500));
+                assert_eq!(
+                    std::fs::metadata(&file).unwrap().len(),
+                    size,
+                    "{how:?}: the command still writes while the next job runs"
+                );
+            });
+        }
+    });
+}
+
+/// An operation that never returns keeps the agent busy for as long as it takes, and the agent says why.
+#[test]
+fn an_operation_that_never_returns_keeps_the_agent_busy() {
+    let t = StopTest::new(&["GET"]);
+    let conn = t.start(&t.job("old", &exec(1, 60)));
+    let t0 = Instant::now();
+    while t.s3.objects("/old/").len() < 3 {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    t.s3.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _keep = t.stop(conn, Stop::AbortCall);
+    let next = t.job("new", &exec(1, 1));
+    let stopped = Instant::now();
+    while stopped.elapsed() < Duration::from_secs(18) {
+        let (_, refused) = t.try_next(&next);
+        let reason = refused.expect("accepted while a request of the old job is under way");
+        assert!(
+            reason.contains("still stopping") && reason.contains("storage operation(s)"),
+            "{reason}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(
+        t.agent.agent_log().contains("needs a restart of the agent"),
+        "{}",
+        t.agent.agent_log()
+    );
+    t.s3.hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while t.try_next(&next).1.is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "{}", t.agent.agent_log());
+    }
+}
+
+/// A controller that goes away during the validation leaves requests behind. No job starts before they have ended.
+#[test]
+fn a_validation_that_was_given_up_is_over_before_the_next_job() {
+    let t = StopTest::new(&["LIST"]);
+    let conn = raw::Conn::open(&t.agent.address());
+    let job = t.job("old", &exec(1, 1));
+    // Its first request gets no answer, so it is under way when the controller goes away.
+    t.s3.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let under_way = || t.s3.seen.lock().unwrap().iter().any(|r| r.ended.is_none());
+    assert!(!conn.validate(&t.agent.address(), &job, under_way));
+    let (_, refused) = t.try_next(&job);
+    let reason = refused.expect("accepted during a validation");
+    assert!(reason.contains("earlier validation"), "{reason}");
+    t.s3.hang.store(false, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while t.try_next(&job).1.is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "{}", t.agent.agent_log());
+    }
+}
+
+/// Start the next job again and again until it is accepted, and check that nothing of the old one is left then.
+fn next_job_finds_nothing_of_the_old_one(t: &StopTest, limit: Duration) {
+    let next = t.job("new", &exec(1, 1));
+    let t0 = Instant::now();
+    let (_conn, accepted) = loop {
+        assert!(t0.elapsed() < limit, "never free again\n{}", t.agent.agent_log());
+        if let (conn, None) = t.try_next(&next) {
+            break (conn, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    let old = t.s3.objects("/old/");
+    let left = old.iter().filter(|r| r.ended.is_none_or(|e| e > accepted)).count();
+    assert_eq!(left, 0, "requests of the old job after the next one was accepted\n{}", t.agent.agent_log());
+}
+
+/// One worker of a job fails, and the job with it, while another is in the middle of an operation.
+#[test]
+fn a_failed_job_is_over_before_the_next_job() {
+    let t = StopTest::new(&["GET"]);
+    let job = t
+        .job("old", &exec(1, 60))
+        .replace("duration: 1s", "duration: 1s\nerror_handling: {max_total_errors: 1}")
+        .replace("concurrency: 2", "concurrency: 8");
+    let mut conn = t.start(&job);
+    let t0 = Instant::now();
+    while t.s3.objects("/old/").len() < 20 {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Every worker is held in an operation. They are let go one by one, and the next request of each is refused. The job
+    // fails when its first worker has failed; others are held for longer.
+    use std::sync::atomic::Ordering::SeqCst;
+    t.s3.hang.store(true, SeqCst);
+    t.s3.refuse.store(true, SeqCst);
+    let t0 = Instant::now();
+    while conn.next(Duration::from_millis(1)).is_none_or(|m| m.status != 3) {
+        assert!(t0.elapsed() < Duration::from_secs(20), "must fail\n{}", t.agent.agent_log());
+        if t0.elapsed() > slow_s3::DELAY * 2 && t.s3.let_go.load(SeqCst) == 0 {
+            t.s3.let_go.store(1, SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    let held = t.s3.objects("/old/").iter().filter(|r| r.ended.is_none()).count();
+    if held > 0 {
+        let reason = t.try_next(&t.job("new", &exec(1, 1))).1;
+        let reason = reason.expect("accepted while the failed job still had requests under way");
+        assert!(reason.contains("still stopping"), "{reason}");
+    }
+    t.s3.refuse.store(false, SeqCst);
+    t.s3.hang.store(false, SeqCst);
+    next_job_finds_nothing_of_the_old_one(&t, Duration::from_secs(20));
+}
+
+/// A crash in a stage is reported with the name of the stage, and the agent is free again.
+#[test]
+fn a_crash_in_a_stage_is_reported() {
+    let t = StopTest::new(&[]);
+    // No clock reaches that far: adding this to the time of day is a panic.
+    let stage = exec(1, 1).replace("duration: 1s", "duration: 18000000000000000000s");
+    let mut conn = t.start(&t.job("old", &stage));
+    let failed = conn
+        .until_status(3, Duration::from_secs(15))
+        .unwrap_or_else(|| panic!("the crash is not reported\n{}", t.agent.agent_log()));
+    assert!(
+        failed.error_message.contains("crashed in stage 'exec1'"),
+        "{}",
+        failed.error_message
+    );
+    next_job_finds_nothing_of_the_old_one(&t, Duration::from_secs(20));
+}
+
+/// A controller that falls silent without closing the connection (powered off, network cut): a stopped process does not
+/// answer either. A short silence is survived.
+#[test]
+fn a_silent_controller_ends_its_job() {
+    let silence = |seconds: u32| {
+        let t = StopTest::new(&["GET"]);
+        t.job("old", &exec(1, seconds));
+        let cfg = t.tmp.path().join("old-run.yaml");
+        std::fs::write(&cfg, t.job("old", &exec(1, seconds))).unwrap();
+        let args = ["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"];
+        let ctl = Ctl::spawn(&args, &ctl_cwd(&t.agent, "silent"));
+        let t0 = Instant::now();
+        while t.s3.objects("/old/").len() < 3 {
+            assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = ctl.child.as_ref().unwrap().id() as i32;
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        (t, ctl, pid)
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (t, ctl, pid) = silence(12);
+            std::thread::sleep(Duration::from_secs(8));
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+            let out = ctl.finish(CTL_LIMIT, || t.agent.agent_log());
+            assert_job_ok(&out, &[&t.agent]);
+        });
+        scope.spawn(|| {
+            let (t, _ctl, _) = silence(300);
+            use sai3_bench::constants::{
+                AGENT_GRPC_KEEPALIVE_INTERVAL_SECS, AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS,
+            };
+            let limit = AGENT_GRPC_KEEPALIVE_INTERVAL_SECS + AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS + 5;
+            next_job_finds_nothing_of_the_old_one(&t, Duration::from_secs(limit));
+        });
+    });
 }
