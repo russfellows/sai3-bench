@@ -286,6 +286,12 @@ pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::f
 /// The result of a finished job is reported without waiting longer than this for operations it has given up (timeouts)
 pub const JOB_RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Sizes of objects are asked for in pieces of this many times the number of requests at once; a stop waits for one piece
+pub const PRE_STAT_ROUNDS: usize = 10;
+
+/// A new job waits this long for the last operations of a validation before it is turned away
+pub const VALIDATION_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Entries of a listing that are fetched ahead of their reader
 pub const LISTING_READ_AHEAD: usize = 1000;
 

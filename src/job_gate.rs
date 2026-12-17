@@ -17,14 +17,15 @@
 //! Outside an agent the gate is not used ([`enable`] is never called): stores are returned as they are.
 
 use crate::constants::{
-    CUSTOM_COMMAND_KILL_DELAY, JOB_STOP_POLL_INTERVAL, JOB_STOP_REPORT_INTERVAL, LISTING_READ_AHEAD,
+    CUSTOM_COMMAND_KILL_DELAY, JOB_STOP_POLL_INTERVAL, JOB_STOP_REPORT_INTERVAL,
+    LISTING_READ_AHEAD, PRE_STAT_ROUNDS,
 };
 use anyhow::Result;
 use bytes::Bytes;
 use futures::Stream;
 use s3dlio::object_store::{
-    CompressionConfig, HeadMetadata, ObjectMetadata, ObjectStore, ObjectWriter, ReceiveProgress,
-    WriterOptions,
+    CompressionConfig, HeadMetadata, ObjectMetadata, ObjectProperties, ObjectStore, ObjectWriter,
+    ReceiveProgress, WriterOptions,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -487,7 +488,9 @@ fn gated_listing<'a>(
 
 /// Every method is passed on to the store, those with a default too: the default of a method would hide what the store
 /// itself does (a native copy, parallel ranges).
+/// The lint makes `cargo clippy` fail if one is missing, for example after an update of the library.
 #[async_trait::async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl ObjectStore for GatedStore {
     async fn get(&self, uri: &str) -> Result<Bytes> {
         gated_call!(self, [s, uri = uri.to_string()] s.get(&uri))
@@ -663,6 +666,59 @@ impl ObjectStore for GatedStore {
             max_concurrency
         ))
     }
+
+    /// In pieces, each of them one operation: a stop does not wait for a long list.
+    async fn pre_stat_objects(
+        &self,
+        uris: &[String],
+        max_concurrent: usize,
+    ) -> Result<HashMap<String, u64>> {
+        let mut sizes = HashMap::new();
+        for piece in pre_stat_pieces(uris, max_concurrent) {
+            sizes.extend(gated_call!(self, [s, uris = piece.to_vec()] s
+                .pre_stat_objects(&uris, max_concurrent))?);
+        }
+        Ok(sizes)
+    }
+
+    /// In pieces, like `pre_stat_objects`. The store keeps the sizes itself.
+    async fn pre_stat_and_cache(&self, uris: &[String], max_concurrent: usize) -> Result<usize> {
+        let mut count = 0;
+        for piece in pre_stat_pieces(uris, max_concurrent) {
+            count += gated_call!(self, [s, uris = piece.to_vec()] s
+                .pre_stat_and_cache(&uris, max_concurrent))?;
+        }
+        Ok(count)
+    }
+
+
+    async fn mkdir(&self, uri: &str) -> Result<()> {
+        gated_call!(self, [s, uri = uri.to_string()] s.mkdir(&uri))
+    }
+
+    async fn rmdir(&self, uri: &str, recursive: bool) -> Result<()> {
+        gated_call!(self, [s, uri = uri.to_string()] s.rmdir(&uri, recursive))
+    }
+
+    async fn update_metadata(&self, uri: &str, metadata: &HashMap<String, String>) -> Result<()> {
+        let metadata = metadata.clone();
+        gated_call!(self, [s, uri = uri.to_string()] s.update_metadata(&uri, &metadata))
+    }
+
+    async fn update_properties(&self, uri: &str, properties: &ObjectProperties) -> Result<()> {
+        let properties = properties.clone();
+        gated_call!(self, [s, uri = uri.to_string()] s.update_properties(&uri, &properties))
+    }
+}
+
+/// The list in pieces of several rounds each, so that the ends of the pieces cost little. An empty list is one piece: the
+/// store still checks the other argument.
+fn pre_stat_pieces(uris: &[String], max_concurrent: usize) -> Vec<&[String]> {
+    if uris.is_empty() {
+        return vec![uris];
+    }
+    let size = max_concurrent.saturating_mul(PRE_STAT_ROUNDS).max(1);
+    uris.chunks(size).collect()
 }
 
 #[cfg(test)]
@@ -876,5 +932,153 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("stopped"));
+    }
+
+    /// A store in which every method says that it was reached
+    #[derive(Default)]
+    struct Echo {
+        sizes: Mutex<Vec<String>>,
+    }
+
+    macro_rules! echo {
+        ($($name:ident($($arg:ident: $kind:ty),*) -> $result:ty;)*) => {
+            #[async_trait::async_trait]
+            #[deny(clippy::missing_trait_methods)]
+            impl ObjectStore for Echo {
+                $(async fn $name(&self, $($arg: $kind),*) -> Result<$result> {
+                    $(let _ = $arg;)*
+                    anyhow::bail!(concat!("reached ", stringify!($name)))
+                })*
+                fn list_stream<'a>(
+                    &'a self,
+                    _: &'a str,
+                    _: bool,
+                ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+                    Box::pin(futures::stream::iter([Ok("list_stream".to_string())]))
+                }
+                fn list_objects_with_prefix<'a>(
+                    &'a self,
+                    _: &'a str,
+                ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+                    Box::pin(futures::stream::iter([Ok("with_prefix".to_string())]))
+                }
+                fn has_native_copy(&self) -> bool {
+                    true
+                }
+                fn has_native_rename(&self) -> bool {
+                    true
+                }
+                async fn seed_size_cache(&self, sizes: &HashMap<String, u64>) {
+                    self.sizes.lock().unwrap().extend(sizes.keys().cloned());
+                }
+                async fn pre_stat_objects(
+                    &self,
+                    uris: &[String],
+                    _: usize,
+                ) -> Result<HashMap<String, u64>> {
+                    Ok(uris.iter().map(|u| (u.clone(), 5)).collect())
+                }
+                async fn pre_stat_and_cache(&self, uris: &[String], _: usize) -> Result<usize> {
+                    self.sizes.lock().unwrap().extend(uris.iter().cloned());
+                    Ok(uris.len())
+                }
+            }
+        };
+    }
+
+    echo! {
+        get(uri: &str) -> Bytes;
+        get_range(uri: &str, offset: u64, length: Option<u64>) -> Bytes;
+        put(uri: &str, data: Bytes) -> ();
+        put_multipart(uri: &str, data: Bytes, part_size: Option<usize>) -> ();
+        list(uri: &str, recursive: bool) -> Vec<String>;
+        stat(uri: &str) -> ObjectMetadata;
+        delete(uri: &str) -> ();
+        delete_batch(uris: &[String]) -> ();
+        delete_prefix(uri: &str) -> ();
+        create_container(name: &str) -> ();
+        delete_container(name: &str) -> ();
+        exists(uri: &str) -> bool;
+        get_into(uri: &str, dst: &mut [u8], progress: &ReceiveProgress) -> ();
+        head(uri: &str) -> Option<HeadMetadata>;
+        get_with_validation(uri: &str, sum: Option<&str>) -> Bytes;
+        get_range_with_validation(uri: &str, offset: u64, length: Option<u64>, sum: Option<&str>) -> Bytes;
+        load_checkpoint_with_validation(uri: &str, sum: Option<&str>) -> Vec<u8>;
+        copy(from: &str, to: &str) -> ();
+        rename(from: &str, to: &str) -> ();
+        get_writer(uri: &str) -> Box<dyn ObjectWriter>;
+        get_writer_with_compression(uri: &str, compression: CompressionConfig) -> Box<dyn ObjectWriter>;
+        create_writer(uri: &str, options: WriterOptions) -> Box<dyn ObjectWriter>;
+        get_optimized(uri: &str) -> Bytes;
+        get_range_optimized(uri: &str, offset: u64, length: Option<u64>, chunk: Option<usize>, most: Option<usize>) -> Bytes;
+        mkdir(uri: &str) -> ();
+        rmdir(uri: &str, recursive: bool) -> ();
+        update_metadata(uri: &str, metadata: &HashMap<String, String>) -> ();
+        update_properties(uri: &str, properties: &ObjectProperties) -> ();
+    }
+
+    /// No method may fall back to the default of the trait: that fails, or quietly does something else.
+    #[tokio::test]
+    async fn every_method_reaches_the_store() {
+        use futures::StreamExt;
+        let echo = Arc::new(Echo::default());
+        let gate = new_gate();
+        let s = GatedStore {
+            store: echo.clone(),
+            gate: Arc::clone(&gate),
+        };
+        let (u, b) = ("x://u", Bytes::new());
+        macro_rules! reached {
+            ($($name:ident($($arg:expr),*);)*) => {$(
+                let error = s.$name($($arg),*).await.err().expect(stringify!($name));
+                assert_eq!(error.to_string(), concat!("reached ", stringify!($name)));
+            )*};
+        }
+        reached! {
+            get(u);
+            get_range(u, 0, None);
+            put(u, b.clone());
+            put_multipart(u, b.clone(), None);
+            list(u, true);
+            stat(u);
+            delete(u);
+            delete_batch(&[]);
+            delete_prefix(u);
+            create_container(u);
+            delete_container(u);
+            exists(u);
+            get_into(u, &mut [], &ReceiveProgress::default());
+            head(u);
+            get_with_validation(u, None);
+            get_range_with_validation(u, 0, None, None);
+            load_checkpoint_with_validation(u, None);
+            copy(u, u);
+            rename(u, u);
+            get_writer(u);
+            get_writer_with_compression(u, CompressionConfig::None);
+            create_writer(u, WriterOptions::default());
+            get_optimized(u);
+            get_range_optimized(u, 0, None, None, None);
+            mkdir(u);
+            rmdir(u, true);
+            update_metadata(u, &HashMap::new());
+            update_properties(u, &ObjectProperties::default());
+        }
+        assert!(s.has_native_copy() && s.has_native_rename());
+        let first = |items: Vec<Result<String>>| items.into_iter().next().unwrap().unwrap();
+        assert_eq!(first(s.list_stream(u, true).collect().await), "list_stream");
+        assert_eq!(
+            first(s.list_objects_with_prefix(u).collect().await),
+            "with_prefix"
+        );
+
+        // Sizes are kept by the store itself, also when the list is taken in several pieces.
+        s.seed_size_cache(&HashMap::from([("seeded".to_string(), 1)]))
+            .await;
+        let uris: Vec<String> = (0..1234).map(|i| format!("x://{i}")).collect();
+        assert_eq!(s.pre_stat_and_cache(&uris, 10).await.unwrap(), uris.len());
+        assert_eq!(echo.sizes.lock().unwrap().len(), uris.len() + 1);
+        assert_eq!(s.pre_stat_objects(&uris, 10).await.unwrap()[&uris[7]], 5);
+        assert_eq!(gate.operations(), 0);
     }
 }

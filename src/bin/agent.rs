@@ -493,6 +493,14 @@ impl AgentState {
     /// Accept a new job: only when no job owns the agent (Idle, or a finished or failed job
     /// whose last messages are still being flushed). Returns the new job's number.
     async fn claim_job(&self, first: WorkloadState) -> Result<u64, String> {
+        // A validation may be over for its controller while a request it no longer needs is still under way.
+        let began = Instant::now();
+        while !self.job_is_active()
+            && (gate().validations() > 0 || gate().operations() > 0)
+            && began.elapsed() < sai3_bench::constants::VALIDATION_END_WAIT
+        {
+            tokio::time::sleep(sai3_bench::constants::JOB_STOP_POLL_INTERVAL).await;
+        }
         let mut state = self.state.lock().await;
         if self.job_is_active() {
             return Err(if gate().is_closed() {

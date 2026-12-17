@@ -683,7 +683,7 @@ fn format_latency(us: f64) -> String {
     }
 }
 
-/// Format bytes/sec as human-readable bandwidth
+/// `count` per second, 0 if no time has passed
 fn per_second(count: u64, seconds: f64) -> f64 {
     if seconds > 0.0 {
         count as f64 / seconds
@@ -692,6 +692,7 @@ fn per_second(count: u64, seconds: f64) -> f64 {
     }
 }
 
+/// Format bytes/sec as human-readable bandwidth
 fn format_bandwidth(bytes: u64, seconds: f64) -> String {
     if seconds <= 0.0 {
         return "0 B/s".to_string();

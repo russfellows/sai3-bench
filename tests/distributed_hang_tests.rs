@@ -2115,3 +2115,57 @@ fn a_silent_controller_ends_its_job() {
         });
     });
 }
+
+/// A validation that is nearly over does not turn the next job away.
+#[test]
+fn a_job_waits_a_moment_for_the_end_of_a_validation() {
+    let t = StopTest::new(&["LIST"]);
+    let conn = raw::Conn::open(&t.agent.address());
+    let job = t.job("old", &exec(1, 1));
+    let under_way = || t.s3.seen.lock().unwrap().iter().any(|r| r.ended.is_none());
+    assert!(!conn.validate(&t.agent.address(), &job, under_way));
+    assert_eq!(t.try_next(&job).1, None);
+}
+
+/// Directories are made and removed by agents too: those of a directory tree, and by operations of their own.
+#[test]
+fn agents_make_and_remove_directories() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let run = |name: &str, stages: &str, operation: &str| {
+        let cfg = write_cfg(&work.join(name), &[&agent], &data, Barrier::None, stages);
+        let text = cfg_text(&cfg)
+            .replace(
+                "  prepare_strategy: sequential\n",
+                "  prepare_strategy: sequential\n  directory_structure: {width: 2, depth: 2, files_per_dir: 2, distribution: bottom, dir_mask: \"d%d_w%d.dir\"}\n",
+            )
+            .replace("  - op: get\n    path: \"prepared-*.dat\"\n", operation)
+            .replace("count: 6", "count: 8")
+            .replace(
+                "duration: 1s\nconcurrency",
+                "error_handling: {max_total_errors: 100000000, error_rate_threshold: 1.0e9}\nduration: 1s\nconcurrency",
+            );
+        std::fs::write(&cfg, text).unwrap();
+        let out = run_job(&cfg, name, &[&agent]);
+        assert_job_ok(&out, &[&agent]);
+    };
+    // These operations work on the directories of the tree, whatever their path says.
+    fn directories(of: &Path) -> usize {
+        let inside = std::fs::read_dir(of).unwrap().flatten().map(|e| e.path());
+        inside.filter(|p| p.is_dir()).map(|p| 1 + directories(&p)).sum()
+    }
+    run("prepare", PREP, "  - op: mkdir\n    path: \"x/\"\n");
+    let tree = directories(&data);
+    assert_eq!(tree, 2 + 4, "two levels, each directory with two below it");
+    for top in std::fs::read_dir(&data).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        std::fs::remove_dir_all(top.path()).unwrap();
+    }
+    run("make", &exec(1, 1), "  - op: mkdir\n    path: \"x/\"\n");
+    let made = directories(&data);
+    assert!(made > 0, "mkdir\n{}", agent.agent_log());
+    run("remove", &exec(1, 1), "  - op: rmdir\n    path: \"x/\"\n    recursive: true\n");
+    assert!(directories(&data) < made, "rmdir\n{}", agent.agent_log());
+}
