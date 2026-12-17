@@ -4109,12 +4109,33 @@ async fn execute_stages_workflow(
                 at_barrier: true,
                 barrier_name: String::new(), // EMPTY - not used, only barrier_sequence matters
                 barrier_sequence: barrier_index, // Stage index IS the barrier ID
-                // Include current stats
+                // The figures of the stage that has just ended, complete: the controller shows them until the next
+                // message. Its time is the time of the stage; the clock of the tracker goes on at the barrier.
                 get_ops: snapshot.get_ops,
                 get_bytes: snapshot.get_bytes,
+                get_mean_us: snapshot.get_mean_us as f64,
+                get_p50_us: snapshot.get_p50_us as f64,
+                get_p90_us: snapshot.get_p90_us as f64,
+                get_p95_us: snapshot.get_p95_us as f64,
+                get_p99_us: snapshot.get_p99_us as f64,
                 put_ops: snapshot.put_ops,
                 put_bytes: snapshot.put_bytes,
+                put_mean_us: snapshot.put_mean_us as f64,
+                put_p50_us: snapshot.put_p50_us as f64,
+                put_p90_us: snapshot.put_p90_us as f64,
+                put_p95_us: snapshot.put_p95_us as f64,
+                put_p99_us: snapshot.put_p99_us as f64,
                 meta_ops: snapshot.meta_ops,
+                meta_mean_us: snapshot.meta_mean_us as f64,
+                meta_p50_us: snapshot.meta_p50_us as f64,
+                meta_p90_us: snapshot.meta_p90_us as f64,
+                meta_p99_us: snapshot.meta_p99_us as f64,
+                stage_elapsed_s: stage_summary.wall_seconds,
+                current_stage: snapshot.current_stage.to_proto_i32(),
+                stage_name: snapshot.stage_name.clone(),
+                stage_progress_current: snapshot.stage_progress_current,
+                stage_progress_total: snapshot.stage_progress_total,
+                concurrency: snapshot.concurrency,
                 // v0.8.27: Include stage summary on first barrier notification
                 stage_summary: if retry == 0 {
                     Some(stage_summary.clone())

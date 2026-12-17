@@ -206,6 +206,26 @@ impl AgentTracker {
     }
 }
 
+/// All operations of one kind in a stage, over all agents
+#[derive(Debug, Clone, Default)]
+struct OpFigures {
+    ops: u64,
+    bytes: u64,
+    mean_us: f64,
+    p50_us: f64,
+    p95_us: f64,
+}
+
+/// What the results file of a stage says about the whole stage
+#[derive(Debug, Clone)]
+struct StageFigures {
+    stage_name: String,
+    seconds: f64,
+    get: OpFigures,
+    put: OpFigures,
+    meta: OpFigures,
+}
+
 /// v0.7.5: Aggregator for live stats from multiple agents
 ///
 /// Collects LiveStats messages from all agent streams and computes weighted aggregate metrics.
@@ -556,15 +576,6 @@ struct AggregateStats {
 }
 
 impl AggregateStats {
-    /// The time the counters of this aggregate cover: the current stage.
-    fn rate_secs(&self) -> f64 {
-        if self.stage_elapsed_s > 0.0 {
-            self.stage_elapsed_s
-        } else {
-            self.elapsed_s
-        }
-    }
-
     /// Format multi-line progress display (GET on line 1, PUT on line 2, META on line 3 if present)
     /// v0.7.12: Shows windowed (current) throughput for responsive updates
     fn format_progress(&self) -> String {
@@ -576,14 +587,14 @@ impl AggregateStats {
                 format_bandwidth(self.windowed_get_bytes, self.windowed_delta_time),
             )
         } else {
-            let ops_s = if self.rate_secs() > 0.0 {
-                self.total_get_ops as f64 / self.rate_secs()
+            let ops_s = if self.stage_elapsed_s > 0.0 {
+                self.total_get_ops as f64 / self.stage_elapsed_s
             } else {
                 0.0
             };
             (
                 ops_s,
-                format_bandwidth(self.total_get_bytes, self.rate_secs()),
+                format_bandwidth(self.total_get_bytes, self.stage_elapsed_s),
             )
         };
 
@@ -593,19 +604,19 @@ impl AggregateStats {
                 format_bandwidth(self.windowed_put_bytes, self.windowed_delta_time),
             )
         } else {
-            let ops_s = if self.rate_secs() > 0.0 {
-                self.total_put_ops as f64 / self.rate_secs()
+            let ops_s = if self.stage_elapsed_s > 0.0 {
+                self.total_put_ops as f64 / self.stage_elapsed_s
             } else {
                 0.0
             };
             (
                 ops_s,
-                format_bandwidth(self.total_put_bytes, self.rate_secs()),
+                format_bandwidth(self.total_put_bytes, self.stage_elapsed_s),
             )
         };
 
-        let meta_ops_s = if self.rate_secs() > 0.0 {
-            self.total_meta_ops as f64 / self.rate_secs()
+        let meta_ops_s = if self.stage_elapsed_s > 0.0 {
+            self.total_meta_ops as f64 / self.stage_elapsed_s
         } else {
             0.0
         };
@@ -673,6 +684,14 @@ fn format_latency(us: f64) -> String {
 }
 
 /// Format bytes/sec as human-readable bandwidth
+fn per_second(count: u64, seconds: f64) -> f64 {
+    if seconds > 0.0 {
+        count as f64 / seconds
+    } else {
+        0.0
+    }
+}
+
 fn format_bandwidth(bytes: u64, seconds: f64) -> String {
     if seconds <= 0.0 {
         return "0 B/s".to_string();
@@ -4190,6 +4209,8 @@ async fn run_distributed_workload(
     // v0.8.9: Track stage for transition detection (replaces was_in_prepare_phase)
     let mut last_stage = WorkloadStage::StageUnknown;
     let mut last_stage_name = String::new();
+    // Figures of the stage with the highest number whose results are complete
+    let mut last_figures: Option<(u32, StageFigures)> = None;
     let mut stage_elapsed_s: f64 = 0.0;
 
     // v0.8.4: Track prepare phase high-water marks (never decrease during prepare)
@@ -4284,8 +4305,8 @@ async fn run_distributed_workload(
                                 bytes_written: stats.put_bytes,
                                 errors_encountered: 0,  // Not tracked in LiveStats
                                 operations_completed: stats.get_ops + stats.put_ops + stats.meta_ops,
-                                current_throughput: if stats.elapsed_s > 0.0 {
-                                    (stats.get_ops + stats.put_ops) as f64 / stats.elapsed_s
+                                current_throughput: if stats.stage_elapsed_s > 0.0 {
+                                    (stats.get_ops + stats.put_ops) as f64 / stats.stage_elapsed_s
                                 } else { 0.0 },
                                 phase_elapsed_ms: (stats.stage_elapsed_s * 1000.0) as u64,
                                 objects_deleted: if current_stage == WorkloadStage::StageCleanup {
@@ -4377,8 +4398,11 @@ async fn run_distributed_workload(
                                     let stage_tsv_path = results_dir.path().join(&stage_tsv_name);
 
                                     match write_stage_summary_tsv(&stage_tsv_path, summaries) {
-                                        Ok(_) => {
+                                        Ok(figures) => {
                                             info!("✓ Stage results written: {}", stage_tsv_name);
+                                            if last_figures.as_ref().is_none_or(|(stage, _)| *stage <= stage_key.0) {
+                                                last_figures = Some((stage_key.0, figures));
+                                            }
                                             stages_written.insert(stage_key.clone());
                                         }
                                         Err(e) => {
@@ -4653,10 +4677,9 @@ async fn run_distributed_workload(
                         // v0.7.5: Extract final summary if completed successfully
                         if stats.completed {
                             let _ = tracker.transition_to(ControllerAgentState::Completed, "workload completed");
-                            aggregator.mark_completed(&stats.agent_id);
 
                             // Extract and store final summary for persistence
-                            if let Some(summary) = stats.final_summary {
+                            if let Some(summary) = stats.final_summary.take() {
                                 debug!("Collected final summary from agent {}", summary.agent_id);
                                 agent_summaries.push(summary);
                             } else {
@@ -4664,10 +4687,12 @@ async fn run_distributed_workload(
                             }
 
                             // v0.7.9: Extract and store prepare summary for persistence
-                            if let Some(prep_summary) = stats.prepare_summary {
+                            if let Some(prep_summary) = stats.prepare_summary.take() {
                                 debug!("Collected prepare summary from agent {}", prep_summary.agent_id);
                                 prepare_summaries.push(prep_summary);
                             }
+                            // The final message has the final figures (and says that the agent has completed).
+                            aggregator.update(stats);
                         } else {
                             // Regular update (not completed yet)
                             aggregator.update(stats);
@@ -4842,7 +4867,7 @@ async fn run_distributed_workload(
                     put_p99_us: agg.put_p99_us as u64,
 
                     meta_ops: 0,  // META not windowed in aggregate
-                    meta_iops: if agg.elapsed_s > 0.0 { agg.total_meta_ops as f64 / agg.elapsed_s } else { 0.0 },
+                    meta_iops: if agg.stage_elapsed_s > 0.0 { agg.total_meta_ops as f64 / agg.stage_elapsed_s } else { 0.0 },
                     meta_mean_us: agg.meta_mean_us as u64,
                     meta_p50_us: agg.meta_p50_us as u64,
                     meta_p90_us: agg.meta_p90_us as u64,
@@ -5095,41 +5120,33 @@ async fn run_distributed_workload(
     }
 
     // v0.7.5: Print live aggregate stats for immediate visibility
-    // The counters restart with every stage, so the totals and rates are those of the LAST stage
-    // and are taken over that stage's time (the time the stage's own results file shows), not over
-    // the agents' whole job time.
-    let rate_secs = final_stats.rate_secs();
+    // The figures are those of the LAST stage, taken from its results file: counters restart with every stage, and the
+    // live messages are only snapshots.
     println!("=== Live Aggregate Stats (from streaming) ===");
-    if last_stage_name.is_empty() {
-        println!("(totals and rates: the last stage)");
+    if let Some((_, f)) = &last_figures {
+        println!("(totals and rates: the last stage, '{}')", f.stage_name);
+        println!(
+            "Total operations: {} GET, {} PUT, {} META",
+            f.get.ops, f.put.ops, f.meta.ops
+        );
+        for (name, op) in [("GET", &f.get), ("PUT", &f.put)] {
+            println!(
+                "{name}: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
+                per_second(op.ops, f.seconds),
+                format_bandwidth(op.bytes, f.seconds),
+                op.mean_us,
+                op.p50_us,
+                op.p95_us
+            );
+        }
+        println!(
+            "META: {:.0} ops/s (mean: {:.0}µs)",
+            per_second(f.meta.ops, f.seconds),
+            f.meta.mean_us
+        );
     } else {
-        println!("(totals and rates: the last stage, '{}')", last_stage_name);
+        println!("No stage has complete results, so there are no totals and rates to show.");
     }
-    println!(
-        "Total operations: {} GET, {} PUT, {} META",
-        final_stats.total_get_ops, final_stats.total_put_ops, final_stats.total_meta_ops
-    );
-    println!(
-        "GET: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
-        final_stats.total_get_ops as f64 / rate_secs,
-        format_bandwidth(final_stats.total_get_bytes, rate_secs),
-        final_stats.get_mean_us,
-        final_stats.get_p50_us,
-        final_stats.get_p95_us
-    );
-    println!(
-        "PUT: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
-        final_stats.total_put_ops as f64 / rate_secs,
-        format_bandwidth(final_stats.total_put_bytes, rate_secs),
-        final_stats.put_mean_us,
-        final_stats.put_p50_us,
-        final_stats.put_p95_us
-    );
-    println!(
-        "META: {:.0} ops/s (mean: {:.0}µs)",
-        final_stats.total_meta_ops as f64 / rate_secs,
-        final_stats.meta_mean_us
-    );
 
     // v0.7.11: Display CPU utilization summary if available
     if final_stats.cpu_total_percent > 0.0 {
@@ -5142,7 +5159,9 @@ async fn run_distributed_workload(
         );
     }
 
-    println!("Stage elapsed: {:.2}s", rate_secs);
+    if let Some((_, f)) = &last_figures {
+        println!("Stage elapsed: {:.2}s", f.seconds);
+    }
     println!();
 
     // v0.7.5: Write per-agent results and create consolidated TSV with histogram aggregation
@@ -6233,10 +6252,12 @@ fn create_consolidated_prepare_tsv(
 ///
 /// v0.8.28: Now writes per-bucket rows matching legacy results.tsv format
 /// with size_bucket, bucket_idx, avg_bytes, max_us, etc.
+///
+/// Returns the figures of the stage, so that the screen shows what the file says.
 fn write_stage_summary_tsv(
     path: &std::path::Path,
     summaries_with_agent: &[(String, StageSummary)],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<StageFigures> {
     use hdrhistogram::serialization::Deserializer;
     use hdrhistogram::Histogram;
     use sai3_bench::constants::NUM_BUCKETS;
@@ -6417,7 +6438,7 @@ fn write_stage_summary_tsv(
     )?;
 
     // Aggregate "ALL" rows (bucket_idx 97/98/99 for sorting after per-bucket rows)
-    collect_aggregate_row(
+    let meta = collect_aggregate_row(
         &mut rows,
         "META",
         97,
@@ -6426,7 +6447,7 @@ fn write_stage_summary_tsv(
         total_meta_bytes,
         max_wall_seconds,
     )?;
-    collect_aggregate_row(
+    let get = collect_aggregate_row(
         &mut rows,
         "GET",
         98,
@@ -6435,7 +6456,7 @@ fn write_stage_summary_tsv(
         total_get_bytes,
         max_wall_seconds,
     )?;
-    collect_aggregate_row(
+    let put = collect_aggregate_row(
         &mut rows,
         "PUT",
         99,
@@ -6481,7 +6502,13 @@ fn write_stage_summary_tsv(
         (total_get_bytes + total_put_bytes) as f64 / 1_048_576.0
     );
 
-    Ok(())
+    Ok(StageFigures {
+        stage_name: stage_name.clone(),
+        seconds: max_wall_seconds,
+        get,
+        put,
+        meta,
+    })
 }
 
 /// Create consolidated results.tsv from agent histograms (v0.6.4)
@@ -6802,7 +6829,7 @@ fn collect_aggregate_row(
     total_ops: u64,
     total_bytes: u64,
     wall_seconds: f64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<OpFigures> {
     // Combine all size bucket histograms
     const MIN: u64 = 1;
     const MAX: u64 = 3_600_000_000;
@@ -6818,7 +6845,7 @@ fn collect_aggregate_row(
 
     let count = combined.len();
     if count == 0 {
-        return Ok(());
+        return Ok(OpFigures::default());
     }
 
     // Calculate percentiles from combined histogram
@@ -6856,7 +6883,13 @@ fn collect_aggregate_row(
     );
 
     rows.push((bucket_idx, row));
-    Ok(())
+    Ok(OpFigures {
+        ops: count,
+        bytes: total_bytes,
+        mean_us,
+        p50_us,
+        p95_us,
+    })
 }
 
 // Note: detect_shared_storage() and is_shared_uri() functions removed.

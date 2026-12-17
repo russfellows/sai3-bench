@@ -1472,6 +1472,64 @@ fn final_summary_uses_the_time_of_the_measured_stage() {
     );
 }
 
+/// The figures on the screen are those of the last stage's results file: operations, rate, time and latencies. Also for
+/// jobs of more than 3 s (an agent repeats its last message only in shorter ones), after another stage, and with several
+/// agents.
+#[test]
+fn the_final_figures_are_those_of_the_results_file() {
+    let check = |agents: usize, stages: String| {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let data = work.join("data");
+        std::fs::create_dir(&data).unwrap();
+        make_objects(&data);
+        let agents: Vec<Agent> = (1..=agents)
+            .map(|i| Agent::start(&work.join(format!("a{i}")), &format!("agent-{i}")))
+            .collect();
+        let agents: Vec<&Agent> = agents.iter().collect();
+        let cfg = write_cfg(&work.join("job.yaml"), &agents, &data, Barrier::Enabled, &stages);
+        let out = run_job(&cfg, "figures", &agents);
+        assert_job_ok(&out, &agents);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let dir = results_dir(&out, &ctl_cwd(agents[0], "figures"));
+        let last = stage_tsvs(&dir).into_iter().max().unwrap();
+        let tsv = std::fs::read_to_string(dir.join(&last)).unwrap();
+        let row: Vec<f64> = tsv
+            .lines()
+            .find_map(|l| l.strip_prefix("GET\tALL\t"))
+            .expect("a row for all GETs")
+            .split('\t')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        // bucket, mean, p50, p90, p95, p99, max, bytes, ops/s, MiB/s, count
+        let on_screen = [
+            number_after(&stdout, "Total operations:", "operations:"),
+            number_after(&stdout, "GET:", "GET:"),
+            number_after(&stdout, "GET:", "mean:"),
+            number_after(&stdout, "GET:", "p50:"),
+            number_after(&stdout, "GET:", "p95:"),
+            number_after(&stdout, "Stage elapsed:", "elapsed:"),
+        ];
+        let in_file =
+            [row[10], row[8], row[1], row[2], row[4], number_after(&tsv, "# Duration:", "Duration:")];
+        for (screen, file) in on_screen.iter().zip(in_file) {
+            assert!(
+                (screen - file).abs() <= 0.51,
+                "{} agent(s), {last}: on screen {on_screen:?}, in the file {in_file:?}\n{stdout}",
+                agents.len()
+            );
+        }
+        assert!(row[10] > 0.0 && row[1] > 0.0);
+    };
+    std::thread::scope(|scope| {
+        for agents in [1, 2] {
+            scope.spawn(move || check(agents, format!("{PREP}{}", exec(2, 4))));
+            scope.spawn(move || check(agents, format!("{}{}", exec(1, 5), exec(2, 4))));
+            scope.spawn(move || check(agents, exec(1, 4)));
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------
 // A job that is stopped really stops, and the agent is busy until it has
 // ---------------------------------------------------------------------------------------
