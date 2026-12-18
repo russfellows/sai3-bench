@@ -691,16 +691,20 @@ pub const ENGINE_HOSTS_RESULT_MAX_PARTS: u32 = 1 << 16;
 /// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
 pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
 
-/// The exact build of this program: its git commit, with `+changes-` and a hash when the tree had changes not
-/// committed ("unknown" outside a git tree). Hosts of a replay on several hosts must all run the controller's build.
+/// The exact build of this program: a hash of its source (`crate::source_id`), the same with or without git. Every
+/// agent of a distributed job must run the controller's build.
 pub const BUILD_ID: &str = env!("SAI3_BUILD_ID");
+
+/// The git commit of the build, for people: "commit X", "commit X with changes" or "no git"
+pub const BUILD_LABEL: &str = env!("SAI3_BUILD_LABEL");
 
 /// Engine replay: how often (seconds) each host prints, and sends to the controller, how far its engines have come
 /// (`--progress-secs`; 0: never)
 pub const ENGINE_PROGRESS_INTERVAL_SECS: u64 = 60;
 
-/// Engine replay: an engine notes how far it has come at most this often (ns), for the progress reports
-pub const ENGINE_PROGRESS_SAMPLE_NS: i64 = 100_000_000;
+/// Engine replay: an engine's projected end of its stretch follows its pace over this many of the last progress
+/// intervals
+pub const ENGINE_PROGRESS_TREND_INTERVALS: usize = 3;
 
 /// Engine replay scores: provisional pass mark of the GPU time saved (a share of the possible saving)
 pub const SCORE_PASS_MARK: f64 = 0.90;

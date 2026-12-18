@@ -5,6 +5,9 @@ message Empty {}
 
 message PingReply {
   string version = 1;
+  // The exact build (a hash of the source) and its commit, for people; empty from agents built before they were sent
+  string build = 2;
+  string build_label = 3;
 }
 
 message RunGetRequest {

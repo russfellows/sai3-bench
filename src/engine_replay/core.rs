@@ -1045,13 +1045,20 @@ impl EngineCore {
     /// How far the engine is behind the recording at `now`: the delay of the last load whose start is known, or, if the
     /// next load is overdue (its start waits for the one before to end), the time since it was recorded to begin.
     pub fn behind_ns(&self, now: i64) -> i64 {
+        let (last, next) = self.schedule_state();
+        last.max(next.map_or(0, |r| now - r)).max(0)
+    }
+
+    /// What `behind_ns` depends on besides the time: the delay of the last load whose start is known, and the
+    /// recorded start of the next load, if its start is not known yet. A progress report computes the lateness from
+    /// these at its own time, whatever the engine is doing.
+    pub fn schedule_state(&self) -> (i64, Option<i64>) {
         let loads = &self.plan.loads;
         let last = self
             .next_load
             .checked_sub(1)
             .map_or(0, |k| self.load_start[k] - loads[k].rec_start);
-        let overdue = loads.get(self.next_load).map_or(0, |l| now - l.rec_start);
-        last.max(overdue).max(0)
+        (last, loads.get(self.next_load).map(|l| l.rec_start))
     }
 
     /// Actual start of load `k` (dense index), if it has begun.

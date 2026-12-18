@@ -396,12 +396,13 @@ the same as for a real run.
 ### Progress
 
 While it runs, a replay prints every 60 s (`--progress-secs N`, `progress_secs`; 0: never) a line for each engine: the
-share of its operations done and how far it is behind the recording. An engine is behind by the delay of its last load
-whose start is known, or, while a load waits for the one before it to end, by the time since that load was recorded to
-begin. With `--recorded-duration`, an engine that is projected to miss its limit (the stretch times `--max-slowdown`),
-at the pace it has gone so far, gets a `WARNING` line with the projected end, well before the replay stops as cannot
-keep up. On several hosts each host prints its own lines and sends them to the controller, which prints them too,
-each starting with the agent's name.
+share of its operations done, or `done`, and how far it is behind the recording. The lines are sampled on a timer from
+what the engines last published, so an engine that waits on an operation that never ends is seen falling further
+behind. An engine is behind by the delay of its last load whose start is known, or by how long the next load, or the
+oldest operation under way, is overdue in the recording. With `--recorded-duration`, an engine that is projected to
+miss its limit (the stretch times `--max-slowdown`), at its pace over the last 3 reports, gets a `WARNING` line
+right after its own, with the projected end, well before the replay stops as cannot keep up. On several hosts each
+host sends its reports to the controller, which prints each line once, starting with the agent's name.
 
 ### Report
 
@@ -505,10 +506,9 @@ except `report`: the controller writes the report.
 
 What happens, in order:
 
-1. Every agent sends the SHA-256 of its trace, its program version and its exact build: the git commit it was built
-   from, with `+changes-` and a hash when the tree had changes not committed. A host whose build is not the
-   controller's is refused at once, with both builds named; the same version number is not enough. If the hosts'
-   traces, versions or builds differ, the job is refused before any storage is touched, naming the hosts that differ.
+1. Every agent sends the SHA-256 of its trace, its program version and its build. If the hosts' traces, versions or
+   builds differ, the job is refused before any storage is touched, naming the hosts that differ. (Every distributed
+   job checks the builds before it starts, see "Builds" below; this repeats it for the replay's own hosts.)
 2. `prefill: per_host` makes each agent write the objects present at its own engines' starting points (for storage on each
    host); `one_host` makes the first agent write them for all engines (for shared storage). Every agent then checks its
    own engines' folders, as `replay --engines` does.
@@ -911,7 +911,8 @@ USAGE:
                 [--tls-sans <csv>] [--tls-write-ca <dir>] [--op-log <path>]
 
 FLAGS/OPTIONS:
-  --listen <addr>       Listen address (default: 0.0.0.0:7167)
+  --listen <addr>       Listen address (default: 0.0.0.0:7167); with port 0 the agent binds a free port and its line
+                        "sai3bench-agent listening ... on ADDRESS" gives the port it got
   --tls                 Enable TLS with an ephemeral self-signed cert
   --tls-domain <name>   Subject CN / default SAN if --tls-sans not set (default: "localhost")
   --tls-sans <csv>      Comma-separated SANs (DNS names and/or IPs) for the cert (e.g. "hostA,10.1.2.3,127.0.0.1")
@@ -948,6 +949,15 @@ SUBCOMMANDS:
 **Note:** When agents are started with --tls, the controller must also
 use --tls --agent-ca <path> to trust the agent's self-signed certificate.
 By default (no --tls flag), both controller and agents use plaintext HTTP.
+
+## Builds of controller and agents
+
+Every distributed job begins by asking each agent for its version and its exact build. The build is a hash of the
+source it was made from (`src` but for the generated `src/pb`, `tests`, `proto`, `build.rs`, `Cargo.toml`,
+`Cargo.lock`), the same whether or not the source is a git tree; the git commit is shown with it for people. If any
+agent's build is not the controller's, the job starts on no agent: the controller names every such agent and both
+builds, and exits with an error. The same version number is not enough. An agent built before builds were reported is
+named as "an older build that does not report one". Rebuild and restart every agent from the controller's source.
 
 ## Specifying Agents (v0.7.12+)
 

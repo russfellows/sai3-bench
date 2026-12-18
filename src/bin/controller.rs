@@ -3274,6 +3274,8 @@ async fn run_distributed_workload(
     {
         let controller_version = env!("CARGO_PKG_VERSION");
         let mut mismatch = false;
+        // B-002: every agent must run the controller's exact build, checked before any job starts on any agent
+        let mut builds: Vec<(String, String, String)> = Vec::new();
         println!("\n🔌 Agent Version Check");
         println!("━━━━━━━━━━━━━━━━━━━━━━");
         for (agent_id, client) in agent_clients.iter_mut() {
@@ -3290,7 +3292,13 @@ async fn run_distributed_workload(
             });
             match ping {
                 Ok(resp) => {
-                    let agent_ver = resp.into_inner().version;
+                    let reply = resp.into_inner();
+                    builds.push((
+                        agent_id.clone(),
+                        reply.build.clone(),
+                        reply.build_label.clone(),
+                    ));
+                    let agent_ver = reply.version;
                     if agent_ver == controller_version {
                         println!("  ✅ {} — v{}", agent_id, agent_ver);
                     } else {
@@ -3310,6 +3318,16 @@ async fn run_distributed_workload(
                     );
                 }
             }
+        }
+        if let Some(why) = sai3_bench::source_id::check_builds(
+            (
+                sai3_bench::constants::BUILD_ID,
+                sai3_bench::constants::BUILD_LABEL,
+            ),
+            &builds,
+        ) {
+            println!("  ❌ {why}");
+            bail!("{why}");
         }
         if mismatch {
             println!();

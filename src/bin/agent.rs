@@ -998,6 +998,8 @@ impl Agent for AgentSvc {
     async fn ping(&self, _req: Request<Empty>) -> Result<Response<PingReply>, Status> {
         Ok(Response::new(PingReply {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            build: sai3_bench::constants::BUILD_ID.to_string(),
+            build_label: sai3_bench::constants::BUILD_LABEL.to_string(),
         }))
     }
 
@@ -5324,6 +5326,8 @@ async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
         }
         Err(e) => return Err(anyhow::anyhow!("cannot bind to {}: {}", addr, e)),
     };
+    // The address it got: with port 0 the system chooses a free one, and this line is how a caller learns it.
+    let addr = incoming.local_addr().unwrap_or(addr);
 
     // Decide between plaintext and TLS
     if !args.tls {

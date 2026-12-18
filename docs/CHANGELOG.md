@@ -66,11 +66,15 @@ All notable changes to sai3-bench are documented in this file.
   recomputed (no reads; no load or read of that engine starts during the recompute, its writes and deletes go on) and the receiving node writes what the request wrote into
   `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
   GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
-- **Exact builds on several hosts**: every host of an engine replay must run the controller's exact build (the git
-  commit, and a hash of changes not committed); another is refused at once with both builds named.
+- **Exact builds**: every agent of a distributed job must run the controller's exact build, a hash of the source (the
+  same with or without git; the commit is shown with it). Otherwise the job starts on no agent, and the controller
+  names every such agent and both builds. See "Builds of controller and agents" in docs/USAGE.md.
+- **Agents on port 0**: `--listen HOST:0` binds a free port, and the agent's "listening" line gives it.
 - **Progress of an engine replay** while it runs: every 60 s (`--progress-secs`) a line for each engine with the share
-  of its operations done and how far it is behind the recording, and a warning as soon as an engine is projected to
-  miss the limit of its stretch. On several hosts the controller prints every host's lines. See "Progress" in
+  of its operations done (or "done") and how far it is behind the recording, sampled on a timer so that an engine
+  waiting on an operation that never ends is seen falling behind, and a warning next to an engine projected, at its
+  pace over the last few reports, to miss the limit of its stretch. On several hosts the controller prints each line
+  once. See "Progress" in
   docs/USAGE.md.
 - **Scores** in the engine replay report (`--decode-tokens-per-sec`, with `--recompute-tokens-per-sec`,
   `--kv-bytes-per-token` and a requests file next to the trace): GPU time saved as a share of the possible saving

@@ -1,5 +1,10 @@
 //
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+#[path = "src/source_id.rs"]
+#[allow(dead_code)]
+mod source_id;
 
 /// Output of `git args`, trimmed; None if git is missing or fails.
 fn git(args: &[&str]) -> Option<String> {
@@ -13,61 +18,36 @@ fn git(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `git hash-object --stdin` of `text`: a hash that is the same on every machine.
-fn git_hash(text: &str) -> Option<String> {
-    use std::io::Write;
-    let mut child = Command::new("git")
-        .args(["hash-object", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(text.as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// The exact build: the commit, and if the tree has changes not committed, `+changes-` and a hash of them (the diff
-/// against the commit and every untracked file's content). "unknown" outside a git tree.
-fn build_id() -> String {
-    let Some(commit) = git(&["rev-parse", "HEAD"]) else {
-        return "unknown".to_string();
-    };
-    let diff = git(&["diff", "HEAD", "--binary"]).unwrap_or_default();
-    let untracked = git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
-    let mut changes = diff;
-    for file in untracked.lines() {
-        let blob = git(&["hash-object", file]).unwrap_or_default();
-        changes.push_str(&format!("\n{file} {blob}"));
-    }
-    if changes.trim().is_empty() {
-        commit
-    } else {
-        let hash = git_hash(&changes).unwrap_or_default();
-        format!("{commit}+changes-{}", &hash[..hash.len().min(12)])
-    }
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=proto/iobench.proto");
-    // The build id changes with the sources and with what git says: a new commit, a change to the index.
-    for path in ["src", "tests", "build.rs", "Cargo.toml", "Cargo.lock"] {
-        println!("cargo:rerun-if-changed={path}");
+    // The build id: a hash of the source itself, with or without git; the commit only as a label for people.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for f in source_id::source_files(root) {
+        println!("cargo:rerun-if-changed={}", f.display());
     }
-    for which in ["HEAD", "index", "packed-refs"] {
+    // New files: in src a new file needs a `mod` line in a file watched above; src/pb is written here, so src is not
+    // watched as a whole.
+    for d in ["tests", "proto"] {
+        println!("cargo:rerun-if-changed={d}");
+    }
+    for which in ["HEAD", "index"] {
         if let Some(p) = git(&["rev-parse", "--git-path", which]) {
             println!("cargo:rerun-if-changed={p}");
         }
     }
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(p) = git(&["rev-parse", "--git-path", &branch]) {
-            println!("cargo:rerun-if-changed={p}");
+    println!(
+        "cargo:rustc-env=SAI3_BUILD_ID={}",
+        source_id::source_id(root)
+    );
+    let label = match git(&["rev-parse", "--short=12", "HEAD"]) {
+        Some(c) if git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty()) => {
+            format!("commit {c} with changes")
         }
-    }
-    println!("cargo:rustc-env=SAI3_BUILD_ID={}", build_id());
+        Some(c) => format!("commit {c}"),
+        None => "no git".to_string(),
+    };
+    println!("cargo:rustc-env=SAI3_BUILD_LABEL={label}");
+
     tonic_build::configure()
         .build_server(true)
         .build_client(true)

@@ -1438,3 +1438,59 @@ fn a_replay_tells_its_progress() {
     assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
     assert!(seen[0] < ops && seen[seen.len() - 1] > seen[0], "{seen:?}");
 }
+
+/// B-001: an engine waiting on an operation that never ends is shown falling further behind in each progress report,
+/// although the engine itself does nothing.
+#[test]
+fn a_hung_operation_shows_growing_lateness() {
+    use sai3_bench::engine_replay::multi::{HostLink, LocalEvent, Remote};
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let t = trace(&path);
+    let store = MemoryStore::new();
+    for n in ["a", "b"] {
+        store.insert(&format!("mem://x/engine-0001/{n}"), vec![1; 64]);
+    }
+    // The first read of "b" never returns.
+    store
+        .hang_reads
+        .lock()
+        .unwrap()
+        .push("mem://x/engine-0001/b".into());
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+        delay_ns: 0,
+        guest_of: None,
+    }];
+    let (to_others, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let (_keep, from_others) = tokio::sync::watch::channel(Remote::Nothing);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.link = Some(HostLink {
+        to_others,
+        from_others,
+    });
+    p.interrupt = Some(stopped);
+    p.progress_every = Some(Duration::from_millis(100));
+    let rt = runtime();
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let _ = stop.send(true);
+    });
+    let _ = rt.block_on(run_real(p, Arc::new(store)));
+    let mut behind = Vec::new();
+    let mut done = Vec::new();
+    while let Ok(e) = heard.try_recv() {
+        if let LocalEvent::Progress(p) = e {
+            behind.push(p.engines[0].behind_ns);
+            done.push(p.engines[0].done);
+        }
+    }
+    // From the third report on (the hang begins at once), the lateness grows while nothing is done.
+    assert!(behind.len() >= 5, "{behind:?}");
+    let tail = &behind[2..];
+    assert!(tail.windows(2).all(|w| w[1] > w[0]), "{behind:?}");
+    assert!(done[2..].windows(2).all(|w| w[1] == w[0]), "{done:?}");
+}

@@ -1202,14 +1202,16 @@ mod tests {
         assert!(e.contains("c runs build b2, a runs b1"), "{e}");
     }
 
-    /// The build id of this program: the commit, and a mark of changes not committed.
+    /// The build id of this program: a hash of its source; the commit is only a label for people.
     #[test]
-    fn the_build_id_names_the_commit() {
+    fn the_build_id_is_a_hash_of_the_source() {
         let id = crate::constants::BUILD_ID;
         assert!(
-            id == "unknown" || (id.len() >= 12 && id[..12].chars().all(|c| c.is_ascii_hexdigit())),
+            id.starts_with("src-") && id.len() == 4 + crate::source_id::ID_DIGITS,
             "{id}"
         );
+        let label = crate::constants::BUILD_LABEL;
+        assert!(label.starts_with("commit ") || label == "no git", "{label}");
     }
 
     #[test]

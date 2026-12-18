@@ -23,54 +23,13 @@ use tempfile::TempDir;
 /// A healthy run here takes well under 30 s; the limit only has to catch a hang.
 const CTL_LIMIT: Duration = Duration::from_secs(90);
 
-/// The lowest port `quiet_port` uses, and how many below the ephemeral range it chooses from
-const QUIET_PORT_FIRST: u16 = 10_000;
-const QUIET_PORT_SPAN: u32 = 12_000;
-/// Linux's default ephemeral range, if the system does not say
-const EPHEMERAL_DEFAULT: (u32, u32) = (32_768, 60_999);
-
-/// The range of ports the kernel takes for outgoing connections and for binding port 0.
-fn ephemeral_range() -> (u32, u32) {
-    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|t| {
-            let mut n = t.split_whitespace().map(|x| x.parse::<u32>());
-            Some((n.next()?.ok()?, n.next()?.ok()?))
-        })
-        .unwrap_or(EPHEMERAL_DEFAULT)
-}
-
-/// A port for a process of a test to listen on (see `quiet_port`)
-fn free_port() -> u16 {
-    quiet_port()
-}
-
-/// A port that nothing on this machine hands out by itself: below the range from which the kernel takes the ports of
-/// outgoing connections and when a program binds port 0. Such a port, once released, can be taken by any connection or test before
-/// the process meant to bind it does (B-003). Chosen at random among those not in use.
-fn quiet_port() -> u16 {
-    use rand::Rng;
-    let (low, _) = ephemeral_range();
-    let first = u32::from(QUIET_PORT_FIRST).max(low.saturating_sub(QUIET_PORT_SPAN));
-    let mut rng = rand::rng();
-    loop {
-        let p = rng.random_range(first..low) as u16;
-        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
-            return p;
-        }
-    }
-}
-
-#[test]
-fn a_quiet_port_is_outside_the_ports_the_kernel_hands_out() {
-    let (low, _) = ephemeral_range();
-    for _ in 0..100 {
-        let p = quiet_port();
-        assert!(
-            u32::from(p) < low && p >= QUIET_PORT_FIRST,
-            "{p} (ephemeral from {low})"
-        );
-    }
+/// The port an agent reports in its line "sai3bench-agent listening (PLAINTEXT) on 127.0.0.1:PORT": started with
+/// port 0, it binds a free port itself, so no other process can take it first (B-003).
+fn reported_port(log: &str) -> Option<u16> {
+    log.lines().find_map(|l| {
+        l.split_once("listening (PLAINTEXT) on 127.0.0.1:")
+            .and_then(|(_, p)| p.trim().parse().ok())
+    })
 }
 
 /// A running `sai3bench-agent` process with its own working/tmp directory.
@@ -85,10 +44,9 @@ struct Agent {
 impl Agent {
     fn start(work: &Path, id: &str) -> Agent {
         std::fs::create_dir_all(work).unwrap();
-        // A free port can be taken by another test between our probe and the agent's bind;
-        // the agent then exits at once, so try again with another port.
+        // Port 0: the agent binds a free port itself and says which (B-003).
         for attempt in 0..5 {
-            let mut agent = Agent::spawn_on(work, id, free_port(), attempt);
+            let mut agent = Agent::spawn_on(work, id, 0, attempt);
             if agent.wait_listening() {
                 return agent;
             }
@@ -105,7 +63,7 @@ impl Agent {
     fn start_env(work: &Path, id: &str, env: &[(&str, &str)]) -> Agent {
         std::fs::create_dir_all(work).unwrap();
         for attempt in 0..5 {
-            let mut agent = Agent::spawn_env(work, id, free_port(), attempt, env);
+            let mut agent = Agent::spawn_env(work, id, 0, attempt, env);
             if agent.wait_listening() {
                 return agent;
             }
@@ -150,11 +108,14 @@ impl Agent {
                 );
                 return false;
             }
-            // Its own word first: another test's agent may have got the same port and answer there.
-            let says_so = self
-                .agent_log()
-                .contains(&format!("on 127.0.0.1:{}", self.port))
-                && self.agent_log().contains("listening");
+            // Its own word first: the port it says it listens on (with port 0, the one it got).
+            let said = reported_port(&self.agent_log());
+            if self.port == 0 {
+                if let Some(p) = said {
+                    self.port = p;
+                }
+            }
+            let says_so = said == Some(self.port) && self.port != 0;
             if says_so && TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
                 return true;
             }
@@ -816,6 +777,10 @@ mod fake_agent {
         EngineReplayTooManyParts,
         /// An engine replay host of another build
         EngineReplayOtherBuild,
+        /// `Ping` answers with another build
+        PingOtherBuild,
+        /// `Ping` answers without a build: an agent built before builds were reported
+        PingNoBuild,
     }
 
     type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
@@ -838,6 +803,12 @@ mod fake_agent {
             }
             Ok(Response::new(PingReply {
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                build: match self.0 {
+                    Behaviour::PingOtherBuild => "src-0000000000000000".into(),
+                    Behaviour::PingNoBuild => String::new(),
+                    _ => sai3_bench::constants::BUILD_ID.into(),
+                },
+                build_label: "commit 000000000000".into(),
             }))
         }
         async fn run_get(&self, _: Request<RunGetRequest>) -> Result<Response<OpSummary>, Status> {
@@ -1175,43 +1146,57 @@ fn a_short_job_is_not_held_back_by_a_start_countdown() {
 /// must keep trying for a few seconds instead of failing at once with "transport error".
 #[test]
 fn controller_started_just_before_its_agent_waits_for_it() {
-    let tmp = TempDir::new().unwrap();
-    let work = tmp.path();
-    let data = work.join("data");
-    std::fs::create_dir(&data).unwrap();
-    make_objects(&data);
-    let port = free_port();
-    let spec = vec![(format!("127.0.0.1:{port}"), "agent-1".to_string())];
-    let cfg = write_cfg_for(
-        &work.join("job.yaml"),
-        &spec,
-        &data,
-        Barrier::Enabled,
-        &exec(1, 1),
-        "",
-    );
-    let ctl = Ctl::spawn(
-        &[
-            "run",
-            "--config",
-            cfg.to_str().unwrap(),
-            "--start-delay",
-            "0",
-        ],
-        &work.join("ctl"),
-    );
-    // Nothing listens on the port yet; the controller's first attempts are refused.
-    std::thread::sleep(Duration::from_millis(1500));
-    let mut agent = Agent::spawn_on(&work.join("a1"), "agent-1", port, 0);
-    assert!(agent.wait_listening(), "port taken by another test");
-    let out = ctl.finish(Duration::from_secs(60), || agent_logs(&[&agent]));
-    assert_job_ok(&out, &[&agent]);
+    // This test needs the agent's port before the agent exists, so it cannot let the agent choose. A port chosen here
+    // may be taken by another process before the agent binds it: then the agent exits at once, and the test begins
+    // again with another port.
+    for attempt in 0..5 {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let data = work.join("data");
+        std::fs::create_dir(&data).unwrap();
+        make_objects(&data);
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let spec = vec![(format!("127.0.0.1:{port}"), "agent-1".to_string())];
+        let cfg = write_cfg_for(
+            &work.join("job.yaml"),
+            &spec,
+            &data,
+            Barrier::Enabled,
+            &exec(1, 1),
+            "",
+        );
+        let ctl = Ctl::spawn(
+            &[
+                "run",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--start-delay",
+                "0",
+            ],
+            &work.join("ctl"),
+        );
+        // Nothing listens on the port yet; the controller's first attempts are refused.
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut agent = Agent::spawn_on(&work.join("a1"), "agent-1", port, attempt);
+        if !agent.wait_listening() {
+            drop(ctl);
+            continue;
+        }
+        let out = ctl.finish(Duration::from_secs(60), || agent_logs(&[&agent]));
+        assert_job_ok(&out, &[&agent]);
+        return;
+    }
+    panic!("no free port in 5 attempts");
 }
 
-/// The moment a TCP connection to the agent's port succeeds, the agent must be serving gRPC
-/// on that very socket. (It used to probe-bind the port, release it and bind again, so a client
-/// that connected in between was reset and the next client was refused: the controller's
-/// "transport error" when it started right after the agent.)
+/// The moment the agent says it listens, it must be serving gRPC on that very socket: the first connection to the
+/// port it reports is served. (It used to probe-bind the port, release it and bind again, so a client that connected
+/// in between was reset and the next client was refused: the controller's "transport error" when it started right
+/// after the agent.) With port 0 the agent binds a free port itself, so no other process can take it first (B-003).
 #[test]
 fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
     use std::io::Write;
@@ -1221,61 +1206,47 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
     const ANSWER_LIMIT: Duration = Duration::from_secs(30);
     let tmp = TempDir::new().unwrap();
     for round in 0..40 {
-        // A port that no other test and no outgoing connection can take in the meantime (B-003).
-        let port = quiet_port();
-        let errors = tmp.path().join(format!("agent-{round}.err"));
+        let said = tmp.path().join(format!("agent-{round}.out"));
         let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
-            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .args(["--listen", "127.0.0.1:0"])
             .current_dir(tmp.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&errors).unwrap())
+            .stdout(std::fs::File::create(&said).unwrap())
+            .stderr(Stdio::null())
             .spawn()
             .expect("spawn sai3bench-agent");
-        // Connect as early as possible (no sleeping), then speak HTTP/2 at once.
+        // Connect the moment the agent names its port (no sleeping), then speak HTTP/2 at once.
         let t0 = Instant::now();
-        let verdict = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Err(format!(
-                    "agent exited early: {status} (port taken by another test)"
-                ));
+        let port = loop {
+            if let Some(p) = reported_port(&std::fs::read_to_string(&said).unwrap_or_default()) {
+                break p;
             }
-            if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)) {
-                c.set_read_timeout(Some(ANSWER_LIMIT)).unwrap();
-                let mut buf = [0u8; 9];
-                let got = c
-                    .write_all(H2_PREFACE_AND_EMPTY_SETTINGS)
-                    .and_then(|_| c.read_exact(&mut buf));
-                break got.map_err(|e| {
-                    format!(
-                        "first connection was not served after {:?}: {e} ({:?})",
-                        t0.elapsed(),
-                        e.kind()
-                    )
-                });
-            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "round {round}: the agent exited"
+            );
             assert!(
                 t0.elapsed() < Duration::from_secs(20),
                 "agent did not listen"
             );
         };
-        // What is needed to understand a failure: is the agent alive, what did it say, who listens on the port
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap_or_else(|e| {
+            panic!("round {round}: port {port} refused the first connection: {e}")
+        });
+        c.set_read_timeout(Some(ANSWER_LIMIT)).unwrap();
+        let mut buf = [0u8; 9];
+        let got = c
+            .write_all(H2_PREFACE_AND_EMPTY_SETTINGS)
+            .and_then(|_| c.read_exact(&mut buf));
         let alive = child.try_wait().unwrap().is_none();
-        let listeners = Command::new("ss")
-            .args(["-ltnp", &format!("sport = :{port}")])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
         unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
         let _ = child.wait();
-        if let Err(e) = verdict {
-            if e.starts_with("agent exited early") {
-                continue; // somebody else's port; not what is tested
-            }
+        if let Err(e) = got {
             panic!(
-                "round {round}, port {port}: {e}; the agent was {}; it wrote: {:?}; listening on the port: {listeners}",
-                if alive { "running" } else { "gone" },
-                std::fs::read_to_string(&errors).unwrap_or_default()
+                "round {round}, port {port}: the first connection was not served after {:?}: {e} ({:?}); the agent was {}",
+                t0.elapsed(),
+                e.kind(),
+                if alive { "running" } else { "gone" }
             );
         }
     }
@@ -2960,6 +2931,12 @@ mod hosts {
         // The first host gave up too, before its stretch was over.
         let first = &r["hosts"][0];
         assert_eq!(first["agent"], "agent-1");
+        // B-001: each line appears once: the controller prints it, the host does not.
+        assert!(
+            !refs[1].agent_log().contains("progress after"),
+            "{}",
+            refs[1].agent_log()
+        );
         // B-001: the controller showed how far the engines had come, and warned before the stop.
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -2969,8 +2946,9 @@ mod hosts {
         );
         assert!(
             said.lines()
-                .any(|l| l.starts_with("agent-2: WARNING: engine 000")
-                    && l.contains("is projected to come to the end of its stretch")),
+                .any(|l| l.starts_with("agent-2:   WARNING: engine 000")
+                    && (l.contains("is projected to come to the end of its stretch")
+                        || l.contains("has made no progress"))),
             "{}",
             text_of(&out, &refs)
         );
@@ -3106,6 +3084,70 @@ mod hosts {
         assert_eq!(r["complete"], false, "{r}");
         let why = r["error"].as_str().unwrap();
         assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
+    }
+
+    /// B-002: any distributed job is refused before it starts on any agent when an agent runs another build than the
+    /// controller, with both named; an agent that reports no build is called an older build. The agent of the right
+    /// build never begins.
+    #[test]
+    fn an_agent_of_another_build_stops_the_job_before_it_starts() {
+        for (behaviour, words) in [
+            (
+                super::fake_agent::Behaviour::PingOtherBuild,
+                "agent-2 runs build src-0000000000000000 (commit 000000000000)".to_string(),
+            ),
+            (
+                super::fake_agent::Behaviour::PingNoBuild,
+                "agent-2 is an older build that does not report one".to_string(),
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let work = tmp.path();
+            let data = work.join("data");
+            std::fs::create_dir(&data).unwrap();
+            make_objects(&data);
+            let agent = Agent::start(&work.join("a1"), "agent-1");
+            let fake = super::fake_agent::FakeAgent::start(behaviour);
+            let mut spec = specs(&[&agent]);
+            spec.push((format!("127.0.0.1:{}", fake.port), "agent-2".to_string()));
+            let cfg = write_cfg_for(
+                &work.join("job.yaml"),
+                &spec,
+                &data,
+                Barrier::None,
+                &exec(1, 120),
+                "",
+            );
+            let t0 = Instant::now();
+            let out = run_ctl(
+                &[
+                    "run",
+                    "--config",
+                    cfg.to_str().unwrap(),
+                    "--start-delay",
+                    "0",
+                ],
+                &ctl_cwd(&agent, "build"),
+                CTL_LIMIT,
+                &[],
+            );
+            let text = text_of(&out, &[&agent]);
+            assert!(!out.status.success(), "{text}");
+            assert!(t0.elapsed() < Duration::from_secs(30), "{text}");
+            assert!(
+                text.contains(&words)
+                    && text.contains(&format!(
+                        "the controller runs build {}",
+                        sai3_bench::constants::BUILD_ID
+                    )),
+                "{text}"
+            );
+            assert!(
+                !agent.agent_log().contains("Executing"),
+                "{}",
+                agent.agent_log()
+            );
+        }
     }
 
     /// B-002: a host of another build than the controller's is refused, and the report names both builds, although

@@ -54,6 +54,7 @@ impl Agent for MockAgent {
     ) -> Result<tonic::Response<PingReply>, tonic::Status> {
         Ok(tonic::Response::new(PingReply {
             version: "test".to_string(),
+            ..Default::default()
         }))
     }
 

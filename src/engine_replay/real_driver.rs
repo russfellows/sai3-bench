@@ -17,10 +17,10 @@ use super::report::ReplayLog;
 use super::store::EngineStore;
 use super::trace::{objects_present_at, OpKind, Trace};
 use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch, UnstartedWrite};
-use crate::constants::{ENGINE_PROGRESS_SAMPLE_NS, ENGINE_SPARE_BLOCKING_THREADS};
+use crate::constants::ENGINE_SPARE_BLOCKING_THREADS;
 use crate::precise_timer::PreciseTimer;
 use anyhow::{anyhow, bail, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -381,8 +381,8 @@ struct Shared {
     collector: Mutex<std::sync::mpsc::Sender<OpRecord>>,
     /// On several hosts: a failure here stops the others too
     to_others: Option<mpsc::UnboundedSender<LocalEvent>>,
-    /// How far each engine has come, as it last noted (guests have none)
-    progress: Vec<Mutex<Option<super::progress::EngineProgress>>>,
+    /// What each engine last published for the progress reports (guests publish nothing)
+    progress: Vec<Mutex<Option<super::progress::EngineState>>>,
 }
 
 impl Shared {
@@ -415,25 +415,28 @@ impl Shared {
 /// Every `every`: print how far the engines have come and, on several hosts, send it to the controller.
 async fn report_progress(every: Duration, shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    let mut trend = super::progress::Trend::default();
     loop {
         ticks.tick().await;
-        let engines: Vec<_> = shared
+        let states: Vec<_> = shared
             .progress
             .iter()
             .filter_map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .collect();
-        if engines.is_empty() {
+        if states.is_empty() {
             continue;
         }
-        let p = super::progress::Progress {
-            at_ns: shared.now_ns(),
-            engines,
-        };
-        for line in super::progress::lines(&p) {
-            println!("{line}");
-        }
-        if let Some(others) = &shared.to_others {
-            let _ = others.send(LocalEvent::Progress(p));
+        let p = trend.report(&states, shared.now_ns());
+        // On several hosts the controller prints it, once; alone, this host does.
+        match &shared.to_others {
+            Some(others) => {
+                let _ = others.send(LocalEvent::Progress(p));
+            }
+            None => {
+                for line in super::progress::lines(&p) {
+                    println!("{line}");
+                }
+            }
         }
     }
 }
@@ -684,28 +687,33 @@ async fn engine_task(
     continue_on_error: bool,
 ) -> Result<EngineRun> {
     let folder = setup.folder(&target);
-    // How far this engine has come, noted every so often for the progress reports
-    let mut noted: Option<i64> = None;
-    let note = |core: &EngineCore, now: i64| {
+    // What this engine publishes on every pass for the progress reports, which take samples from it on their own timer
+    let limit = shared.together.as_ref().map(|t| {
+        let (_, end) = t.stretch.range();
+        super::progress::Limit {
+            stretch_end_ns: end,
+            limit_ns: t.stretch.limit_ns(0),
+            max_slowdown: t.stretch.max_slowdown,
+        }
+    });
+    // Operations under way, by their recorded end on this clock (due time plus recorded length)
+    let mut running: BTreeSet<(i64, u32)> = BTreeSet::new();
+    let publish = |core: &EngineCore, running: &BTreeSet<(i64, u32)>, finished: bool| {
         if setup.guest_of.is_some() {
             return;
         }
-        let limit = shared.together.as_ref().map(|t| {
-            let (_, end) = t.stretch.range();
-            super::progress::Limit {
-                stretch_end_ns: end,
-                limit_ns: t.stretch.limit_ns(0),
-                max_slowdown: t.stretch.max_slowdown,
-            }
-        });
+        let (last_delay_ns, next_load_rec_start_ns) = core.schedule_state();
         *shared.progress[slot]
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(super::progress::EngineProgress {
+            .unwrap_or_else(|e| e.into_inner()) = Some(super::progress::EngineState {
             engine: setup.number,
             done: core.done() as u64,
             planned: plan.planned_ops() as u64,
-            behind_ns: core.behind_ns(now),
-            elapsed_ns: now - setup.delay_ns,
+            delay_ns: setup.delay_ns,
+            last_delay_ns,
+            next_load_rec_start_ns,
+            oldest_running_end_ns: running.first().map(|r| r.0),
+            finished,
             limit,
         });
     };
@@ -762,12 +770,9 @@ async fn engine_task(
         }
         starts.clear();
         core.advance(now, &mut starts);
-        if noted.is_none_or(|t| now - t >= ENGINE_PROGRESS_SAMPLE_NS) {
-            noted = Some(now);
-            note(&core, now);
-        }
         for s in &starts {
             let row = *plan.row(s.op);
+            running.insert((s.due + (row.end - row.start), s.op));
             let uri = format!("{folder}/{}", plan.trace.object_name(row.object));
             let prep = (row.kind == OpKind::Write)
                 .then(|| data.take(s.op, row.bytes as usize, s.due, &shared.prep));
@@ -794,6 +799,7 @@ async fn engine_task(
                 });
             });
         }
+        publish(&core, &running, false);
         if core.is_finished() {
             break;
         }
@@ -836,6 +842,7 @@ async fn engine_task(
                 if let Some(d) = done { batch.push(d); }
                 while let Ok(d) = drx.try_recv() { batch.push(d); }
                 for d in batch {
+                    running.retain(|r| r.1 != d.op);
                     core.completed(d.op, d.record.end_ns);
                     if let Some(err) = &d.record.error {
                         if !continue_on_error {
@@ -891,6 +898,7 @@ async fn engine_task(
         ));
     }
     run.finished = core.is_finished() && !given_up && !shared.abort.load(Ordering::SeqCst);
+    publish(&core, &BTreeSet::new(), run.finished);
     run.stretch_begin_ns = core.stretch_begin().filter(|t| *t <= left_at);
     run.stretch_end_ns = core.stretch_end().filter(|t| *t <= left_at || run.finished);
     run.stopped_at_ns = (!run.finished).then_some(left_at);
