@@ -113,11 +113,13 @@ pub struct RealParams {
 
 impl RealParams {
     /// The buffers this run uses.
+    /// Buffers for every engine: each of its GPUs has `reads` and `writes` at once (parts of a split trace are smaller).
     pub fn memory(&self) -> Memory {
+        let gpus = self.trace.gpus();
         Memory::new(
             self.engines.len(),
-            self.reads,
-            self.writes,
+            gpus * self.reads,
+            gpus * self.writes,
             // no more than there are to prepare
             self.writes_ahead.min(
                 self.trace
@@ -129,6 +131,14 @@ impl RealParams {
             self.trace.largest(OpKind::Read) as usize,
             self.trace.largest(OpKind::Write) as usize,
         )
+    }
+}
+
+impl RealParams {
+    /// Threads for every engine: each of its GPUs has `reads` and `writes` at once.
+    pub fn threads(&self) -> Threads {
+        let gpus = self.trace.gpus();
+        Threads::new(self.engines.len(), gpus * self.reads, gpus * self.writes)
     }
 }
 
@@ -697,15 +707,16 @@ async fn engine_task(
             let engine = setup.number;
             let guest = setup.guest_of.is_some();
             let of_moved = plan.is_of_moved(s.op);
-            let request_load = plan.request_load(s.op).unwrap_or(0);
+            let request_load = plan.request_load(s.op);
             let recorded_ns = plan.belongs_to(s.op);
             tasks.spawn(async move {
                 let mut record = run_one(&shared, engine, start_op, row, uri, prep).await;
                 record.recorded_ns = recorded_ns;
                 record.guest = guest;
                 record.of_moved = of_moved;
-                if of_moved {
-                    record.load = request_load;
+                // A write: the load of its request
+                if let Some(load) = request_load {
+                    record.load = load;
                 }
                 let _ = dtx.send(Done {
                     op: start_op.op,

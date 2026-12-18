@@ -894,11 +894,10 @@ impl EngineCore {
             }
             self.events.pop();
             match ev.kind {
-                // During a recompute the engine does nothing new: what becomes due waits until it is over.
-                EventKind::LoadStart(_) | EventKind::OpDue(_) if self.stalled(ev.time) => {
-                    if let EventKind::LoadStart(k) = ev.kind {
-                        self.load_start[k as usize] = self.stall.1;
-                    }
+                // During a recompute the GPU starts no load or read of its own: they wait until it is over. Writes and
+                // deletes are the server's, in the background, and go on.
+                EventKind::LoadStart(k) if self.stalled(ev.time) => {
+                    self.load_start[k as usize] = self.stall.1;
                     self.push(self.stall.1, ev.kind);
                 }
                 EventKind::LoadStart(k) => {
@@ -933,8 +932,11 @@ impl EngineCore {
         }
         // Whatever was due before the stop still runs. Cutting off a load that is under way would
         // leave the slowest loads out of the report.
+        // No read starts during a recompute, however it became free to start; the end of the recompute is an event
+        // (`Recomputed`), so `advance` is called again then.
+        let reading = !self.stalled(now);
         for g in 0..self.plan.gpus as usize {
-            while !self.startable_reads[g].is_empty() && !self.read_slots[g].is_empty() {
+            while reading && !self.startable_reads[g].is_empty() && !self.read_slots[g].is_empty() {
                 let p = self.startable_reads[g]
                     .pop_first()
                     .expect("checked non-empty");

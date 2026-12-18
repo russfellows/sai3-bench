@@ -168,21 +168,20 @@ pub fn merge(hosts: Vec<HostResult>, problems: &[String], settings: &ReportSetti
         .iter()
         .filter_map(|h| h.cannot_keep_up.clone())
         .min_by_key(|c| c.engine());
+    // The real traffic of every host, in host order: its engines without the writes kept for consistency, and its
+    // guests' writes for engines elsewhere (measured in their home engines' windows).
+    let all: Vec<EngineRun> = hosts.iter().flat_map(|h| h.runs.iter().cloned()).collect();
+    let mut real = super::report::real_traffic(&all, settings).into_iter();
     let parts: Vec<HostReport> = hosts
         .iter()
         .map(|h| {
-            // A host's own engines; its guests write for others.
-            let own: Vec<EngineRun> = h
-                .runs
+            let traffic: Vec<EngineRun> = real.by_ref().take(h.runs.len()).collect();
+            let engines: Vec<_> = traffic
                 .iter()
                 .filter(|r| r.guest_of.is_none())
-                .cloned()
-                .collect();
-            let engines: Vec<_> = own
-                .iter()
                 .map(|r| engine_report(std::slice::from_ref(r), settings, Some(r)))
                 .collect();
-            let overall = engine_report(&own, settings, None);
+            let overall = engine_report(&traffic, settings, None);
             HostReport {
                 agent: h.agent.clone(),
                 first_engine: h.first_engine,
@@ -1064,6 +1063,7 @@ mod tests {
             moved: None,
             gpus_per_engine: 1,
             parts_per_object: 1,
+            store_ranks: None,
         };
         for hosts in [
             vec![host("a", 3), host("b", 1)],

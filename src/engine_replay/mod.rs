@@ -42,7 +42,8 @@ pub struct OpRecord {
     /// `idx` of the trace row
     pub idx: u64,
     pub kind: OpKind,
-    /// Load number of the trace (0: none). For a write of a moved request (`of_moved`), the load of that request.
+    /// Load number of the trace (0: none). For a write, the load of its request: the latest load boundary, start or
+    /// end, before it.
     pub load: u32,
     /// The recorded time it belongs to, ns since the starting point: its own start, and for a read of a load the start
     /// of that load

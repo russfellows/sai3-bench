@@ -4,7 +4,7 @@ use super::buffers::{free_memory, limit_generator_threads};
 use super::core::{CoreConfig, EnginePlan, Timing};
 use super::direct::DirectCheck;
 use super::multi::HostLink;
-use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams, Threads};
+use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams};
 use super::report::{
     build_report, render_text, write_json, write_log, Ending, ReplayLog, ReportSettings,
 };
@@ -520,6 +520,7 @@ pub fn report_settings(args: &EngineReplayArgs) -> Result<ReportSettings> {
             * 1_000_000_000,
         stretch,
         gpus_per_engine: args.gpus_per_engine.unwrap_or(1),
+        store_ranks: args.store_ranks,
         parts_per_object: parts_per_object(args.gpus_per_engine, args.store_ranks)?,
         moved: super::moved::MovedSettings::from_options(
             args.moved_share,
@@ -583,7 +584,6 @@ pub fn run_engines(
         }
     }
     let moved = p.settings.moved.clone();
-    let n_engines = setups.len() as u32;
     let (link, combine, interrupt, start) = match hosts {
         Hosts::Alone => (None, None, None, None),
         Hosts::Several {
@@ -670,18 +670,21 @@ pub fn run_engines(
         };
         let m = params.memory();
         println!(
-            "  memory: {:.2} GiB: {} read buffers of {} bytes, {} write buffers of {} bytes (the data of {} writes ahead for each engine)",
+            "  memory: {:.2} GiB: {} read buffers of {} bytes, {} write buffers of {} bytes ({} reads and {} writes at once on each of {} GPUs of each engine, the data of {} writes ahead for each engine)",
             (m.read_bytes() + m.write_bytes()) as f64 / (1u64 << 30) as f64,
             m.read_buffers,
             m.read_buffer_bytes,
             m.write_buffers,
             m.write_buffer_bytes,
+            reads,
+            writes,
+            params.trace.gpus(),
             writes_ahead
         );
         if let Some(available) = free_memory() {
             m.check_fits(available)?;
         }
-        let threads = Threads::new(n_engines as usize, reads, writes);
+        let threads = params.threads();
         println!(
             "  threads: {} workers (one for each CPU and each read), at most {} for blocking work",
             threads.workers, threads.blocking

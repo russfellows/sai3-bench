@@ -317,12 +317,8 @@ fn run_virtual_until(
                     gpu: row.gpu,
                     idx: row.idx,
                     kind: row.kind,
-                    // A write of a moved request: the load of that request
-                    load: if plan.is_of_moved(s.op) {
-                        plan.request_load(s.op).unwrap_or(0)
-                    } else {
-                        row.load
-                    },
+                    // A write: the load of its request
+                    load: plan.request_load(s.op).unwrap_or(row.load),
                     recorded_ns: plan.belongs_to(s.op),
                     due_ns: s.due,
                     ready_ns: s.ready.max(0),

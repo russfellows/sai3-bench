@@ -23,6 +23,7 @@ fn settings(moved: Option<MovedSettings>) -> ReportSettings {
         stretch: None,
         moved,
         gpus_per_engine: 1,
+        store_ranks: None,
         parts_per_object: 1,
     }
 }
@@ -200,16 +201,74 @@ fn a_recompute_stalls_the_engine() {
         "load 2 began at {} during the recompute to {recomputed}",
         start(2)
     );
+    // Writes and deletes run in the background, in the server, not on the GPU: they are not held.
     let w = r
         .ops
         .iter()
         .find(|o| o.kind == OpKind::Write && o.bytes == 4096)
         .unwrap();
     assert!(
-        w.start_ns >= recomputed,
-        "the write began at {} during the recompute to {recomputed}",
+        w.start_ns < recomputed,
+        "the write was held until {} by the recompute",
         w.start_ns
     );
+}
+
+/// Point 3: a read that becomes free to start during a recompute (its object's earlier write ends) waits until the
+/// recompute is over.
+#[test]
+fn a_read_freed_during_a_recompute_waits_for_it() {
+    // Load 1 reads "b", whose write ends at 30 ms; load 2 (recomputed) begins at 10 ms and stalls the engine to 110 ms.
+    let t = trace_of(&[
+        ("PUT", 0, "a", 0, MS, 4096 * 100),
+        ("PUT", 0, "b", MS, 30 * MS, 4096),
+        ("GET", 1, "b", 2 * MS, 40 * MS, 4096),
+        ("GET", 2, "a", 10 * MS, 20 * MS, 4096 * 100),
+    ]);
+    let m = per_node(0.5, seed_moving(2, 1));
+    let home =
+        EnginePlan::build(Arc::new(t), cfg(Some(m.for_engine(1, None)), Timing::Paced)).unwrap();
+    let r = run_virtual(1, Arc::new(home), &mut SimMode::Recorded).unwrap();
+    let load2 = r.loads.iter().find(|l| l.number == 2).unwrap();
+    let recomputed = load2.start_ns + load2.recompute_ns;
+    let read = r.ops.iter().find(|o| o.kind == OpKind::Read).unwrap();
+    assert!(
+        load2.recompute_ns > 0 && read.start_ns >= recomputed,
+        "the read began at {} during the recompute to {recomputed}",
+        read.start_ns
+    );
+}
+
+/// Home writes kept for consistency fail.
+struct KeptFails;
+
+impl SimModel for KeptFails {
+    fn outcome(&mut self, ctx: &SimContext<'_>) -> SimOutcome {
+        let row = ctx.plan.row(ctx.op);
+        let kept = ctx
+            .plan
+            .cfg
+            .moved
+            .is_some_and(|m| m.role != MovedRole::Guest)
+            && ctx.plan.is_of_moved(ctx.op);
+        SimOutcome {
+            duration: row.end - row.start,
+            error: kept.then(|| "refused".to_string()),
+        }
+    }
+}
+
+/// Point 1 of the second review: failures of the writes kept for consistency are not failures of the real traffic;
+/// they have their own line.
+#[test]
+fn failures_of_kept_writes_are_apart() {
+    let all = per_node(1.0, 0);
+    let runs = home_and_guest(&trace(), &all, &mut KeptFails);
+    let failed = runs[0].ops.iter().filter(|o| o.error.is_some()).count() as u64;
+    assert!(failed > 0);
+    let r = build_report(&runs, &settings(Some(all)), 0, Ending::default());
+    assert_eq!((r.failures_total, r.overall.counts.failures), (0, 0));
+    assert_eq!(r.moved.unwrap().home_writes_kept_failed, failed);
 }
 
 /// Point 4: a write belongs to the request of the latest load boundary before it, start or end, as for paced timing. With

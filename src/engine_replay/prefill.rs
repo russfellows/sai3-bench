@@ -452,9 +452,10 @@ pub async fn prefill(
         }
         let total: u64 = objects.iter().map(|x| x.1).sum();
         println!(
-            "engine {:04} (minute {minute}): {} objects, {total} bytes listed",
+            "engine {:04} (minute {minute}): {} objects{}, {total} bytes listed",
             s.number,
-            objects.len()
+            objects.len(),
+            if parts > 1 { " (parts)" } else { "" }
         );
         summary
             .engines
@@ -473,10 +474,19 @@ pub async fn prefill(
             differences.len()
         );
     }
-    println!(
-        "Prefill complete: {} objects, {} bytes written; every folder matches the list in names and sizes",
-        summary.objects_written, summary.bytes_written
-    );
+    if parts > 1 {
+        println!(
+            "Prefill complete: {} parts of {} recorded chunks, {} bytes written; every folder matches the list in names and sizes",
+            summary.objects_written,
+            summary.objects_written / u64::from(parts),
+            summary.bytes_written
+        );
+    } else {
+        println!(
+            "Prefill complete: {} objects, {} bytes written; every folder matches the list in names and sizes",
+            summary.objects_written, summary.bytes_written
+        );
+    }
     Ok(summary)
 }
 

@@ -416,7 +416,8 @@ replay log cannot be written, for example on a full disk, the replay goes on, th
 
 `--replay-log FILE` (zstd if the name ends in `.zst`) writes one TSV row per operation, off the hot path:
 `engine, idx, op, load, due_ns, ready_ns, could_start_ns, start_ns, end_ns, bytes, error`, with times in ns since the
-replay started. (`idx` is the trace row's `idx`; `ready_ns` is 0 for an operation that waited for nothing.)
+replay started. (`idx` is the trace row's `idx`; `ready_ns` is 0 for an operation that waited for nothing; `load` of a
+write is the load of its request, the latest load start or end before it.)
 
 ### Example
 
@@ -532,12 +533,16 @@ Every recorded object becomes G objects `NAME.gpu0` to `NAME.gpu{G-1}` in the en
 divided by G, rounded up to 4 KiB, and the last takes the rest: the bytes are the recorded ones, and the same on every
 target, so that results stay comparable. An object too small for that is refused. Every read, write and delete becomes
 one per GPU, on its own part; the order rules hold for each part. Each GPU has its own reads and writes at once
-(`--reads-per-engine` and `--writes-per-engine` are per GPU), so an engine has up to G times as many. A load's parts are
+(`--reads-per-engine` and `--writes-per-engine` are per GPU), so an engine has up to G times as many, and as many
+buffers and threads (the startup lines give the memory this needs). A load's parts are
 due on all GPUs at the same moment; each GPU's share ends with its last part, and the load with the last share.
 `replay-prefill` and the check of what is present take the same options and work on the parts.
 
-The report adds how far apart the GPUs began and ended each load and each write (p50, p99, max), which GPU finished a
-load last and how often, the slowest GPU of each engine, and the most reads at once on one GPU and on one engine.
+The report adds how far apart the GPUs began and ended each measured load and each write of its request (p50, p99, max;
+not the writes kept for consistency), which GPU finished a load last and how often, the slowest GPU of each engine, and
+the most reads at once on one GPU and on one engine. Its header always gives the GPUs per engine, the store ranks and
+the parts per object. With more than one part, its counts of reads, writes and failures are of parts, and a large load
+is one of more than so many recorded chunks.
 
 The only recording of an engine on several GPUs we have is a summary of one capture (four GPUs, seven loads): the GPUs
 began within 2.5 ms and ended within 0.8 ms of each other, loads took about 182 ms, and 16 reads were in flight. A
@@ -562,8 +567,9 @@ hosts or more, that engine is always on another host; on several hosts an odd nu
 
 * **per-node**: the receiving node does not have the data, so it recomputes it. The load reads nothing, and the engine
   stalls for the recompute time, the bytes the load would have read divided by bytes per token and tokens per second
-  (paced timing only): a recompute takes the whole GPU, so everything of that engine that becomes due during it (other
-  loads, writes, deletes) waits until it is over. The home engine still writes what the request wrote, so that its later loads find their
+  (paced timing only): a recompute takes the whole GPU, so no load or read of that engine starts during it, however it
+  became free to start; they wait until it is over. Writes and deletes are not held: the server does them in the
+  background, not the GPU. The home engine still writes what the request wrote, so that its later loads find their
   objects. **This understates the cost of moved sessions:** in a real system those objects would exist only on the
   receiving node, and the home node's later loads of that session would partly recompute. The report counts these home
   writes separately ("kept for consistency"); they are not real traffic. The receiving node keeps what it computed: a guest engine on the receiving engine's host writes those objects
@@ -575,8 +581,8 @@ hosts or more, that engine is always on another host; on several hosts an odd nu
 
 The report adds the measured moved loads and, for exactly those, the reads not issued and their bytes, the recompute
 time (from the formula; longer waits on earlier operations are shown apart), the receiving nodes' writes and the home
-writes kept for consistency. The totals and figures of the report hold the real traffic: the receiving nodes' writes
-are in them, the home writes kept for consistency are not. It also gives the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
+writes kept for consistency. The totals, figures and failures of the report hold the real traffic: the receiving nodes' writes
+are in them, the home writes kept for consistency are not (their failures have their own line). It also gives the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
 the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
 source are in the report.
 

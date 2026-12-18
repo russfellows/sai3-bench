@@ -80,6 +80,7 @@ fn settings(parts: u32) -> ReportSettings {
         stretch: None,
         moved: None,
         gpus_per_engine: parts,
+        store_ranks: None,
         parts_per_object: parts,
     }
 }
@@ -175,7 +176,7 @@ fn a_slow_gpu_is_named_and_holds_up_the_loads() {
         let gpu3 = r
             .ops
             .iter()
-            .filter(|o| o.load == l.number && o.gpu == 3)
+            .filter(|o| o.kind == OpKind::Read && o.load == l.number && o.gpu == 3)
             .map(|o| o.end_ns)
             .max();
         assert_eq!(l.end_ns, gpu3, "load {}", l.number);
@@ -190,5 +191,84 @@ fn a_slow_gpu_is_named_and_holds_up_the_loads() {
         g.read_end_spread.p50_ns.unwrap() >= 30 * MS,
         "{:?}",
         g.read_end_spread
+    );
+}
+
+/// A large load is one of more than so many recorded chunks, not parts.
+#[test]
+fn a_large_load_counts_chunks() {
+    let r = run(&trace(), 4, &mut SimMode::Recorded);
+    let mut s = settings(4);
+    s.large_load_reads = 5; // 3 chunks, 12 parts per load
+    let report = build_report(std::slice::from_ref(&r), &s, 0, Ending::default());
+    assert!(report.overall.loads.all.count > 0);
+    assert_eq!(report.overall.loads.large.count, 0);
+}
+
+/// The spread of writes covers the writes of the measured loads only.
+#[test]
+fn write_spreads_cover_the_measured_loads() {
+    let r = run(&trace(), 4, &mut SimMode::Recorded);
+    let mut s = settings(4);
+    s.warmup_ns = 1_050 * MS; // loads 1 to 10 are not measured
+    let report = build_report(std::slice::from_ref(&r), &s, 0, Ending::default());
+    let measured = report.engines[0].measured_loads.len() as u64;
+    assert_eq!(measured, 10);
+    let g = report.gpus.unwrap();
+    // One write per request, each written by 4 GPUs
+    assert_eq!(g.write_start_spread.count, measured);
+}
+
+/// The kept writes of moved requests are not in the spreads either.
+#[test]
+fn write_spreads_leave_out_kept_writes() {
+    let t = Arc::new(trace().split_for_gpus(4).unwrap());
+    let m = super::moved::MovedSettings::from_options(
+        Some(1.0),
+        Some(0),
+        Some(super::moved::MovedStorage::PerNode),
+        Some(1000.0),
+        Some(4096),
+        None,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let c = CoreConfig {
+        reads: 4,
+        writes: 4,
+        timing: Timing::Paced,
+        start_point: 0,
+        delay: 0,
+        stop_issuing_at: None,
+        stretch: None,
+        moved: Some(m.for_engine(1, None)),
+    };
+    let r = run_virtual(
+        1,
+        Arc::new(EnginePlan::build(t, c).unwrap()),
+        &mut SimMode::Recorded,
+    )
+    .unwrap();
+    let mut s = settings(4);
+    s.moved = Some(m);
+    let g = build_report(std::slice::from_ref(&r), &s, 0, Ending::default())
+        .gpus
+        .unwrap();
+    assert_eq!(g.write_start_spread.count, 0, "every write is a kept write");
+}
+
+/// The report header always says how many GPUs and how the cache is stored.
+#[test]
+fn the_header_names_gpus_and_store_ranks() {
+    let r = run(&trace(), 1, &mut SimMode::Recorded);
+    let mut s = settings(1);
+    s.gpus_per_engine = 4;
+    s.store_ranks = Some(1);
+    let report = build_report(std::slice::from_ref(&r), &s, 0, Ending::default());
+    let text = super::report::render_text(&report);
+    assert!(
+        text.contains("GPUs per engine: 4, store ranks: 1, parts per object: 1"),
+        "{text}"
     );
 }

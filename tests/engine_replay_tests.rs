@@ -1360,3 +1360,39 @@ fn a_replay_that_needs_more_memory_than_there_is_does_not_start() {
     );
     assert!(!data.exists(), "nothing was started");
 }
+
+/// With G GPUs per engine every GPU has its own reads and writes at once: buffers and threads are sized for G parts per
+/// engine, each of a part's size, so that no read waits for fresh memory.
+#[test]
+fn four_gpus_get_buffers_and_threads_for_their_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.tsv");
+    write_trace(
+        &path,
+        &[
+            ("PUT", 0, "a", 0, 1_000_000, 4 << 20),
+            ("GET", 1, "a", 2_000_000, 3_000_000, 4 << 20),
+        ],
+    );
+    let t = trace(&path);
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+        delay_ns: 0,
+        guest_of: None,
+    }];
+    let one = params(&t, &engines, "file:///x", Timing::Paced);
+    let four = params(
+        &Arc::new(t.split_for_gpus(4).unwrap()),
+        &engines,
+        "file:///x",
+        Timing::Paced,
+    );
+    let (m1, m4) = (one.memory(), four.memory());
+    assert_eq!(m4.read_buffers, 4 * m1.read_buffers);
+    assert_eq!(m4.write_buffers, 4 * m1.write_buffers);
+    assert!(m4.read_buffer_bytes >= 1 << 20 && m4.read_buffer_bytes < m1.read_buffer_bytes);
+    let (t1, t4) = (one.threads(), four.threads());
+    assert_eq!(t4.workers - t1.workers, 3 * 4);
+    assert_eq!(t4.blocking - t1.blocking, 3 * 4);
+}

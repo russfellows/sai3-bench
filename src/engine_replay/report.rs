@@ -47,8 +47,9 @@ pub struct ReportSettings {
     pub stretch: Option<Stretch>,
     /// Returns that land on another node, if any
     pub moved: Option<super::moved::MovedSettings>,
-    /// GPUs per engine, and parts per object (1 when the cache is stored once)
+    /// GPUs per engine, the ranks that store the cache (None: every GPU) and parts per object (1 when stored once)
     pub gpus_per_engine: u32,
+    pub store_ranks: Option<u32>,
     pub parts_per_object: u32,
 }
 
@@ -351,6 +352,11 @@ pub struct Report {
     /// One engine on several GPUs
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpus: Option<GpuReport>,
+    /// Always: GPUs per engine, the ranks that store the cache (None: every GPU) and parts per object. With more than one
+    /// part, the counts of reads, writes and failures are of parts.
+    pub gpus_per_engine: u32,
+    pub store_ranks: Option<u32>,
+    pub parts_per_object: u32,
 }
 
 /// One engine on several GPUs (see `Trace::split_for_gpus`).
@@ -408,6 +414,8 @@ pub struct MovedReport {
     /// recompute: these are not real traffic, and the replay understates the cost of moved sessions.
     pub home_writes_kept: u64,
     pub home_write_bytes_kept: u64,
+    /// Of those, how many failed: not failures of the real traffic, and not in `failures_total`
+    pub home_writes_kept_failed: u64,
     /// The recompute time avoided, less the load time, as a share of the recompute time, over the measured loads; a
     /// load recomputed on another node saves nothing. Without the moved loads, for comparison. Only with a recompute
     /// speed and bytes per token.
@@ -462,33 +470,7 @@ pub fn build_report(
         };
     }
     let (homes, guests) = runs.split_at(split);
-    let per_node = settings
-        .moved
-        .as_ref()
-        .is_some_and(|m| m.storage == super::moved::MovedStorage::PerNode);
-    // The real traffic: on per-node storage, the home writes of moved requests are kept only for consistency (a real
-    // home node would not have them); the receiving nodes' writes are real. A guest is measured in its home's window.
-    let real: std::borrow::Cow<[EngineRun]> = if per_node {
-        let mut all: Vec<EngineRun> = homes
-            .iter()
-            .map(|r| EngineRun {
-                ops: r.ops.iter().filter(|o| !o.of_moved).cloned().collect(),
-                ..r.clone()
-            })
-            .collect();
-        all.extend(guests.iter().map(|g| {
-            let home = homes.iter().find(|h| Some(h.engine) == g.guest_of);
-            EngineRun {
-                stretch_begin_ns: home.and_then(|h| h.stretch_begin_ns),
-                stretch_end_ns: home.and_then(|h| h.stretch_end_ns),
-                stopped_at_ns: home.and_then(|h| h.stopped_at_ns).or(g.stopped_at_ns),
-                ..g.clone()
-            }
-        }));
-        std::borrow::Cow::Owned(all)
-    } else {
-        std::borrow::Cow::Borrowed(homes)
-    };
+    let real = real_traffic(runs, settings);
     let real_homes = &real[..homes.len()];
     let mut engines: Vec<EngineReport> = real_homes
         .iter()
@@ -498,7 +480,8 @@ pub fn build_report(
     let overall = engine_report(&real, settings, None);
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
-    let failures = runs.iter().flat_map(|r| &r.ops);
+    // Failures of the real traffic only: a failed write kept for consistency has its own line.
+    let failures = real.iter().flat_map(|r| &r.ops);
     let client_limited = client_limited(&engines, &overall);
     let keeps_up = ending.cannot_keep_up.is_none();
     let measured = engines_measured(homes, settings);
@@ -526,8 +509,39 @@ pub fn build_report(
             .moved
             .as_ref()
             .map(|m| moved_report(m, homes, guests, &measured)),
-        gpus: (settings.parts_per_object > 1).then(|| gpu_report(settings, homes, &measured)),
+        gpus: (settings.parts_per_object > 1).then(|| gpu_report(settings, real_homes, &measured)),
+        gpus_per_engine: settings.gpus_per_engine,
+        store_ranks: settings.store_ranks,
+        parts_per_object: settings.parts_per_object,
     }
+}
+
+/// The real traffic of `runs`, in the same order: on per-node storage, the home writes of moved requests are kept only
+/// for consistency (a real home node would not have them), so they are left out; the receiving nodes' writes are real.
+/// A guest (receiving node) is measured in its home engine's window.
+pub fn real_traffic(runs: &[EngineRun], settings: &ReportSettings) -> Vec<EngineRun> {
+    let per_node = settings
+        .moved
+        .as_ref()
+        .is_some_and(|m| m.storage == super::moved::MovedStorage::PerNode);
+    runs.iter()
+        .map(|r| match r.guest_of {
+            None if per_node => EngineRun {
+                ops: r.ops.iter().filter(|o| !o.of_moved).cloned().collect(),
+                ..r.clone()
+            },
+            None => r.clone(),
+            Some(h) => {
+                let home = runs.iter().find(|x| x.guest_of.is_none() && x.engine == h);
+                EngineRun {
+                    stretch_begin_ns: home.and_then(|h| h.stretch_begin_ns),
+                    stretch_end_ns: home.and_then(|h| h.stretch_end_ns),
+                    stopped_at_ns: home.and_then(|h| h.stopped_at_ns).or(r.stopped_at_ns),
+                    ..r.clone()
+                }
+            }
+        })
+        .collect()
 }
 
 /// How the GPUs of each engine kept together.
@@ -547,7 +561,9 @@ fn gpu_report(
             OpKind::Read if measured.contains(&(o.engine, o.load)) => {
                 (&mut reads, (o.engine, u64::from(o.load)))
             }
-            OpKind::Write => (&mut writes, (o.engine, o.idx)),
+            OpKind::Write if measured.contains(&(o.engine, o.load)) => {
+                (&mut writes, (o.engine, o.idx))
+            }
             _ => continue,
         };
         let spans = map
@@ -737,6 +753,14 @@ fn moved_report(
         home_writes_kept: if per_node { kept.len() as u64 } else { 0 },
         home_write_bytes_kept: if per_node {
             kept.iter().map(|o| o.bytes).sum()
+        } else {
+            0
+        },
+        home_writes_kept_failed: if per_node {
+            runs.iter()
+                .flat_map(|r| &r.ops)
+                .filter(|o| o.of_moved && o.kind == OpKind::Write && o.error.is_some())
+                .count() as u64
         } else {
             0
         },
@@ -945,7 +969,9 @@ pub(crate) fn engine_report(
                         if settings.stretch.is_none() && l.start_ns < from {
                             under_way.push(t);
                         }
-                        if l.reads as usize > settings.large_load_reads {
+                        // Recorded chunks, not parts
+                        let chunks = l.reads as usize / settings.parts_per_object.max(1) as usize;
+                        if chunks > settings.large_load_reads {
                             large_times.push(t);
                         }
                     }
@@ -1218,7 +1244,7 @@ fn overs_line(overs: &[Over]) -> String {
         .join(", ")
 }
 
-fn write_section(out: &mut String, title: &str, e: &EngineReport) {
+fn write_section(out: &mut String, title: &str, e: &EngineReport, parts: u32) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "{title}");
     let _ = writeln!(
@@ -1327,6 +1353,24 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
         ms(e.started_late.data_wait_sum_ns)
     );
     let c = &e.counts;
+    if parts > 1 {
+        // Every recorded operation is one per part.
+        let p = u64::from(parts);
+        let _ = writeln!(
+            out,
+            "  operations:      parts read {} ({}), parts written {} ({}), parts deleted {}, failed parts {}; recorded chunks: {} read, {} written, {} deleted",
+            c.reads,
+            mib(c.read_bytes),
+            c.writes,
+            mib(c.write_bytes),
+            c.deletes,
+            c.failures,
+            c.reads / p,
+            c.writes / p,
+            c.deletes / p
+        );
+        return;
+    }
     let _ = writeln!(
         out,
         "  operations:      reads {} ({}), writes {} ({}), deletes {}, failures {}",
@@ -1366,6 +1410,20 @@ pub fn render_text(report: &Report) -> String {
     }
     let _ = writeln!(out, "Engine replay report");
     let _ = writeln!(out, "  engines: {}", report.engines.len());
+    let _ = writeln!(
+        out,
+        "  GPUs per engine: {}, store ranks: {}, parts per object: {}{}",
+        report.gpus_per_engine,
+        report
+            .store_ranks
+            .map_or("every GPU".to_string(), |r| r.to_string()),
+        report.parts_per_object,
+        if report.parts_per_object > 1 {
+            " (counts of reads, writes and failures are of parts; chunks are given too)"
+        } else {
+            ""
+        }
+    );
     for e in &report.engines {
         let _ = writeln!(
             out,
@@ -1397,11 +1455,17 @@ pub fn render_text(report: &Report) -> String {
     if report.failures_total > 0 {
         let _ = writeln!(
             out,
-            "  FAILED operations in the whole replay, warm-up included: {}",
+            "  FAILED operations{} in the whole replay, warm-up included: {}",
+            if report.parts_per_object > 1 {
+                " (parts)"
+            } else {
+                ""
+            },
             report.failures_total
         );
     }
-    write_section(&mut out, "All engines", &report.overall);
+    let parts = report.parts_per_object;
+    write_section(&mut out, "All engines", &report.overall, parts);
     if report.engines.len() > 1 {
         let _ = writeln!(out, "Worst engine for each measure");
         for w in &report.worst {
@@ -1443,6 +1507,13 @@ pub fn render_text(report: &Report) -> String {
                 m.home_writes_kept,
                 m.home_write_bytes_kept
             );
+            if m.home_writes_kept_failed > 0 {
+                let _ = writeln!(
+                    out,
+                    "  FAILED writes kept for consistency (not in the failures of the real traffic): {}",
+                    m.home_writes_kept_failed
+                );
+            }
         }
         if let (Some(t), Some(b)) = (m.recompute_tokens_per_sec, m.kv_bytes_per_token) {
             let _ = writeln!(
@@ -1536,11 +1607,16 @@ pub fn render_text(report: &Report) -> String {
             }
         }
         for h in &report.hosts {
-            write_section(&mut out, &format!("Host {}", h.agent), &h.overall);
+            write_section(&mut out, &format!("Host {}", h.agent), &h.overall, parts);
         }
     }
     for e in &report.engines {
-        write_section(&mut out, &format!("Engine {:04}", e.engine.unwrap_or(0)), e);
+        write_section(
+            &mut out,
+            &format!("Engine {:04}", e.engine.unwrap_or(0)),
+            e,
+            parts,
+        );
     }
     out
 }
@@ -1663,6 +1739,7 @@ mod tests {
             moved: None,
             gpus_per_engine: 1,
             parts_per_object: 1,
+            store_ranks: None,
         }
     }
 

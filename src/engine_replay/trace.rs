@@ -92,6 +92,15 @@ impl Trace {
     /// The trace of an engine on `parts` GPUs: every object becomes `parts` objects `name.gpuK` of
     /// [`part_sizes`], and every operation one per GPU, on its own part. Loads, times and order stay; the parts of one
     /// row follow each other. With one part it is the same trace.
+    /// GPUs of an engine: 1 unless the trace is split (see [`Trace::split_for_gpus`])
+    pub fn gpus(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| usize::from(r.gpu) + 1)
+            .max()
+            .unwrap_or(1)
+    }
+
     pub fn split_for_gpus(&self, parts: u32) -> Result<Trace> {
         if parts <= 1 {
             return Ok(self.clone());
