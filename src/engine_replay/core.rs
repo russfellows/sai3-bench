@@ -178,6 +178,8 @@ pub struct EnginePlan {
     skipped: usize,
     /// A write of a request whose load moved to another node
     of_moved: Vec<bool>,
+    /// The load (dense index) of the request each write belongs to (`NO_LOAD`: none)
+    req_load: Vec<u32>,
     /// GPUs of the engine (1 unless the trace is split, see `Trace::split_for_gpus`)
     pub gpus: u32,
     /// Per load and GPU (`k * gpus + g`): reads of that GPU in the load
@@ -281,6 +283,26 @@ impl EnginePlan {
                 op_off[p] = rows[ops[p] as usize].start - s;
             }
         }
+        // The request each write belongs to: the load of the latest boundary (start or end) at or before it, the rule of
+        // paced timing (`op_tie`), also when the timing is another.
+        let mut req_load = vec![NO_LOAD; n];
+        {
+            let mut all: Vec<(i64, u32)> = loads
+                .iter()
+                .enumerate()
+                .flat_map(|(k, l)| [(l.rec_start, k as u32), (l.rec_end, k as u32)])
+                .collect();
+            all.sort_unstable();
+            for p in 0..n {
+                let row = &rows[ops[p] as usize];
+                if row.kind.is_write() {
+                    let at = all.partition_point(|b| b.0 <= row.start - s);
+                    if at > 0 {
+                        req_load[p] = all[at - 1].1;
+                    }
+                }
+            }
+        }
         let marks = cfg.stretch.map_or(Vec::new(), |(from, to)| {
             [from, to]
                 .iter()
@@ -320,14 +342,12 @@ impl EnginePlan {
             for l in loads.iter_mut() {
                 l.moved = super::moved::is_moved(m.rule, m.home, l.number);
             }
-            // The writes of the moved requests: those after the start of a moved load and before the next load begins.
-            let mut starts: Vec<(i64, bool)> =
-                loads.iter().map(|l| (l.rec_start, l.moved)).collect();
-            starts.sort_unstable_by_key(|x| x.0);
+            // The writes of the moved requests: by the rule of paced timing, whatever the timing
             for (p, flag) in of_moved.iter_mut().enumerate() {
-                let row = &rows[ops[p] as usize];
-                let at = starts.partition_point(|x| x.0 <= row.start - s);
-                *flag = row.kind == OpKind::Write && at > 0 && starts[at - 1].1;
+                let k = req_load[p];
+                *flag = rows[ops[p] as usize].kind == OpKind::Write
+                    && k != NO_LOAD
+                    && loads[k as usize].moved;
             }
             match m.role {
                 MovedRole::HomeShared => {}
@@ -415,6 +435,7 @@ impl EnginePlan {
             skip,
             skipped,
             of_moved,
+            req_load,
             gpus,
             share_parts,
         })
@@ -428,6 +449,12 @@ impl EnginePlan {
     /// The GPU of operation `p`.
     pub fn gpu(&self, p: u32) -> usize {
         usize::from(self.row(p).gpu)
+    }
+
+    /// The load number (of the trace) of the request write `p` belongs to, if any.
+    pub fn request_load(&self, p: u32) -> Option<u32> {
+        let k = self.req_load[p as usize];
+        (k != NO_LOAD).then(|| self.loads[k as usize].number)
     }
 
     /// A write of a request whose load moved to another node (see [`Moved`]).
@@ -566,6 +593,8 @@ pub struct EngineCore {
     share_end: Vec<i64>,
     /// Per load: shares that have not ended. The load ends when the last share has.
     shares_open: Vec<u32>,
+    /// A recompute stalls the whole engine (its GPU) from `.0` to `.1`: what becomes due then waits until it is over
+    stall: (i64, i64),
     running: usize,
     done: usize,
     stopped: bool,
@@ -600,6 +629,7 @@ impl EngineCore {
             skippable: Vec::new(),
             read_slots: vec![vec![NO_TIME; plan.cfg.reads.max(1)]; plan.gpus as usize],
             write_slots: vec![vec![NO_TIME; plan.cfg.writes.max(1)]; plan.gpus as usize],
+            stall: (NO_TIME, NO_TIME),
             share_left: plan.share_parts.clone(),
             share_end: vec![NO_TIME; plan.share_parts.len()],
             shares_open: (0..nl)
@@ -721,6 +751,12 @@ impl EngineCore {
                     return;
                 }
             };
+            // A load that would begin during a recompute begins after it.
+            let start = if self.stalled(start) {
+                self.stall.1
+            } else {
+                start
+            };
             self.load_start[k] = start;
             self.push(start, EventKind::LoadStart(k as u32));
             self.release_tied(2 * k, start);
@@ -825,6 +861,11 @@ impl EngineCore {
         }
     }
 
+    /// The engine is stalled by a recompute at `t`.
+    fn stalled(&self, t: i64) -> bool {
+        self.stall.0 != NO_TIME && t >= self.stall.0 && t < self.stall.1
+    }
+
     /// When GPU `g`'s share of load `k` ended, if it has.
     pub fn share_end(&self, k: u32, g: usize) -> Option<i64> {
         let share = k as usize * self.plan.gpus as usize + g;
@@ -853,13 +894,26 @@ impl EngineCore {
             }
             self.events.pop();
             match ev.kind {
+                // During a recompute the engine does nothing new: what becomes due waits until it is over.
+                EventKind::LoadStart(_) | EventKind::OpDue(_) if self.stalled(ev.time) => {
+                    if let EventKind::LoadStart(k) = ev.kind {
+                        self.load_start[k as usize] = self.stall.1;
+                    }
+                    self.push(self.stall.1, ev.kind);
+                }
                 EventKind::LoadStart(k) => {
                     let plan = Arc::clone(&self.plan);
                     let l = plan.loads[k as usize];
                     if plan.is_skipped_load(k as usize) {
-                        // Recomputed elsewhere: the load ends when that is done.
+                        // Recomputed elsewhere: the load ends when that is done, and the engine waits for it.
                         self.load_begun[k as usize] = true;
-                        self.push(ev.time + l.recompute_ns, EventKind::Recomputed(k));
+                        let end = ev.time + l.recompute_ns;
+                        self.stall = if self.stalled(ev.time) {
+                            (self.stall.0, self.stall.1.max(end))
+                        } else {
+                            (ev.time, end)
+                        };
+                        self.push(end, EventKind::Recomputed(k));
                     } else {
                         for &p in plan.load_reads_of(k as usize) {
                             self.make_due(p, ev.time);

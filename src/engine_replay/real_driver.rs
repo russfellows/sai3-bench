@@ -697,12 +697,16 @@ async fn engine_task(
             let engine = setup.number;
             let guest = setup.guest_of.is_some();
             let of_moved = plan.is_of_moved(s.op);
+            let request_load = plan.request_load(s.op).unwrap_or(0);
             let recorded_ns = plan.belongs_to(s.op);
             tasks.spawn(async move {
                 let mut record = run_one(&shared, engine, start_op, row, uri, prep).await;
                 record.recorded_ns = recorded_ns;
                 record.guest = guest;
                 record.of_moved = of_moved;
+                if of_moved {
+                    record.load = request_load;
+                }
                 let _ = dtx.send(Done {
                     op: start_op.op,
                     record,
@@ -809,9 +813,15 @@ async fn engine_task(
     run.stretch_begin_ns = core.stretch_begin().filter(|t| *t <= left_at);
     run.stretch_end_ns = core.stretch_end().filter(|t| *t <= left_at || run.finished);
     run.stopped_at_ns = (!run.finished).then_some(left_at);
-    for (k, l) in plan.loads().iter().enumerate() {
+    // A guest's loads are its home engine's; it has none of its own.
+    let guest = plan
+        .cfg
+        .moved
+        .is_some_and(|m| m.role == super::core::MovedRole::Guest);
+    for (k, l) in plan.loads().iter().enumerate().filter(|_| !guest) {
         if let Some(start) = core.load_start(k as u32) {
             run.loads.push(LoadRecord {
+                recompute_ns: l.recompute_ns,
                 engine: setup.number,
                 number: l.number,
                 moved: l.moved,

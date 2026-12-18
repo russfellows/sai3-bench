@@ -560,9 +560,10 @@ A moved load of engine N goes to engine N + E/2 (counted round, of E engines). W
 hosts or more, that engine is always on another host; on several hosts an odd number of engines is refused for
 `per_node`.
 
-* **per-node**: the receiving node does not have the data, so it recomputes it. The load reads nothing, and the engine's
-  clock waits the recompute time, the bytes the load would have read divided by bytes per token and tokens per second
-  (paced timing only). The home engine still writes what the request wrote, so that its later loads find their
+* **per-node**: the receiving node does not have the data, so it recomputes it. The load reads nothing, and the engine
+  stalls for the recompute time, the bytes the load would have read divided by bytes per token and tokens per second
+  (paced timing only): a recompute takes the whole GPU, so everything of that engine that becomes due during it (other
+  loads, writes, deletes) waits until it is over. The home engine still writes what the request wrote, so that its later loads find their
   objects. **This understates the cost of moved sessions:** in a real system those objects would exist only on the
   receiving node, and the home node's later loads of that session would partly recompute. The report counts these home
   writes separately ("kept for consistency"); they are not real traffic. The receiving node keeps what it computed: a guest engine on the receiving engine's host writes those objects
@@ -572,8 +573,10 @@ hosts or more, that engine is always on another host; on several hosts an odd nu
 * **shared**: the receiving node reads the same objects from the shared target. The reads are issued as before (from the
   home host: the storage sees the same load); the report counts the moved loads.
 
-The report adds the moved loads (all, and measured), the reads not issued and their bytes, the recompute time, the extra
-writes, the home writes kept for consistency, and the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
+The report adds the measured moved loads and, for exactly those, the reads not issued and their bytes, the recompute
+time (from the formula; longer waits on earlier operations are shown apart), the receiving nodes' writes and the home
+writes kept for consistency. The totals and figures of the report hold the real traffic: the receiving nodes' writes
+are in them, the home writes kept for consistency are not. It also gives the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
 the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
 source are in the report.
 

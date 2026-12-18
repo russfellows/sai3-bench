@@ -21,6 +21,8 @@ mod folder;
 #[cfg(test)]
 mod gpu_tests;
 pub mod moved;
+#[cfg(test)]
+mod moved_tests;
 pub mod multi;
 pub mod prefill;
 pub mod real_driver;
@@ -40,7 +42,7 @@ pub struct OpRecord {
     /// `idx` of the trace row
     pub idx: u64,
     pub kind: OpKind,
-    /// Load number of the trace (0: none)
+    /// Load number of the trace (0: none). For a write of a moved request (`of_moved`), the load of that request.
     pub load: u32,
     /// The recorded time it belongs to, ns since the starting point: its own start, and for a read of a load the start
     /// of that load
@@ -91,6 +93,10 @@ pub struct LoadRecord {
     /// Bytes its reads would read
     #[serde(default)]
     pub bytes: u64,
+    /// A moved load on per-node storage: the time the engine stalls to recompute it (bytes / bytes per token / tokens
+    /// per second); 0 otherwise
+    #[serde(default)]
+    pub recompute_ns: i64,
 }
 
 impl LoadRecord {

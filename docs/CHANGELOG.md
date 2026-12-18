@@ -62,7 +62,7 @@ All notable changes to sai3-bench are documented in this file.
 - **Returns on another node** in engine replay (`--moved-share`, `--moved-seed`, `--moved-storage per-node|shared`,
   `--recompute-tokens-per-sec`, `--kv-bytes-per-token`, `--recompute-source`; the same as stage settings). A stated
   share of the loads lands on another node, chosen by seed, engine and load only. On per-node storage the load is
-  recomputed (no reads, the clock waits the recompute time) and the receiving node writes what the request wrote into
+  recomputed (no reads; the whole engine stalls for the recompute time) and the receiving node writes what the request wrote into
   `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
   GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a

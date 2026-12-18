@@ -391,13 +391,15 @@ pub struct MovedReport {
     pub recompute_tokens_per_sec: Option<f64>,
     pub recompute_source: Option<String>,
     pub kv_bytes_per_token: Option<u64>,
-    /// Loads that moved, of those that began, and of those measured
+    /// Measured loads that moved; every count below covers these loads
     pub loads: u64,
-    pub loads_measured: u64,
     /// Per-node storage: the reads the home node did not do, their bytes, and the time recomputed instead
     pub reads_not_issued: u64,
     pub bytes_not_read: u64,
+    /// The time the engines stalled to recompute them (bytes / bytes per token / tokens per second)
     pub recompute_ns: i64,
+    /// How much longer those loads took than their recompute: waits for earlier operations on their objects
+    pub recompute_wait_ns: i64,
     /// Per-node storage: what the receiving nodes wrote of the moved requests (never read again)
     pub extra_writes: u64,
     pub extra_write_bytes: u64,
@@ -449,24 +451,57 @@ pub fn build_report(
     skipped_rows: u64,
     ending: Ending,
 ) -> Report {
-    // Guests (the receiving nodes of moved requests) come last; they are not engines of their own.
+    // Guests (the receiving nodes of moved requests) come after the engines; they are not engines of their own.
     let split = runs.partition_point(|r| r.guest_of.is_none());
-    assert!(
-        runs[split..].iter().all(|r| r.guest_of.is_some()),
-        "the guests must come after the engines"
-    );
-    let (runs, guests) = runs.split_at(split);
-    let mut engines: Vec<EngineReport> = runs
+    if runs[split..].iter().any(|r| r.guest_of.is_none()) {
+        return Report {
+            error: Some(
+                "the report needs the guests (receiving nodes) after the engines".to_string(),
+            ),
+            ..Report::default()
+        };
+    }
+    let (homes, guests) = runs.split_at(split);
+    let per_node = settings
+        .moved
+        .as_ref()
+        .is_some_and(|m| m.storage == super::moved::MovedStorage::PerNode);
+    // The real traffic: on per-node storage, the home writes of moved requests are kept only for consistency (a real
+    // home node would not have them); the receiving nodes' writes are real. A guest is measured in its home's window.
+    let real: std::borrow::Cow<[EngineRun]> = if per_node {
+        let mut all: Vec<EngineRun> = homes
+            .iter()
+            .map(|r| EngineRun {
+                ops: r.ops.iter().filter(|o| !o.of_moved).cloned().collect(),
+                ..r.clone()
+            })
+            .collect();
+        all.extend(guests.iter().map(|g| {
+            let home = homes.iter().find(|h| Some(h.engine) == g.guest_of);
+            EngineRun {
+                stretch_begin_ns: home.and_then(|h| h.stretch_begin_ns),
+                stretch_end_ns: home.and_then(|h| h.stretch_end_ns),
+                stopped_at_ns: home.and_then(|h| h.stopped_at_ns).or(g.stopped_at_ns),
+                ..g.clone()
+            }
+        }));
+        std::borrow::Cow::Owned(all)
+    } else {
+        std::borrow::Cow::Borrowed(homes)
+    };
+    let real_homes = &real[..homes.len()];
+    let mut engines: Vec<EngineReport> = real_homes
         .iter()
         .map(|r| engine_report(std::slice::from_ref(r), settings, Some(r)))
         .collect();
     engines.sort_by_key(|e| e.engine);
-    let overall = engine_report(runs, settings, None);
+    let overall = engine_report(&real, settings, None);
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
     let failures = runs.iter().flat_map(|r| &r.ops);
     let client_limited = client_limited(&engines, &overall);
     let keeps_up = ending.cannot_keep_up.is_none();
+    let measured = engines_measured(homes, settings);
     Report {
         complete: ending.error.is_none() && keeps_up,
         error: ending
@@ -474,7 +509,7 @@ pub fn build_report(
             .or(ending.cannot_keep_up.map(|e| e.to_string())),
         stretch: settings
             .stretch
-            .map(|s| stretch_report(runs, &s, !keeps_up)),
+            .map(|s| stretch_report(homes, &s, !keeps_up)),
         direct_io: ending.direct_io,
         client_limited,
         worst: worst(&engines),
@@ -490,9 +525,8 @@ pub fn build_report(
         moved: settings
             .moved
             .as_ref()
-            .map(|m| moved_report(m, runs, guests, &engines_measured(runs, settings))),
-        gpus: (settings.parts_per_object > 1)
-            .then(|| gpu_report(settings, runs, &engines_measured(runs, settings))),
+            .map(|m| moved_report(m, homes, guests, &measured)),
+        gpus: (settings.parts_per_object > 1).then(|| gpu_report(settings, homes, &measured)),
     }
 }
 
@@ -618,20 +652,40 @@ fn moved_report(
 ) -> MovedReport {
     use super::moved::MovedStorage;
     let per_node = m.storage == MovedStorage::PerNode;
+    // Everything below covers the same loads: the moved loads that were measured.
     let moved: Vec<&LoadRecord> = runs
         .iter()
         .flat_map(|r| &r.loads)
-        .filter(|l| l.moved)
+        .filter(|l| l.moved && measured.contains(&(l.engine, l.number)))
         .collect();
-    let extra = guests
+    let of_measured = |engine: u32, load: u32| measured.contains(&(engine, load));
+    let ok_write = |o: &&OpRecord| o.kind == OpKind::Write && o.error.is_none();
+    // The receiving nodes' writes of the measured moved requests, and the same writes kept at home
+    let extra: Vec<&OpRecord> = guests
         .iter()
-        .flat_map(|g| &g.ops)
-        .filter(|o| o.kind == OpKind::Write && o.error.is_none());
-    let kept = runs
+        .flat_map(|g| {
+            g.ops
+                .iter()
+                .filter(move |o| g.guest_of.is_some_and(|h| of_measured(h, o.load)))
+        })
+        .filter(ok_write)
+        .collect();
+    let kept: Vec<&OpRecord> = runs
         .iter()
-        .flat_map(|r| &r.ops)
-        .filter(|o| o.of_moved && o.kind == OpKind::Write && o.error.is_none());
-    // GPU time saved: recompute avoided less load time, over the recompute time of the measured loads.
+        .flat_map(|r| {
+            r.ops
+                .iter()
+                .filter(|o| o.of_moved && of_measured(r.engine, o.load))
+        })
+        .filter(ok_write)
+        .collect();
+    let recompute_ns: i64 = if per_node {
+        moved.iter().map(|l| l.recompute_ns).sum()
+    } else {
+        0
+    };
+    // GPU time saved over the measured loads: the recompute time avoided, less the load time; a load recomputed on
+    // another node stalls its engine for its recompute time and saves nothing.
     let saved = |with_moved: bool| -> Option<f64> {
         let ns_per_byte = m.ns_per_byte()?;
         let (mut avoided, mut all) = (0.0, 0.0);
@@ -642,7 +696,7 @@ fn moved_report(
             }
             let recompute = l.bytes as f64 * ns_per_byte;
             let cost = if l.moved && per_node {
-                recompute
+                l.recompute_ns as f64
             } else {
                 (end - l.start_ns) as f64
             };
@@ -659,10 +713,6 @@ fn moved_report(
         recompute_source: m.recompute_source.clone(),
         kv_bytes_per_token: m.kv_bytes_per_token,
         loads: moved.len() as u64,
-        loads_measured: moved
-            .iter()
-            .filter(|l| measured.contains(&(l.engine, l.number)))
-            .count() as u64,
         reads_not_issued: if per_node {
             moved.iter().map(|l| u64::from(l.reads)).sum()
         } else {
@@ -673,23 +723,20 @@ fn moved_report(
         } else {
             0
         },
-        recompute_ns: if per_node {
+        recompute_ns,
+        recompute_wait_ns: if per_node {
             moved
                 .iter()
-                .filter_map(|l| l.end_ns.map(|e| e - l.start_ns))
+                .filter_map(|l| l.end_ns.map(|e| (e - l.start_ns - l.recompute_ns).max(0)))
                 .sum()
         } else {
             0
         },
-        extra_writes: extra.clone().count() as u64,
-        extra_write_bytes: extra.map(|o| o.bytes).sum(),
-        home_writes_kept: if per_node {
-            kept.clone().count() as u64
-        } else {
-            0
-        },
+        extra_writes: extra.len() as u64,
+        extra_write_bytes: extra.iter().map(|o| o.bytes).sum(),
+        home_writes_kept: if per_node { kept.len() as u64 } else { 0 },
         home_write_bytes_kept: if per_node {
-            kept.map(|o| o.bytes).sum()
+            kept.iter().map(|o| o.bytes).sum()
         } else {
             0
         },
@@ -1373,26 +1420,26 @@ pub fn render_text(report: &Report) -> String {
         };
         let _ = writeln!(
             out,
-            "Returns on another node: {:.1} % of the loads (seed {}), {:?} storage: {} loads moved ({} measured)",
+            "Returns on another node: {:.1} % of the loads (seed {}), {:?} storage: {} measured loads moved",
             m.share * 100.0,
             m.seed,
             m.storage,
-            m.loads,
-            m.loads_measured
+            m.loads
         );
         if m.storage == super::moved::MovedStorage::PerNode {
             let _ = writeln!(
                 out,
-                "  recomputed instead of read: {} reads, {} bytes, {:.3} s; the receiving nodes wrote {} objects, {} bytes (extra)",
+                "  recomputed instead of read: {} reads, {} bytes, {:.3} s of stalled engines (and {:.3} s of waits on earlier operations); the receiving nodes wrote {} objects, {} bytes (extra, real traffic, in the totals)",
                 m.reads_not_issued,
                 m.bytes_not_read,
                 m.recompute_ns as f64 / 1e9,
+                m.recompute_wait_ns as f64 / 1e9,
                 m.extra_writes,
                 m.extra_write_bytes
             );
             let _ = writeln!(
                 out,
-                "  kept for consistency, NOT real traffic: the home engines also wrote those {} objects, {} bytes, so that their later loads find them (a real home node would not have them and would partly recompute: this replay understates the cost of moved sessions)",
+                "  kept for consistency, NOT real traffic and not in the totals: the home engines also wrote those {} objects, {} bytes, so that their later loads find them (a real home node would not have them and would partly recompute: this replay understates the cost of moved sessions)",
                 m.home_writes_kept,
                 m.home_write_bytes_kept
             );
@@ -1751,6 +1798,7 @@ mod tests {
             end_ns: end,
             bytes: 0,
             moved: false,
+            recompute_ns: 0,
         };
         let run = EngineRun {
             engine: 1,
@@ -1813,6 +1861,7 @@ mod tests {
                 end_ns: t.3,
                 bytes: 0,
                 moved: false,
+                recompute_ns: 0,
             }],
             planned_ops: 1, // more to come: the window ends at its set end
             end_ns: t.3.unwrap_or(0),

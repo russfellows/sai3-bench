@@ -317,7 +317,12 @@ fn run_virtual_until(
                     gpu: row.gpu,
                     idx: row.idx,
                     kind: row.kind,
-                    load: row.load,
+                    // A write of a moved request: the load of that request
+                    load: if plan.is_of_moved(s.op) {
+                        plan.request_load(s.op).unwrap_or(0)
+                    } else {
+                        row.load
+                    },
                     recorded_ns: plan.belongs_to(s.op),
                     due_ns: s.due,
                     ready_ns: s.ready.max(0),
@@ -340,9 +345,15 @@ fn run_virtual_until(
     run.stretch_begin_ns = core.stretch_begin().filter(|t| *t <= now);
     run.stretch_end_ns = core.stretch_end().filter(|t| *t <= now);
     run.stopped_at_ns = (!run.finished).then_some(now);
-    for (k, l) in plan.loads().iter().enumerate() {
+    // A guest's loads are its home engine's; it has none of its own.
+    let guest = plan
+        .cfg
+        .moved
+        .is_some_and(|m| m.role == super::core::MovedRole::Guest);
+    for (k, l) in plan.loads().iter().enumerate().filter(|_| !guest) {
         if let Some(start) = core.load_start(k as u32) {
             run.loads.push(LoadRecord {
+                recompute_ns: l.recompute_ns,
                 engine,
                 number: l.number,
                 moved: l.moved,
