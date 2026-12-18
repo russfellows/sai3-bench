@@ -1,0 +1,10 @@
+# Settings for `sai3-bench replay --config` (docs/USAGE.md, section 10).
+# The settings may be written under `replay:` as here, or at the top level (not both).
+# Every setting is optional; the values below are the defaults.
+replay:
+  lag_threshold: 5s           # Switch to best-effort when lag exceeds this
+  recovery_threshold: 1s      # Switch back to normal when lag drops below this
+  max_flaps_per_minute: 3     # More mode switches than this in a minute: stay in best-effort
+  drain_timeout: 10s          # On an early end: time for running ops to finish
+  max_concurrent: 1000        # Operations whose I/O may be in progress at once
+  max_pending: 10000          # How far the reader may run ahead (memory bound)

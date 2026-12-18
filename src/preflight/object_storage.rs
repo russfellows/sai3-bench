@@ -14,7 +14,7 @@ use anyhow::Result;
 use bytes;
 use futures::StreamExt;
 use rand::Rng;
-use s3dlio::object_store::store_for_uri;
+use crate::workload::create_store_for_uri_unlogged;
 
 /// Known content written during the write probe. After PUTting this, we GET it
 /// back and compare byte-for-byte to confirm read-after-write consistency.
@@ -69,7 +69,7 @@ pub async fn validate_object_storage(
         );
 
         // Build an ObjectStore for the representative endpoint
-        let store = match store_for_uri(representative) {
+        let store = match create_store_for_uri_unlogged(representative) {
             Ok(s) => s,
             Err(e) => {
                 results.push(ValidationResult::error(
@@ -168,7 +168,7 @@ async fn write_probe(endpoint: &str, endpoint_count: usize) -> Vec<ValidationRes
     );
 
     // ── Step 1: PUT ────────────────────────────────────────────────────────────
-    let store = match store_for_uri(&probe_uri) {
+    let store = match create_store_for_uri_unlogged(&probe_uri) {
         Ok(s) => s,
         Err(e) => {
             results.push(ValidationResult::warning(

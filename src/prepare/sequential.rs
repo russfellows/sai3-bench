@@ -350,7 +350,7 @@ pub(crate) async fn prepare_sequential(
                 let pb_monitor = pb.clone();
                 let ops_monitor = live_ops.clone();
                 let bytes_monitor = live_bytes.clone();
-                let monitor_handle = tokio::spawn(async move {
+                let monitor_handle = crate::job_gate::spawn(async move {
                     let mut last_ops = 0u64;
                     let mut last_bytes = 0u64;
                     let mut last_time = Instant::now();
@@ -466,7 +466,7 @@ pub(crate) async fn prepare_sequential(
                     let err_tracker = error_tracker.clone();
                     let uri_clone = uri.clone();
 
-                    futs.push(tokio::spawn(async move {
+                    futs.push(crate::job_gate::spawn(async move {
                         let _permit = sem2.acquire_owned().await.unwrap();
 
                         // Generate data using s3dlio's controlled data generation

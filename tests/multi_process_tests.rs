@@ -30,13 +30,14 @@ fn test_process_scaling_deserialize_auto() {
     let config: HashMap<String, ProcessScaling> = serde_yaml::from_str(yaml).unwrap();
     let scaling = config.get("processes").unwrap();
 
-    // Should detect physical cores (at least 1, typically 2-64)
+    // "auto" is the number of physical cores, and at least 1; there is no upper limit
+    // (machines with several hundred cores exist)
     let cores = scaling.resolve();
     assert!(cores >= 1, "Auto scaling should detect at least 1 core");
-    assert!(
-        cores <= 256,
-        "Auto scaling should be reasonable (got {})",
-        cores
+    assert_eq!(
+        cores,
+        num_cpus::get_physical().max(1),
+        "Auto scaling should be the number of physical cores"
     );
 }
 

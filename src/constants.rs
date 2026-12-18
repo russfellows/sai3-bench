@@ -277,6 +277,27 @@ pub const DEFAULT_AGENT_HEARTBEAT_SECS: u64 = 1;
 /// If exceeded, agent returns to IDLE state and is ready for new connections
 pub const AGENT_READY_TIMEOUT_SECS: u64 = 60;
 
+/// How often a stopping job looks whether its last operations and tasks have ended
+pub const JOB_STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// How often a job that has not stopped yet says what it is waiting for
+pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The result of a finished job is reported without waiting longer than this for operations it has given up (timeouts)
+pub const JOB_RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Sizes of objects are asked for in pieces of this many times the number of requests at once; a stop waits for one piece
+pub const PRE_STAT_ROUNDS: usize = 10;
+
+/// A new job waits this long for the last operations of a validation before it is turned away
+pub const VALIDATION_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Entries of a listing that are fetched ahead of their reader
+pub const LISTING_READ_AHEAD: usize = 1000;
+
+/// A custom command that was told to stop is killed after this time
+pub const CUSTOM_COMMAND_KILL_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Controller connection timeout (seconds)
 /// Controller waits this long for gRPC connection to agent
 pub const CONTROLLER_CONNECTION_TIMEOUT_SECS: u64 = 5;
@@ -308,6 +329,34 @@ pub const CONTROLLER_NO_STATS_PING_THRESHOLD_SECS: u64 = 10;
 /// Controller agent hang timeout (seconds)
 /// If no stats received for this long (after PING retries), mark agent as failed
 pub const CONTROLLER_AGENT_HANG_TIMEOUT_SECS: u64 = 60;
+
+/// Controller: longest an accepted, running agent may stay silent (seconds).
+/// A running agent reports about every second, also while it waits at a barrier. Silence this
+/// long means the agent is gone or stuck, and the run is stopped with an error naming the agent.
+/// The limit is on SILENCE, not on the length of a stage: a stage of any length is fine while
+/// the agent keeps reporting. Generous because a very large prepare can block an agent's
+/// reports for minutes (seen: 379 s).
+pub const CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS: u64 = 600;
+
+/// Controller startup wait for all agents to answer READY or ERROR: base (seconds).
+/// The wait is `max(base + per_agent * agents, agent_ready_timeout + margin)`, so the
+/// per-agent `distributed.agent_ready_timeout` (which names the slow agent) is what ends it.
+pub const CONTROLLER_STARTUP_BASE_SECS: u64 = 30;
+
+/// Controller startup wait: extra seconds for each agent (see `CONTROLLER_STARTUP_BASE_SECS`).
+pub const CONTROLLER_STARTUP_PER_AGENT_SECS: u64 = 5;
+
+/// Controller startup wait: seconds added to `agent_ready_timeout` (see `CONTROLLER_STARTUP_BASE_SECS`).
+pub const CONTROLLER_STARTUP_MARGIN_SECS: u64 = 10;
+
+/// Agent: HTTP/2 keepalive PING interval on the controller's connection (seconds).
+/// Lets a running agent notice a controller that vanished without closing the connection
+/// (network partition, powered off) instead of waiting for it for ever. Pings are only sent
+/// while a job's stream is open; an idle agent is not pinged.
+pub const AGENT_GRPC_KEEPALIVE_INTERVAL_SECS: u64 = 30;
+
+/// Agent: how long to wait for the answer to such a PING before the connection is dropped (seconds).
+pub const AGENT_GRPC_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
 
 /// Timeout monitor check interval (seconds)
 /// How often to check for timeouts in agent control reader
@@ -367,7 +416,8 @@ pub const DEFAULT_IO_RATE_OPS_SEC: Option<f64> = None;
 // =============================================================================
 
 /// Lag threshold before switching to best-effort mode
-/// When lag exceeds this, timing is abandoned and ops are issued as fast as possible
+/// When the lag exceeds this the replay reports best-effort mode (a status: operations never
+/// start before their scheduled time in any mode)
 /// User can override via config: replay.lag_threshold
 pub const DEFAULT_REPLAY_LAG_THRESHOLD: Duration = Duration::from_secs(5);
 
@@ -376,19 +426,49 @@ pub const DEFAULT_REPLAY_LAG_THRESHOLD: Duration = Duration::from_secs(5);
 /// User can override via config: replay.recovery_threshold
 pub const DEFAULT_REPLAY_RECOVERY_THRESHOLD: Duration = Duration::from_secs(1);
 
-/// Maximum mode transitions per minute before graceful exit
-/// Prevents oscillation between normal and best-effort modes
+/// Maximum mode transitions per minute before the replay stays in best-effort mode
+/// Prevents oscillation between normal and best-effort modes; the replay then finishes the log
 /// User can override via config: replay.max_flaps_per_minute
 pub const DEFAULT_REPLAY_MAX_FLAPS_PER_MINUTE: u32 = 3;
 
-/// Timeout for draining in-flight operations on flap-exit
-/// After flap limit hit, wait this long for pending ops to complete
+/// How long operations already running get to finish when the replay ends early
+/// (an error without --continue-on-error, an unreadable row, a crashed task)
 /// User can override via config: replay.drain_timeout
 pub const DEFAULT_REPLAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent operations for replay
 /// User can override via config: replay.max_concurrent
 pub const DEFAULT_REPLAY_MAX_CONCURRENT: usize = 1000;
+
+/// How many of the most recent operations decide the replay mode. The mode follows the
+/// smallest lag among the last this many operations that started: the replay counts as behind
+/// the recording only when even the best-placed recent operation was late. Operations run in
+/// parallel, so punctual and late ones alternate (for example when one waits for a slow
+/// object); a single late one must not switch the mode.
+pub const DEFAULT_REPLAY_LAG_WINDOW: usize = 16;
+
+/// How many operations the replay reader may have submitted that have not finished.
+/// This bounds the memory of a replay: operations that wait for their scheduled time, for
+/// the operations they follow or for a free place are counted, so the reader runs at most
+/// this far ahead of the replay clock. It does not limit concurrency (`max_concurrent`
+/// counts only operations whose I/O is in progress) and is raised to `max_concurrent` if it
+/// is smaller. User can override via config: replay.max_pending
+pub const DEFAULT_REPLAY_MAX_PENDING: usize = 10_000;
+
+/// Replay generates the data of a write this long before the write is scheduled, so that the
+/// time it takes is not part of the write
+pub const REPLAY_DATA_LEAD: Duration = Duration::from_secs(1);
+
+/// Writes up to this size take their data from a buffer that each thread keeps (the block of the data pool)
+pub const REPLAY_SMALL_WRITE_BYTES: u64 = 1024 * 1024;
+
+/// Memory for write data that is generated ahead of time (MiB). A write that does not fit
+/// generates its data when it is its turn, and that time counts as lag.
+pub const REPLAY_DATA_AHEAD_MIB: usize = 1024;
+
+/// Whether replay keeps the order of dependent operations on one object by default.
+/// `--no-object-order` turns it off, `--object-order` turns it on explicitly.
+pub const DEFAULT_REPLAY_OBJECT_ORDER: bool = true;
 
 // =============================================================================
 // Engine Replay Defaults

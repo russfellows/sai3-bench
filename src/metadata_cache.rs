@@ -1461,7 +1461,7 @@ impl EndpointCache {
         let cache_location = self.cache_location.clone();
         timeout(
             Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || Self::verify_database_files_sync(&cache_location)),
+            crate::job_gate::spawn_blocking(move || Self::verify_database_files_sync(&cache_location)),
         )
         .await
         .context(
@@ -1547,7 +1547,7 @@ impl EndpointCache {
 
         let archive_bytes = timeout(
             Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || {
+            crate::job_gate::spawn_blocking(move || {
                 Self::create_checkpoint_archive_sync(&cache_location)
             }),
         )
@@ -1592,7 +1592,7 @@ impl EndpointCache {
 
             timeout(
                 Duration::from_secs(timeout_secs),
-                tokio::task::spawn_blocking(move || {
+                crate::job_gate::spawn_blocking(move || {
                     // Ensure directory exists
                     std::fs::create_dir_all(&base_path_clone)?;
                     std::fs::write(&checkpoint_path_clone, &archive_bytes_clone)?;
@@ -1639,7 +1639,7 @@ impl EndpointCache {
 
             timeout(
                 Duration::from_secs(timeout_secs),
-                tokio::task::spawn_blocking(move || {
+                crate::job_gate::spawn_blocking(move || {
                     // Ensure directory exists
                     std::fs::create_dir_all(&base_path_clone)?;
                     std::fs::write(&checkpoint_path_clone, &archive_bytes)?;
@@ -1847,7 +1847,7 @@ impl EndpointCache {
 
         if interval_secs == 0 {
             // Return no-op task if disabled
-            return tokio::spawn(async {});
+            return crate::job_gate::spawn(async {});
         }
 
         // Clone necessary data for the background task
@@ -1855,7 +1855,7 @@ impl EndpointCache {
         let endpoint_uri = self.endpoint_uri.clone();
         let endpoint_index = self.endpoint_index;
 
-        tokio::spawn(async move {
+        crate::job_gate::spawn(async move {
             info!(
                 "🔄 Starting periodic checkpointing every {} seconds (endpoint {})",
                 interval_secs, endpoint_index
@@ -1962,7 +1962,7 @@ impl EndpointCache {
         let cache_location_clone = cache_location.to_path_buf();
         let archive_bytes = timeout(
             Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || {
+            crate::job_gate::spawn_blocking(move || {
                 EndpointCache::create_checkpoint_archive_sync(&cache_location_clone)
             }),
         )
@@ -1986,7 +1986,7 @@ impl EndpointCache {
             let archive_bytes_clone = archive_bytes.clone();
             timeout(
                 Duration::from_secs(10),
-                tokio::task::spawn_blocking(move || {
+                crate::job_gate::spawn_blocking(move || {
                     std::fs::write(&checkpoint_path_clone, &archive_bytes_clone)
                 }),
             )
@@ -2008,7 +2008,7 @@ impl EndpointCache {
             let checkpoint_path_clone = checkpoint_path.clone();
             timeout(
                 Duration::from_secs(10),
-                tokio::task::spawn_blocking(move || {
+                crate::job_gate::spawn_blocking(move || {
                     std::fs::write(&checkpoint_path_clone, &archive_bytes)
                 }),
             )

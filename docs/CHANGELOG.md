@@ -9,6 +9,31 @@ All notable changes to sai3-bench are documented in this file.
 
 ## [Unreleased]
 
+### Behaviour changes: read these before upgrading
+
+- **`replay --continue-on-error` exits non-zero if any operation failed.** It used to exit 0. The summary is still
+  printed first. Rows that replay does not support are skipped and reported as before, and do not change the exit
+  status. Scripts that rely on 0 will notice. (#109)
+- **`replay` exits non-zero if it ends before the end of the log**, and says how many operations were not attempted. (#109)
+- **`max_concurrent` now limits only operations in progress.** It used to count also operations that were still waiting
+  for their time. How far replay reads ahead has its own setting, `max_pending` (default 10000). (#97)
+- **`replay` keeps dependent operations in order by default.** `--no-object-order` turns this off. (#108)
+- **Best-effort mode no longer changes when operations start.** It is a status in the report. An operation never starts
+  before its recorded time, and a late one starts at once, in every mode. (#109)
+- **Unknown keys in the file of `replay --config` are an error.** They used to be ignored. (#110)
+- **`sort` names its output `NAME.sorted.tsv.zst`** also when the input is not compressed. It was `NAME.sorted.zst`, which
+  no command could read. `sort --in-place` keeps an uncompressed `.tsv` uncompressed, and refuses files that are not TSV. (#91)
+- **The figures the controller prints at the end are now those of the last stage's results file** (operations, rates,
+  latencies and time). They were the stage's operations divided by the largest elapsed time any agent reported for the
+  whole job, which includes earlier stages and the padding an agent adds after a short job: a 2 s stage showed
+  51,877 ops/s over 3.22 s while its results file correctly had 83,431 ops/s over 2.00 s, and after two long stages
+  the rate was less than half the real one. In jobs of more than 3 s the latencies were shown as 0. The screen
+  says which stage the figures are of and shows "Stage elapsed"; the other stages are in their own results files.
+  The live rates are over the time of the current stage too. `duration_secs` in `metadata.json` is now the wall-clock
+  time of the run (it was the same padded number). Numbers you saved from the old screen output were too low. (also
+  in v0.9.0)
+- **Distributed runs with stages start at once.** `--start-delay` has no effect on them. (#102)
+
 ### Added
 
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
@@ -34,13 +59,16 @@ All notable changes to sai3-bench are documented in this file.
   "Engine replay" in docs/USAGE.md.
 - **`replay --object-order`**: a read waits for the last earlier write or delete of the same object, a
   write or delete waits for all earlier operations on it (reads overlap, a failed operation counts as
-  finished). Off by default, so replay without it is unchanged.
+  finished). On by default (see the behaviour changes above); `--no-object-order` turns it off. Engine replay keeps the
+  order itself and refuses both options.
 - **`replay-prefill`**: creates the objects that exist when each engine starts, from a "present list",
   with a space check, a refusal of folders that are not empty and a guarded `--clear`. Engine replay
   checks (with metadata only) that those objects exist, with their sizes, before it starts.
 
 ### Changed
 
+- **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
+  versions. The AWS SDK and smithy crates stay at the versions in s3dlio v0.10.2's own `Cargo.lock`.
 - **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2.**
 - Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
   thread per waiting operation. With more than 512 waiting operations the old code could not even
@@ -50,9 +78,147 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Fixed
 
+- **Replay starts operations on time when many are waiting (#97).** Each waiting operation slept on a
+  thread of the blocking pool, so with more than about 512 of them the others started late, by seconds. All
+  now wait on one shared timer thread; typical lateness is a few tens of microseconds.
+
+- **Replay keeps dependent operations in order (#108).** A read could run before the write it
+  needs had finished, as soon as the replay fell behind or switched to best-effort mode, and
+  fail with "not found" although it had succeeded when it was recorded. Now an operation waits
+  for an earlier operation on the same object only if the log shows that the earlier one had
+  ended when the later one started (recorded end = start + duration; no duration counts as
+  ended) and at least one of the two writes or deletes. Reads never wait for reads, operations
+  that overlapped in the recording stay concurrent, and a failed operation counts as finished.
+  The object is the destination URI after `--target` or `--remap`. It holds in best-effort mode
+  too. This is the default; `--no-object-order` turns it off (`--object-order`, added earlier on
+  this branch and not in a release, is still accepted).
+- **`sort` and the worker op-log merge copy rows as text (#91).** The 13 columns were already kept
+  for a TSV input, but `HEAD` still became `STAT` and a row with an operation the reader does not
+  model (`GET_RANGE`, `DELETE_PREFIX`, ...) made the sort fail. Rows of a 13-column TSV are now
+  copied as text whatever their operation; only `idx` is renumbered (to the position in the
+  output, documented). The `sort` check used by `replay --dry-run` accepts such rows too. Any other
+  input (JSONL, CSV, another header, extra columns) still gives a reduced copy, now reported
+  plainly by `sort` ("REDUCED COPY: ...") and in the guide. Library: `sort_oplog_file` returns an
+  `OplogCopyReport`, `merge_worker_oplogs_report` is added, and `OplogRecord` holds the 13 columns
+  as text.
+- **`replay --config` takes the settings as the guide shows them, and rejects what it does not
+  know (#110).** The guide wrote the settings under `replay:`, but the program read them at the top
+  level and dropped everything else without a message, so a file written as documented was
+  accepted ("valid" with `--dry-run`) and every setting kept its default. Both forms are accepted
+  now; both in one file is an error. A key that is not a setting (a misspelling, for example) is an
+  error that names the key and lists the valid ones, in a real run and with `--dry-run`. The guide's
+  default for `max_concurrent` (16) is corrected to 1000, the `--config` help no longer points to a
+  document that does not exist, and the sample `tests/configs/replay_backpressure.yaml` that the
+  guide names is added. A test parses every settings example in the guide.
+- **Replay no longer stops silently after repeated mode switches, and an early end is an error
+  (#109).** After more than `max_flaps_per_minute` switches in a minute the replay used to stop,
+  skip the rest of the log and exit 0, so a script could not tell it from a complete replay (and
+  the guide said it "permanently stays in best-effort mode"). It now stays in best-effort mode,
+  finishes the log, and says so once. The mode is a status (in the log and the summary): in
+  every mode an operation never starts before its scheduled time and a late one starts at once,
+  so quiet gaps in the log are kept and a replay that is behind catches up as fast as the target
+  allows. The mode follows the smallest lag among the last 16 operations that started
+  (`DEFAULT_REPLAY_LAG_WINDOW`), so that one late operation among punctual ones (they run in
+  parallel) does not switch it. A replay that ends early for
+  any other reason (an error without `--continue-on-error`, an unreadable row, a crashed task)
+  exits non-zero, prints the summary and says how many operations were not attempted (the rest
+  of the log is counted). `drain_timeout` now means how long operations that are already
+  running get to finish when the replay ends early; operations that have not started are not
+  started. With `--continue-on-error`, failed operations make the command exit non-zero after
+  the summary; skipped unsupported rows still exit 0 and are reported. The statistics field
+  `flap_exit` is now `best_effort_pinned`, and `BackpressureController::update` no longer
+  returns a value.
+- **Replay measures lag when an operation starts, and reports it (#97).** The lag was measured when
+  a row was read, which is ahead of the clock, so a target that was too slow showed no lag at all
+  (200 one-second writes recorded over 2 s took 8.9 s and reported nothing). Each operation now
+  measures its lag when its I/O starts (actual minus scheduled start, including the wait for a
+  free place and for the operations it follows) and feeds it to the backpressure controller and
+  to the peak lag. The summary always prints the lag statistics (operations started, mean and
+  peak lag, mode transitions, time in best-effort mode) and the replay time next to the time the
+  log spans, with the ratio, as the guide shows.
+- **`max_concurrent` limits operations in progress.** Operations that only wait for their
+  scheduled time (or for an operation they follow) no longer use up a place; before, one far-off
+  operation could hold up the reader. How far the reader runs ahead is a separate memory bound,
+  `max_pending` (default 10000, `DEFAULT_REPLAY_MAX_PENDING`).
+- **`--remap` with `round_robin` uses every target (#100).** Every operation had a new remap engine, so all went to the first
+  target. One engine now serves the whole replay, in the order of the log. Regex rules are compiled once, and an invalid one
+  is an error before the first operation.
+- **The time to generate write data no longer passes for slow storage.** Replay generated the data of a write after it had
+  measured its lag, so a large write looked slow by that time. The data is now generated up to a second before the write is
+  scheduled, in up to 1 GiB of memory. A write that does not fit generates its data when it is its turn, and that time
+  shows as lag.
 - The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
   earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
   an error.
+
+### Distributed runs
+
+- **#102: a run with stages and without `barrier_sync` no longer stalls after the first stage.** When
+  neither `distributed.barrier_sync.enabled` nor a stage `barrier:` block is set, stages are not
+  synchronised between agents (as documented): the controller releases each agent from each stage at once.
+  The output of `sai3bench-ctl convert` runs as written. An agent that refuses its job (invalid stages,
+  config, path prefix, op-log path) now tells the controller why, and the controller prints that reason
+  immediately instead of "no response" after the startup timeout. A barrier report that arrives while
+  other agents are still starting is no longer lost.
+- **#106: a job with a single stage completes.** The agent's stats writer no longer waits to observe a
+  particular agent state; it starts when the job is accepted and always sends the final report. READY is now
+  sent when the config is accepted, not when the first stage ends, so a long first stage no longer runs into
+  the controller's startup timeout. A job whose last stage is not an execute stage (prepare only, cleanup only)
+  is reported as completed.
+- **#107: a second job right after the first is accepted.** A finished or failed job no longer keeps the
+  agent from accepting the next START for the few seconds it takes to flush its last messages.
+- **Barriers are released as soon as every agent reports them.** The controller no longer waits out a
+  10 s "start countdown" before its first barrier release when the job uses stages (the countdown only
+  matters for the legacy format); a 2 s job takes about 10 s less than before. `--start-delay` has no effect on
+  stage runs.
+- **A stopped job really stops, and the agent is busy until it has.** After an abort (the ABORT command, the abort call,
+  RESET, GOODBYE, or a lost connection) the agent used to say it was free within 5 s at most, but the job kept loading
+  the storage until its stage ended: a job started soon after an aborted one was measured on top of the old load,
+  and its results looked valid. **Results of runs that were started within the stage time of an aborted run on the
+  same agents, without restarting the agents, are suspect.** Now no operation starts after the stop, those under way
+  finish, and only when the last one and every task of the job have ended does the agent accept the next job. Until
+  then it refuses with "an earlier job is still stopping" and says how many operations it waits for. There is no
+  time limit: an operation that never returns keeps the agent busy, and restarting the agent is then the right
+  answer. This holds for every kind of stage. A custom command is told to stop together with everything it started
+  (SIGTERM to its process group, SIGKILL after 5 s). The same wait follows a job that failed, and an operation that
+  was given up after a timeout counts until it really returns. A validation whose controller has gone also has to end
+  before a job is accepted. An agent whose controller falls silent (powered off, network cut) noticed that after 40 s
+  at most, but its job ran on all the same; it stops now. (also in v0.9.0)
+- **A crash in a stage is reported.** The agent went on saying RUNNING for ever, so the run never ended. The controller now
+  gets an error that names the stage, and the agent is free again. (also in v0.9.0)
+- **An agent no longer stays "busy" for ever, and a connection can only act on its own job.** Every job the agent
+  accepts now gets a number, kept with the agent's state, and a task may change the state, set the error text or
+  send an abort only while its own job is the current one (checked under the same lock as the change). This fixes
+  four faults: (1) a controller that left while the agent was still validating its job (before READY could be
+  sent) left the agent refusing every later job until it was restarted; (2) a failed job's leftover task, waking
+  up 5 s later, marked the next job failed, and a failed job kept the agent busy for those 5 s while its
+  connection stayed open (it is released at once now); (3) GOODBYE, RESET, ABORT, a barrier release or the
+  clean-up after a closed stream, coming from a connection that does not own the running job (an old controller,
+  or one whose job was refused), stopped or reset another controller's job. The separate abort call still works
+  on whatever is running.
+- **An agent that waited past its barrier timeout accepts the release.** The wait accepted a release only if its
+  sequence was at least the agent's own retry counter, but a release carries only the barrier (stage) number, so
+  after one timeout (`agent_barrier_timeout`, 120 s by default) an agent at barrier 0 ignored the release for ever
+  and the run failed after 6 timeouts. The release is matched on the barrier alone. The controller's channel for
+  control messages now grows with the number of agents (it held 64: releasing more agents in one loop could
+  overwrite releases not yet read). An agent that fails while the others are still starting is reported as
+  "failed during startup" (it was "failed configuration validation").
+- **A lost agent is reported in plain words.** When an agent dies or the connection to it breaks, the error opened with
+  "h2 protocol error: error reading a body from connection". It now opens with "the agent stopped or the connection to
+  it was lost" and keeps the technical text after it.
+- **No endless waits.** New limits (see `docs/USAGE.md`, "Distributed runs: what is waited for"): the ping
+  (5 s), the pre-flight validation and the opening of the workload stream (`distributed.agent_ready_timeout`),
+  an agent that closes its stream without finishing, and an accepted agent that stays silent for 600 s
+  (`CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS`) are each reported by agent id and what was awaited, with a
+  non-zero exit. The startup wait is never shorter than `agent_ready_timeout`. The agent now sends HTTP/2
+  keepalive PINGs on an open job stream (30 s / 10 s) so a vanished controller is noticed. A long healthy
+  stage is never cut off: the limits are on silence or on a missing step.
+- **Controller vs the legacy "prepare barrier" wait:** with stages, the controller no longer stops reading
+  stats for up to `agent_barrier_timeout` when it sees the prepare stage end, which could fail a healthy run.
+- **"transport error" when the controller starts right after the agent.** The agent bound its listening
+  port twice (a probe, then the gRPC server after releasing it); it now binds once and hands that socket to
+  the server. The controller also tries a failed connection to an agent again (3 times, after 0.5 s, 1 s,
+  2 s) instead of failing at once.
 
 ## [0.9.0] - 2026-10-20
 

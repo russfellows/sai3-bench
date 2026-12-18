@@ -1070,6 +1070,10 @@ distributed:
 
 **Output**: Each stage produces numbered TSV file (`01_preflight_results.tsv`, `02_prepare_results.tsv`, etc.) preserving execution order in analysis tools.
 
+A job may have any number of stages, including a single one (for example only an `execute` stage on data that already exists); the controller reports it as soon as that stage is done.
+
+Jobs can follow each other on one agent without a pause: an agent that has finished (or failed) a job accepts the next one at once. A job sent to an agent that is still running another job is refused with a message saying so.
+
 For complete stage orchestration documentation including hybrid stages, custom commands, and default stage behavior, see **[CONFIG_SYNTAX.md § YAML-Driven Stage Orchestration](CONFIG_SYNTAX.md#yaml-driven-stage-orchestration)**.
 
 ## Barrier Synchronization (v0.8.25+)
@@ -1087,6 +1091,12 @@ Agent 1: Prepare (30s) → Execute starts at T=30
 Agent 2: Prepare (45s) → Execute starts at T=45
 Result: 15-second timing skew ❌
 ```
+
+Without `barrier_sync.enabled` and without a stage `barrier:` block the run does not stall: each agent
+is released from each stage by the controller as soon as it reports the stage done, and carries on with its
+next stage (that is the skew above). `sai3bench-ctl convert` writes stages without barriers, and they run
+as written; add `barrier_sync: {enabled: true}` to synchronise the agents. `--start-delay` and the 10 s
+start countdown belong to the legacy (no stages) format; stage runs start at once.
 
 **With barriers:**
 
@@ -1186,6 +1196,32 @@ distributed:
 distributed:
   grpc_keepalive_interval: 120  # Avoid spurious disconnects
 ```
+
+### Distributed runs: what is waited for
+
+Nothing in a distributed run waits for ever. Each wait ends with an error that names the agent and what
+was awaited, and `sai3bench-ctl` exits non-zero. The limits are on **silence or on a missing step, never on
+the length of the work**: a stage of any length is fine while its agent keeps reporting (about once a second).
+
+| Waiting for | Limit | Setting |
+|---|---|---|
+| Connecting to an agent | 5 s per try, 3 more tries after 0.5 s, 1 s, 2 s | constant `CONTROLLER_CONNECTION_RETRIES` |
+| Agent answers ping | 5 s | constant `CONTROLLER_PING_TIMEOUT_SECS` |
+| Agent answers pre-flight validation; accepts the job stream; sends READY | `agent_ready_timeout` (120 s) | `distributed.agent_ready_timeout` |
+| All agents READY or ERROR | the larger of 30 s + 5 s per agent and `agent_ready_timeout` + 10 s | constants `CONTROLLER_STARTUP_*` |
+| An accepted agent that stops reporting | 600 s of silence | constant `CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS` |
+| An agent that closes its stream without finishing | at once | - |
+| Dead connection (either side) | keepalive PING interval + timeout (30 s + 10 s) | `distributed.grpc_keepalive_*` (agent: `AGENT_GRPC_KEEPALIVE_*`) |
+| Agent at a stage barrier waiting for the release | `agent_barrier_timeout` (120 s) x 6 tries | stage `barrier:` settings |
+
+An agent refuses a job that arrives while another job is running on it, and says so. Only the connection that started a job can stop, reset or release it (GOODBYE, RESET, ABORT, barrier releases, closing the stream); the separate abort call works on whatever runs. A finished job does not
+block the next one.
+
+**Stopping a job.** When a job is aborted, fails, or loses its controller, no new storage operation starts. Operations
+already under way finish, which takes about as long as the slowest one. Until then the agent refuses the next job with
+"an earlier job is still stopping"; start it again after that. If the message does not go away, an operation never
+returned: restart the agent. A custom command is stopped with everything it started, unless it moved a process to
+another process group or session.
 
 For complete timeout documentation including best practices, timeout hierarchy, and troubleshooting, see **[CONFIG_SYNTAX.md § Timeout Configuration](CONFIG_SYNTAX.md#timeout-configuration)**.
 
@@ -1373,14 +1409,19 @@ Starting workload on 2 agents with live stats...
 
 
 === Live Aggregate Stats (from streaming) ===
+(totals and rates: the last stage, 'exec1')
 Total operations: 689656 GET, 296040 PUT, 0 META
 GET: 19882 ops/s, 19.4 MiB/s (mean: 95µs, p50: 96µs, p95: 135µs)
 PUT: 8541 ops/s, 16.7 MiB/s (mean: 102µs, p50: 98µs, p95: 136µs)
-Elapsed: 35.00s
+Stage elapsed: 35.00s
 
 === Distributed Results ===
 [... per-agent results ...]
 ```
+
+The counters restart with every stage, so these totals and rates are those of the **last stage**, taken over that
+stage's own time (the same time as in its `NN_<stage>_results.tsv`). With several stages, read the per-stage files for
+the others. `metadata.json` records `duration_secs` as the wall-clock time of the run.
 
 ## Startup Handshake Protocol (v0.7.12)
 
@@ -1729,6 +1770,26 @@ Operation logs are NOT sorted during capture due to concurrent writes. To sort c
 ./sai3-bench replay --op-log /data/oplogs/trace-agent1.sorted.tsv.zst --dry-run
 ```
 
+**What sort and merge write**:
+
+- A TSV with the 13 op-log columns is **copied as it is**: every column of every row is written
+  back as text, exactly as it was read (`thread`, `client_id`, `n_objects`, `first_byte`, `end`,
+  the notation of the timestamps, `HEAD` as `HEAD`), including rows whose operation the replay does
+  not model (`GET_RANGE`, `DELETE_PREFIX`, ...). Only `idx` changes: it is renumbered to the row's
+  position in the output, so it differs from the input where the input was not in start order.
+  The sort needs only a valid `start` in each row (an unreadable one is an error that names the
+  line). Columns are written in the standard order; if the input header has the 13 columns in
+  another order the values are kept and put in the standard order.
+- Any **other input** (JSONL, CSV, a TSV with another header, or a header with columns beyond the 13)
+  gives a **reduced copy**, and `sort` says so (`REDUCED COPY: ...`) after each file. Such rows do
+  not carry every column: `thread` is written as 0, `client_id` empty, `n_objects` as 1,
+  `first_byte` and `end` empty, `HEAD` as `STAT`, `start` in RFC 3339 form, and a missing
+  duration as 0. Do not use a reduced copy for analysis that depends on those columns.
+- The same applies to the merge of the per-worker op-logs of a multi-process run (a reduced copy
+  is reported with a warning).
+- The sort is a window sort (`--window-size`, 10000 rows): it fully orders a log whose disorder
+  stays within the window.
+
 **Benefits of Sorting**:
 
 - Better compression (sorted files are ~30-40% smaller)
@@ -1757,16 +1818,25 @@ zstd -d < /data/oplogs/trace-agent1.tsv.zst | tail -n +2 | sort -t$'\t' -k13 -n 
 
 # 10 Replay Backpressure (v0.8.10+)
 
-When replaying operation logs, the system may not sustain the original I/O rate. The **replay backpressure** feature gracefully handles this by detecting lag and switching to a best-effort mode that skips timing delays.
+When replaying operation logs, the system may not sustain the original I/O rate. The **replay backpressure** feature detects the lag and reports it: it measures how late operations start and switches a **mode** between normal and best-effort. The mode is a status for the report (the log and the summary); it does not change when an operation starts.
 
 ## Backpressure Modes
 
-- **Normal Mode**: Strict timing - operations execute at recorded timestamps
-- **Best-Effort Mode**: No timing delays - operations execute as fast as possible to catch up
+- **Normal Mode**: the replay keeps up with the recording
+- **Best-Effort Mode**: the replay is behind the recording (lag above `lag_threshold`)
+
+In **both** modes an operation never starts before its scheduled time (its recorded start divided
+by `--speed`), and an operation that is already late starts at once, so a replay that is behind
+catches up as fast as the target allows and quiet gaps in the log are kept. The modes do not
+change that; they tell you whether the target kept up. (Operations that depend on each other
+still wait for each other, see "Order of Operations on One Object".)
 
 ## Configuration
 
-Enable backpressure configuration via `--config`:
+Enable backpressure configuration via `--config`. The settings may be written under a
+`replay:` key (as below) or at the top level of the file; both in one file is an error, and so is
+a key that is not a setting (a misspelled setting would otherwise leave the default in place
+without a word). Every setting is optional.
 
 ```bash
 # With YAML config for backpressure settings
@@ -1780,45 +1850,90 @@ Enable backpressure configuration via `--config`:
 ```yaml
 # tests/configs/replay_backpressure.yaml
 replay:
-  lag_threshold: 5s           # Switch to best-effort when lag exceeds this
+  lag_threshold: 5s           # Report best-effort mode when lag exceeds this
   recovery_threshold: 1s      # Switch back to normal when lag drops below this
-  max_flaps_per_minute: 3     # Max mode transitions before giving up
-  drain_timeout: 10s          # Timeout waiting for in-flight ops on mode change
-  max_concurrent: 16          # Maximum concurrent replay operations
+  max_flaps_per_minute: 3     # More mode switches than this in a minute: report best-effort for good
+  drain_timeout: 10s          # On an early end: time for running ops to finish
+  max_concurrent: 1000        # Operations whose I/O may be in progress at once
+  max_pending: 10000          # How far the reader may run ahead (memory bound)
 ```
 
 ### Configuration Fields
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `lag_threshold` | 5s | Lag that triggers switch to best-effort mode |
+| `lag_threshold` | 5s | Lag that switches the reported mode to best-effort |
 | `recovery_threshold` | 1s | Lag that allows return to normal mode |
-| `max_flaps_per_minute` | 3 | Maximum mode oscillations before permanent best-effort |
-| `drain_timeout` | 10s | Wait time for in-flight operations during mode switch |
-| `max_concurrent` | 16 | Parallel operation limit |
+| `max_flaps_per_minute` | 3 | Maximum mode switches in a minute; one more and the replay stays in best-effort mode for the rest of the log |
+| `drain_timeout` | 10s | When the replay ends early (see "Exit status"), how long operations that are already running get to finish before they are abandoned. Operations that have not started their I/O are not started. It has no effect on a replay that runs to the end |
+| `max_concurrent` | 1000 | Operations whose I/O may be in progress at the same time. An operation that only waits (for its scheduled time, or for the operations it follows) does not count |
+| `max_pending` | 10000 | How many operations the reader may have submitted that have not finished (waiting or running). It bounds memory and is not a concurrency limit; raised to `max_concurrent` if smaller |
+
+The data of a write is generated up to a second before the write is scheduled, so that the time this takes is not part of the write. Up to
+1 GiB is kept for it. A write that does not fit generates its data when it is its turn; the write then starts later, and that shows as lag.
 
 ## Behavior
 
-1. **Lag Detection**: System monitors difference between expected and actual operation time
-2. **Mode Switch**: When lag exceeds `lag_threshold`, switches to best-effort (skips delays)
-3. **Recovery**: When lag drops below `recovery_threshold`, returns to normal timing
-4. **Flap Prevention**: After 3 transitions per minute, permanently stays in best-effort mode
+1. **Lag Detection**: Each operation measures its lag when its I/O actually starts: the actual
+   start minus the scheduled start (recorded start divided by `--speed`). The lag includes any
+   time spent waiting for a free place (`max_concurrent`) and for the operations it follows (the
+   object order), so a slow target shows as lag however the replay is configured.
+2. **Mode Switch**: When the lag exceeds `lag_threshold`, the mode switches to best-effort. The
+   mode follows the smallest lag among the last 16 operations that started
+   (`DEFAULT_REPLAY_LAG_WINDOW`): operations run in parallel, so a punctual one and a late one
+   (for example a read that waited for a slow write) alternate, and one late operation must not
+   switch the mode. The replay counts as behind when even the best-placed recent operation was
+   late.
+3. **Recovery**: When the lag drops below `recovery_threshold`, returns to normal timing
+4. **Flap Prevention**: If the mode would switch more than `max_flaps_per_minute` times (default
+   3) in a minute, the status stays best-effort for the rest of the log and the replay finishes
+   it, still without starting any operation early. It says so once when it happens ("reported as
+   best-effort for the rest of the log"), and the summary says "Stayed in best-effort mode for
+   the rest of the log".
+
+`max_concurrent` limits the operations whose I/O is in progress. Operations that only wait for
+their scheduled time do not use it up; the reader runs ahead of the clock at most `max_pending`
+unfinished operations.
 
 ## Output Statistics
 
-Replay summary includes backpressure metrics:
+The replay summary always includes the lag statistics and the time the replay took next to the
+time the log spans (first start to last recorded end, start plus duration, divided by `--speed`):
 
 ```text
-=== Replay Statistics ===
-Operations: 25000 completed (1024 errors)
-Throughput: 1234.5 ops/s
-Replay time: 30.5s vs original 28.2s (108.2%)
+Replay Summary:
+  Total operations: 200
+  Completed: 200
+  Failed: 0
+  Skipped: 0
+  Replay time: 8.9s vs original 2.0s (445.0%)
 
-Mode transitions: 2
-Peak lag: 3500ms
-Best-effort time: 12.3s
-Final mode: Normal
+Backpressure Statistics:
+  Operations started: 200
+  Mean lag at start: 112us
+  Peak lag: 3.1ms
+  Mode transitions: 0
+  Time in best-effort mode: 0us
 ```
+
+The example is a target that takes four times as long as the recording although every operation
+started on time (the lag is small): the replay time and the ratio show it at a glance. A ratio
+near 100% means the target kept up.
+
+## Exit Status
+
+| Outcome | Exit status | Output |
+|---|---|---|
+| The replay ran to the end and no operation failed | 0 | the summary |
+| Rows the replay does not support (for example `DELETE_PREFIX`) were skipped with `--continue-on-error` | 0 | the summary, `Skipped: N`, a warning for each row |
+| `--continue-on-error` and at least one operation failed | non-zero, after the summary | the summary, then "N of M operations failed" |
+| The replay ended early: an operation failed without `--continue-on-error`, a row could not be read, or an operation task crashed | non-zero | the summary with `Not attempted: N`, then the reason and "N of M operations in the log were not attempted" |
+
+When a replay ends early, operations that have not started their I/O are not started, operations
+that are running get `drain_timeout` to finish (those still running after it are abandoned and
+counted as `Abandoned`), and the rest of the log is counted, not replayed. Operations that were
+submitted before the failure may already have changed the storage. A script can therefore tell a
+complete replay (exit 0) from a partial one.
 
 ## Dry-Run Validation
 
@@ -1831,13 +1946,31 @@ Validate your config before running:
   --dry-run
 
 # Output:
-# Dry-run mode - validating config...
-#   lag_threshold: 5s
-#   recovery_threshold: 1s
-#   max_flaps_per_minute: 3
-#   drain_timeout: 10s
-#   max_concurrent: 16
-# Replay config valid. 25000 operations would be replayed.
+# Dry-run mode: Validating replay op-log file...
+#   File: /data/oplogs/trace.tsv.zst
+#   Checking sort order (first 10,000 lines)...
+#   ✓ Op-log is sorted (10000 lines checked)
+#   Total operations: 25000
+#   Backpressure config: tests/configs/replay_backpressure.yaml
+#   ✓ Backpressure config is valid
+#       lag_threshold: 5s
+#       recovery_threshold: 1s
+#       max_flaps_per_minute: 3
+#       drain_timeout: 10s
+#       max_concurrent: 1000
+#       max_pending: 10000
+#
+# ✓ Dry-run validation complete
+```
+
+The values shown are the ones the replay will use. A settings file with a key that is not a
+setting is an error, with `--dry-run` as well as in a real run:
+
+```text
+Error: Failed to parse the replay settings file: replay.yaml
+
+Caused by:
+    unknown key `lag_treshold` under `replay:`; valid keys: lag_threshold, recovery_threshold, max_flaps_per_minute, drain_timeout, max_concurrent, max_pending
 ```
 
 # 11 Notes and Best Practices
@@ -2051,17 +2184,42 @@ sai3-bench replay --op-log /tmp/production_trace.tsv.zst --target "az://test-sto
 sai3-bench replay --op-log /tmp/production_trace.tsv.zst --speed 5.0
 ```
 
+### Order of Operations on One Object
+
+By default replay keeps dependent operations in order (`--no-object-order` turns this off).
+An operation waits for an earlier operation on the same object **only if the log shows that the
+earlier one had ended when the later one started**: the recorded end is the start plus
+`duration_ns` (an operation with no duration counts as ended at its start). One of the two must
+be a write (PUT or DELETE): reads never wait for reads. Operations that overlapped in the
+recording stay concurrent, and so may operations on different objects. A read that followed a
+write by 60 ms in the recording therefore never runs before that write has finished, however
+slow the target is, and in either mode.
+
+- The object is the destination URI, after `--target` or `--remap`: two recorded names that map
+  to one destination are one object.
+- An operation waits for every earlier operation it follows, not only for the last write: it may
+  have overlapped the last write but not an earlier one.
+- An operation that failed counts as finished, so a failure never blocks the operations behind
+  it.
+- The wait counts as lag (see section 10), so a slow target still shows as slow.
+- `LIST` is treated as a read of its URI; it is not matched against the objects below it.
+
+```bash
+# Replay without the order: every operation runs at its recorded time
+sai3-bench replay --op-log trace.tsv.zst --no-object-order
+```
+
 ### Backpressure Configuration
 
 When target storage can't sustain the recorded I/O rate:
 
 ```yaml
 # replay_config.yaml
-lag_threshold: 5s        # Switch to best-effort when lag exceeds this
+lag_threshold: 5s        # Report best-effort mode when lag exceeds this
 recovery_threshold: 1s   # Switch back when lag drops below this
-max_flaps_per_minute: 3  # Exit gracefully if oscillating too much
-max_concurrent: 1000     # Maximum in-flight operations
-drain_timeout: 10s       # Timeout for draining on exit
+max_flaps_per_minute: 3  # Report best-effort for good if the mode oscillates too much
+max_concurrent: 1000     # Maximum operations whose I/O is in progress
+drain_timeout: 10s       # When the replay ends early: time for running operations
 ```
 
 ```bash

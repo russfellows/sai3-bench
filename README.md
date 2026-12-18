@@ -8,6 +8,8 @@
 
 **Latest: v0.9.0** — Moves to s3dlio v0.10.0 (faster GET/PUT, stable Azure 1.x SDK); op-log fixes for prepare/cleanup, `direct://`, long-running agents and replay. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
+**Next release (unreleased)** — `replay` keeps dependent operations in order, starts them on time, reports lag and its total time, and never ends early without an error; `--remap` with `round_robin` uses every target; distributed runs no longer hang. Some exit codes and settings change: see "Behaviour changes" at the top of [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 
 ## 🚀 What Makes sai3-bench Unique?
