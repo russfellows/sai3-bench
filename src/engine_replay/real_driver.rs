@@ -17,7 +17,7 @@ use super::report::ReplayLog;
 use super::store::EngineStore;
 use super::trace::{objects_present_at, OpKind, Trace};
 use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch, UnstartedWrite};
-use crate::constants::ENGINE_SPARE_BLOCKING_THREADS;
+use crate::constants::{ENGINE_PROGRESS_SAMPLE_NS, ENGINE_SPARE_BLOCKING_THREADS};
 use crate::precise_timer::PreciseTimer;
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -104,6 +104,8 @@ pub struct RealParams {
     /// The other hosts of a replay on several hosts, if any: with a stretch, all engines on all hosts go on until all have
     /// finished, and all give up when one is too slow
     pub link: Option<super::multi::HostLink>,
+    /// Print (and, on several hosts, send) how far the engines have come this often; None: never
+    pub progress_every: Option<Duration>,
     /// On several hosts: called when everything is ready, just before the clock would start. Returns when to start, ns
     /// since the Unix epoch on this host's clock ([`super::multi::host_clock_ns`]).
     pub start: Option<Box<dyn FnOnce() -> Result<i64> + Send>>,
@@ -379,6 +381,8 @@ struct Shared {
     collector: Mutex<std::sync::mpsc::Sender<OpRecord>>,
     /// On several hosts: a failure here stops the others too
     to_others: Option<mpsc::UnboundedSender<LocalEvent>>,
+    /// How far each engine has come, as it last noted (guests have none)
+    progress: Vec<Mutex<Option<super::progress::EngineProgress>>>,
 }
 
 impl Shared {
@@ -405,6 +409,32 @@ impl Shared {
         }
         self.abort.store(true, Ordering::SeqCst);
         self.abort_tx.send_replace(true);
+    }
+}
+
+/// Every `every`: print how far the engines have come and, on several hosts, send it to the controller.
+async fn report_progress(every: Duration, shared: Arc<Shared>) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    loop {
+        ticks.tick().await;
+        let engines: Vec<_> = shared
+            .progress
+            .iter()
+            .filter_map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .collect();
+        if engines.is_empty() {
+            continue;
+        }
+        let p = super::progress::Progress {
+            at_ns: shared.now_ns(),
+            engines,
+        };
+        for line in super::progress::lines(&p) {
+            println!("{line}");
+        }
+        if let Some(others) = &shared.to_others {
+            let _ = others.send(LocalEvent::Progress(p));
+        }
     }
 }
 
@@ -559,6 +589,11 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         first_error: Mutex::new(None),
         collector: Mutex::new(ctx),
         to_others: params.link.as_ref().map(|l| l.to_others.clone()),
+        progress: engines.iter().map(|_| Mutex::new(None)).collect(),
+    });
+    let reporter = params.progress_every.map(|every| {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(report_progress(every, shared))
     });
 
     let watcher = params.interrupt.take().map(|mut stop| {
@@ -576,11 +611,12 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     });
 
     let mut handles = Vec::new();
-    for (setup, plan, core, data) in engines {
+    for (slot, (setup, plan, core, data)) in engines.into_iter().enumerate() {
         let shared = Arc::clone(&shared);
         let target = params.target.clone();
         let continue_on_error = params.continue_on_error;
         handles.push(tokio::spawn(engine_task(
+            slot,
             setup,
             plan,
             core,
@@ -596,6 +632,9 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
             h.await
                 .map_err(|e| anyhow!("an engine task failed: {e}"))??,
         );
+    }
+    if let Some(r) = reporter {
+        r.abort();
     }
     let error = shared
         .first_error
@@ -633,7 +672,9 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn engine_task(
+    slot: usize,
     setup: EngineSetup,
     plan: Arc<EnginePlan>,
     mut core: EngineCore,
@@ -643,6 +684,31 @@ async fn engine_task(
     continue_on_error: bool,
 ) -> Result<EngineRun> {
     let folder = setup.folder(&target);
+    // How far this engine has come, noted every so often for the progress reports
+    let mut noted: Option<i64> = None;
+    let note = |core: &EngineCore, now: i64| {
+        if setup.guest_of.is_some() {
+            return;
+        }
+        let limit = shared.together.as_ref().map(|t| {
+            let (_, end) = t.stretch.range();
+            super::progress::Limit {
+                stretch_end_ns: end,
+                limit_ns: t.stretch.limit_ns(0),
+                max_slowdown: t.stretch.max_slowdown,
+            }
+        });
+        *shared.progress[slot]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(super::progress::EngineProgress {
+            engine: setup.number,
+            done: core.done() as u64,
+            planned: plan.planned_ops() as u64,
+            behind_ns: core.behind_ns(now),
+            elapsed_ns: now - setup.delay_ns,
+            limit,
+        });
+    };
     let (dtx, mut drx) = mpsc::unbounded_channel::<Done>();
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let timer = PreciseTimer::global();
@@ -696,6 +762,10 @@ async fn engine_task(
         }
         starts.clear();
         core.advance(now, &mut starts);
+        if noted.is_none_or(|t| now - t >= ENGINE_PROGRESS_SAMPLE_NS) {
+            noted = Some(now);
+            note(&core, now);
+        }
         for s in &starts {
             let row = *plan.row(s.op);
             let uri = format!("{folder}/{}", plan.trace.object_name(row.object));

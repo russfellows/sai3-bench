@@ -691,6 +691,13 @@ pub const ENGINE_HOSTS_RESULT_MAX_PARTS: u32 = 1 << 16;
 /// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
 pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
 
+/// Engine replay: how often (seconds) each host prints, and sends to the controller, how far its engines have come
+/// (`--progress-secs`; 0: never)
+pub const ENGINE_PROGRESS_INTERVAL_SECS: u64 = 60;
+
+/// Engine replay: an engine notes how far it has come at most this often (ns), for the progress reports
+pub const ENGINE_PROGRESS_SAMPLE_NS: i64 = 100_000_000;
+
 /// Engine replay scores: provisional pass mark of the GPU time saved (a share of the possible saving)
 pub const SCORE_PASS_MARK: f64 = 0.90;
 

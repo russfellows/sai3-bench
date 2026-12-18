@@ -34,7 +34,7 @@ pub fn engine_range(total: u32, hosts: u32, index: u32) -> RangeInclusive<u32> {
 }
 
 /// What the engines of this host tell the others.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LocalEvent {
     /// Every engine of this host has finished its stretch of the recording
     StretchDone,
@@ -42,6 +42,8 @@ pub enum LocalEvent {
     TooSlow(u32),
     /// The replay of this host failed: all hosts stop
     Failed(String),
+    /// How far this host's engines have come
+    Progress(super::progress::Progress),
 }
 
 /// What the other hosts have said, as one state.
@@ -314,6 +316,8 @@ pub enum ToController {
     Echo { sent_ns: i64, host_ns: i64 },
     /// The replay of this host failed
     Failed(String),
+    /// How far this host's engines have come (the controller prints it)
+    Progress(super::progress::Progress),
 }
 
 /// A message of the controller to an agent's engine replay.
@@ -463,6 +467,8 @@ impl Coordinator {
                     self.identified()
                 }
             }
+            // The controller prints it; the steps do not change.
+            ToController::Progress(_) => vec![],
             ToController::Failed(why) => {
                 let message = format!("{agent}: {why}");
                 match self.failures.entry(agent) {

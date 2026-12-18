@@ -159,6 +159,10 @@ pub struct EngineReplayArgs {
     /// The requests file of the trace [default: the trace's name with `.requests.tsv` for `.tsv.zst` or `.tsv`]
     #[arg(long, value_name = "FILE")]
     pub requests: Option<PathBuf>,
+    /// Print how far each engine has come every this many seconds (on several hosts, the controller prints each
+    /// host's lines too); 0: never [default: 60]
+    #[arg(long, value_name = "SECS")]
+    pub progress_secs: Option<u64>,
     /// Take the output tokens from this requests file (a recording of the same sessions), matched by round, so that
     /// setups compare on the same output
     #[arg(long, value_name = "FILE")]
@@ -743,6 +747,12 @@ pub fn run_engines(
             link,
             start,
             moved: moved.clone(),
+            progress_every: Some(
+                args.progress_secs
+                    .unwrap_or(crate::constants::ENGINE_PROGRESS_INTERVAL_SECS),
+            )
+            .filter(|s| *s > 0)
+            .map(Duration::from_secs),
         };
         let m = params.memory();
         println!(

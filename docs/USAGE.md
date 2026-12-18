@@ -393,6 +393,16 @@ so every load takes exactly its recorded time, unless a read could only start af
 no time; the others as recorded), `scale:F` (recorded time x F) and `fixed:MS`. The report and the replay log are
 the same as for a real run.
 
+### Progress
+
+While it runs, a replay prints every 60 s (`--progress-secs N`, `progress_secs`; 0: never) a line for each engine: the
+share of its operations done and how far it is behind the recording. An engine is behind by the delay of its last load
+whose start is known, or, while a load waits for the one before it to end, by the time since that load was recorded to
+begin. With `--recorded-duration`, an engine that is projected to miss its limit (the stretch times `--max-slowdown`),
+at the pace it has gone so far, gets a `WARNING` line with the projected end, well before the replay stops as cannot
+keep up. On several hosts each host prints its own lines and sends them to the controller, which prints them too,
+each starting with the agent's name.
+
 ### Report
 
 Text on standard output, and JSON with `--report FILE`, per engine and for all engines together. Percentiles are exact (nearest

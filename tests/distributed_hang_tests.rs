@@ -2839,7 +2839,7 @@ mod hosts {
         let refs: Vec<&Agent> = a.iter().collect();
         let target = work.join("target");
         let options = format!(
-            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 30s\n      max_slowdown: 1.2\n",
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 30s\n      max_slowdown: 1.2\n      progress_secs: 1\n",
             target.display()
         );
         let cfg = job(&work.join("job.yaml"), &refs, &options);
@@ -2872,6 +2872,20 @@ mod hosts {
         // The first host gave up too, before its stretch was over.
         let first = &r["hosts"][0];
         assert_eq!(first["agent"], "agent-1");
+        // B-001: the controller showed how far the engines had come, and warned before the stop.
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains("agent-2: progress") && said.contains("agent-1: progress"),
+            "{}",
+            text_of(&out, &refs)
+        );
+        assert!(
+            said.lines()
+                .any(|l| l.starts_with("agent-2: WARNING: engine 000")
+                    && l.contains("is projected to come to the end of its stretch")),
+            "{}",
+            text_of(&out, &refs)
+        );
     }
 
     /// Test 5: a host that is lost makes the run fail and is named; the others stop.

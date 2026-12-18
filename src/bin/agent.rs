@@ -3668,6 +3668,7 @@ async fn engine_replay_stage(
                         LocalEvent::StretchDone => ToController::StretchDone,
                         LocalEvent::TooSlow(engine) => ToController::TooSlow(engine),
                         LocalEvent::Failed(why) => ToController::Failed(why),
+                        LocalEvent::Progress(p) => ToController::Progress(p),
                     };
                     let stats = LiveStats {
                         agent_id: agent_id.clone(),

@@ -1042,6 +1042,18 @@ impl EngineCore {
         self.done
     }
 
+    /// How far the engine is behind the recording at `now`: the delay of the last load whose start is known, or, if the
+    /// next load is overdue (its start waits for the one before to end), the time since it was recorded to begin.
+    pub fn behind_ns(&self, now: i64) -> i64 {
+        let loads = &self.plan.loads;
+        let last = self
+            .next_load
+            .checked_sub(1)
+            .map_or(0, |k| self.load_start[k] - loads[k].rec_start);
+        let overdue = loads.get(self.next_load).map_or(0, |l| now - l.rec_start);
+        last.max(overdue).max(0)
+    }
+
     /// Actual start of load `k` (dense index), if it has begun.
     pub fn load_start(&self, k: u32) -> Option<i64> {
         self.load_begun[k as usize].then(|| self.load_start[k as usize])

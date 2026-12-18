@@ -87,6 +87,7 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         link: None,
         start: None,
         moved: None,
+        progress_every: None,
     }
 }
 
@@ -1395,4 +1396,45 @@ fn four_gpus_get_buffers_and_threads_for_their_parts() {
     let (t1, t4) = (one.threads(), four.threads());
     assert_eq!(t4.workers - t1.workers, 3 * 4);
     assert_eq!(t4.blocking - t1.blocking, 3 * 4);
+}
+
+/// B-001: a replay sends how far each engine has come every so often, to the other hosts (here the test).
+#[test]
+fn a_replay_tells_its_progress() {
+    use sai3_bench::engine_replay::multi::{HostLink, LocalEvent, Remote};
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    let ops = forty_loads(&path) as u64;
+    let t = trace(&path);
+    let mut store = MemoryStore::new();
+    store.delay = Duration::from_millis(20);
+    for n in ["a", "b"] {
+        store.insert(&format!("mem://x/engine-0001/{n}"), vec![1; 64]);
+    }
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+        delay_ns: 0,
+        guest_of: None,
+    }];
+    let (to_others, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let (_keep, from_others) = tokio::sync::watch::channel(Remote::Nothing);
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.link = Some(HostLink {
+        to_others,
+        from_others,
+    });
+    p.progress_every = Some(Duration::from_millis(50));
+    runtime().block_on(run_real(p, Arc::new(store))).unwrap();
+    let mut seen = Vec::new();
+    while let Ok(e) = heard.try_recv() {
+        if let LocalEvent::Progress(p) = e {
+            assert_eq!(p.engines.len(), 1);
+            assert_eq!((p.engines[0].engine, p.engines[0].planned), (1, ops));
+            seen.push(p.engines[0].done);
+        }
+    }
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    assert!(seen[0] < ops && seen[seen.len() - 1] > seen[0], "{seen:?}");
 }

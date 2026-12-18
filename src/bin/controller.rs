@@ -4367,7 +4367,15 @@ async fn run_distributed_workload(
                                 .unwrap_or_default()
                                 .as_nanos() as i64;
                             let answers = decode::<ToController>(&stats.engine_replay)
-                                .and_then(|m| engine_coord.on(&stats.agent_id, m, now_ns));
+                                .and_then(|m| {
+                                    // How far a host's engines have come: shown as it comes
+                                    if let ToController::Progress(p) = &m {
+                                        for line in sai3_bench::engine_replay::progress::lines(p) {
+                                            println!("{}: {line}", stats.agent_id);
+                                        }
+                                    }
+                                    engine_coord.on(&stats.agent_id, m, now_ns)
+                                });
                             match answers {
                                 Ok(answers) => {
                                     for (to, message) in answers {
