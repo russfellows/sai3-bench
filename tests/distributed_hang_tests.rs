@@ -2519,4 +2519,25 @@ mod hosts {
         let why = r["error"].as_str().unwrap();
         assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
     }
+
+    /// A host may begin its part while the controller still waits for another host to be ready (here the first one
+    /// takes its time to check its configuration); its first message must not be lost.
+    #[test]
+    fn a_host_that_is_ready_early_is_not_forgotten() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(work, 2, &trace_text(0), &[]);
+        // Checking the configuration lists these files: slow on the first host, quick on the second.
+        std::fs::create_dir_all(work.join("a1/big")).unwrap();
+        make_many_objects(&work.join("a1/big"), 150_000);
+        std::fs::create_dir_all(work.join("a2/big")).unwrap();
+        std::fs::write(work.join("a2/big/one"), b"x").unwrap();
+        let refs: Vec<&Agent> = a.iter().collect();
+        let options = "      simulate: recorded\n      recorded_duration: 20s\n";
+        let cfg = job(&work.join("job.yaml"), &refs, options);
+        std::fs::write(&cfg, cfg_text(&cfg).replace("path: \"unused\"", "path: \"file://big/*\"")).unwrap();
+        let out = run_job(&cfg, "early", &refs);
+        assert_job_ok(&out, &refs);
+        assert_eq!(report(&out, &ctl_cwd(refs[0], "early"))["complete"], true);
+    }
 }

@@ -3892,8 +3892,8 @@ async fn run_distributed_workload(
     let mut progress_interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
     progress_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // A quick stage can report its barrier (with its stage summary) while other agents are
-    // still starting up. Those messages are kept and handled first by the main loop.
+    // A quick stage can report its barrier (with its stage summary), or an engine replay its first steps, while other
+    // agents are still starting up. Those messages are kept and handled first by the main loop.
     let mut startup_backlog: std::collections::VecDeque<LiveStats> =
         std::collections::VecDeque::new();
 
@@ -3901,6 +3901,11 @@ async fn run_distributed_workload(
     'startup: loop {
         tokio::select! {
             Some(stats) = rx_stats.recv() => {
+                // A host that is ready early may begin its engine replay at once: its message waits for the main loop.
+                if !stats.engine_replay.is_empty() {
+                    startup_backlog.push_back(stats);
+                    continue;
+                }
                 if stats.at_barrier || stats.stage_summary.is_some() {
                     startup_backlog.push_back(stats.clone());
                 }
