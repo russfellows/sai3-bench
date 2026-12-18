@@ -302,6 +302,7 @@ fn prefill_then_replay(scheme: &str, sizes: [u64; 3]) {
         large_load_reads: Some(100),
         slow_load_secs: None,
         backlog_sample_secs: Some(10),
+        ..Default::default()
     };
     let done = cli::run(f.tracefile.clone(), Some(target), false, false, &rargs);
     // On a busy machine a few operations can start late; that is not what this test is about.
@@ -518,6 +519,7 @@ fn replay_args(f: &Fixture) -> EngineReplayArgs {
         large_load_reads: Some(100),
         slow_load_secs: None,
         backlog_sample_secs: Some(10),
+        ..Default::default()
     }
     .with_report(f.dir.path().join("r.json"))
 }

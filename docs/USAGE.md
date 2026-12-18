@@ -518,6 +518,39 @@ at once; the report is still written, says that the run is not valid, and names 
 before every operation of its part has ended. A job can have one `engine_replay` stage. With `simulate`, the hosts give
 the same report as one host would.
 
+### Returns on another node
+
+Every engine replay assumes session affinity: a session's requests go to the node that has its cache. A stated share of
+them lands on another node all the same (a failed, drained or busy node):
+
+| Option (stage setting) | Meaning |
+|---|---|
+| `--moved-share F` (`moved_share`) | Share of the loads that move, 0 to 1 (default 0) |
+| `--moved-seed N` (`moved_seed`) | Which loads: the choice depends only on the seed, the engine number and the load number, so it is the same on any number of hosts and at any speed (default 0) |
+| `--moved-storage per-node\|shared` (`moved_storage: per_node\|shared`) | Where a moved load's data is |
+| `--recompute-tokens-per-sec T`, `--kv-bytes-per-token B`, `--recompute-source TEXT` | How fast the GPU recomputes, and where that figure comes from (needed for `per-node`) |
+
+A moved load of engine N goes to engine N + E/2 (counted round, of E engines). With an even number of engines on two
+hosts or more, that engine is always on another host; on several hosts an odd number of engines is refused for
+`per_node`.
+
+* **per-node**: the receiving node does not have the data, so it recomputes it. The load reads nothing, and the engine's
+  clock waits the recompute time, the bytes the load would have read divided by bytes per token and tokens per second
+  (paced timing only). The home engine still writes what the request wrote, so that its later loads find their
+  objects. **This understates the cost of moved sessions:** in a real system those objects would exist only on the
+  receiving node, and the home node's later loads of that session would partly recompute. The report counts these home
+  writes separately ("kept for consistency"); they are not real traffic. The receiving node keeps what it computed: a guest engine on the receiving engine's host writes those objects
+  into `<target>/engine-NNNN-moved/` (N the receiving engine), at their recorded times on the home engine's clock. They
+  are never read or deleted in this replay, and the report counts them as extra writes. Clear those folders before the
+  next run (`replay-prefill --clear` does not).
+* **shared**: the receiving node reads the same objects from the shared target. The reads are issued as before (from the
+  home host: the storage sees the same load); the report counts the moved loads.
+
+The report adds the moved loads (all, and measured), the reads not issued and their bytes, the recompute time, the extra
+writes, the home writes kept for consistency, and the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
+the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
+source are in the report.
+
 ## Controller Autotune (v0.8.70+)
 
 `sai3bench-ctl autotune` sweeps a parameter matrix across distributed agents and prints ranked results showing which combination gives the best throughput (or lowest latency).

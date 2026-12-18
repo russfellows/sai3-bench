@@ -168,15 +168,22 @@ pub fn stretch_ends(
     mode: SimMode,
 ) -> Result<StretchEnds> {
     let mut ends = StretchEnds::default();
-    for (engine, cfg) in configs {
+    // Guests have no stretch of their own
+    for (engine, cfg) in configs.iter().filter(|c| !is_guest(&c.1)) {
         let limit = stretch.limit_ns(cfg.delay);
         let mut alone = *cfg;
         alone.stop_issuing_at = Some(limit);
         let plan = Arc::new(EnginePlan::build(Arc::clone(trace), alone)?);
         let run = run_virtual(*engine, plan, &mut mode.clone())?;
         let mine = match run.stretch_end_ns.filter(|t| *t <= limit) {
-            Some(end) => StretchEnds { last_end: end, too_slow: None },
-            None => StretchEnds { last_end: 0, too_slow: Some((limit, *engine)) },
+            Some(end) => StretchEnds {
+                last_end: end,
+                too_slow: None,
+            },
+            None => StretchEnds {
+                last_end: 0,
+                too_slow: Some((limit, *engine)),
+            },
         };
         ends = ends.with(mine);
     }
@@ -200,7 +207,12 @@ pub fn finish_stretch(
         let mut cfg = *cfg;
         cfg.stop_issuing_at = stop;
         let plan = Arc::new(EnginePlan::build(Arc::clone(trace), cfg)?);
-        runs.push(run_virtual_until(*engine, plan, &mut mode.clone(), give_up)?);
+        runs.push(run_virtual_until(
+            *engine,
+            plan,
+            &mut mode.clone(),
+            give_up,
+        )?);
     }
     Ok(StretchOutcome {
         runs,
@@ -208,6 +220,12 @@ pub fn finish_stretch(
             .too_slow
             .map(|(_, engine)| CannotKeepUp::new(engine, stretch)),
     })
+}
+
+/// A guest: the receiving node of moved requests (see `super::moved`).
+fn is_guest(cfg: &CoreConfig) -> bool {
+    cfg.moved
+        .is_some_and(|m| m.role == super::core::MovedRole::Guest)
 }
 
 fn run_virtual_until(
@@ -226,7 +244,11 @@ fn run_virtual_until(
         engine,
         start_point_ns: cfg.start_point,
         delay_ns: cfg.delay,
-        planned_ops: plan.total_ops() as u64,
+        planned_ops: plan.planned_ops() as u64,
+        guest_of: cfg
+            .moved
+            .filter(|m| m.role == super::core::MovedRole::Guest)
+            .map(|m| m.home),
         excluded_loads: plan.excluded_loads as u64,
         ..Default::default()
     };
@@ -304,6 +326,8 @@ fn run_virtual_until(
                     bytes: row.bytes,
                     data_wait_ns: 0,
                     error: outcome.error,
+                    guest: is_guest(&plan.cfg),
+                    of_moved: plan.is_of_moved(s.op),
                 },
             );
         }
@@ -320,6 +344,8 @@ fn run_virtual_until(
             run.loads.push(LoadRecord {
                 engine,
                 number: l.number,
+                moved: l.moved,
+                bytes: plan.load_bytes(k),
                 reads: l.reads(),
                 start_ns: start,
                 recorded_start_ns: l.rec_start,

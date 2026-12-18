@@ -2540,4 +2540,35 @@ mod hosts {
         assert_job_ok(&out, &refs);
         assert_eq!(report(&out, &ctl_cwd(refs[0], "early"))["complete"], true);
     }
+
+    /// Test 7 on real storage of each node: a moved load reads nothing, and the receiving node writes what the moved
+    /// request wrote, into its own folder.
+    #[test]
+    fn returns_on_another_node_are_written_there() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(work, 2, &trace_text(0), &[]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 20s\n      moved_share: 0.5\n      moved_seed: 3\n      moved_storage: per_node\n      recompute_tokens_per_sec: 1000\n      kv_bytes_per_token: 4096\n      recompute_source: a test\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let out = run_job(&cfg, "moved", &refs);
+        assert_job_ok(&out, &refs);
+        let r = report(&out, &ctl_cwd(refs[0], "moved"));
+        assert_eq!(r["complete"], true, "{r}");
+        let m = &r["moved"];
+        assert!(m["loads"].as_u64().unwrap() > 0 && m["reads_not_issued"].as_u64().unwrap() > 0, "{m}");
+        let extra = m["extra_writes"].as_u64().unwrap();
+        assert!(extra > 0, "{m}");
+        // The same writes, kept at home only so that its later loads find them: counted apart
+        assert_eq!(m["home_writes_kept"].as_u64().unwrap(), extra, "{m}");
+        let written: usize = (1..=4)
+            .map(|e| std::fs::read_dir(target.join(format!("engine-{e:04}-moved"))).map_or(0, |d| d.count()))
+            .sum();
+        assert!(written > 0 && written as u64 <= extra, "{written} files for {extra} writes");
+        assert_eq!(m["recompute_source"], "a test");
+    }
 }

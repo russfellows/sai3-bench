@@ -45,6 +45,8 @@ pub struct ReportSettings {
     pub backlog_sample_ns: i64,
     /// Measure this stretch of the recording instead of a window of time
     pub stretch: Option<Stretch>,
+    /// Returns that land on another node, if any
+    pub moved: Option<super::moved::MovedSettings>,
 }
 
 impl ReportSettings {
@@ -340,6 +342,40 @@ pub struct Report {
     /// For each measure, the host where it is worst
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub worst_hosts: Vec<WorstHost>,
+    /// Returns that landed on another node
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MovedReport>,
+}
+
+/// Returns that landed on another node (see `super::moved`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MovedReport {
+    pub share: f64,
+    pub seed: u64,
+    pub storage: super::moved::MovedStorage,
+    pub recompute_tokens_per_sec: Option<f64>,
+    pub recompute_source: Option<String>,
+    pub kv_bytes_per_token: Option<u64>,
+    /// Loads that moved, of those that began, and of those measured
+    pub loads: u64,
+    pub loads_measured: u64,
+    /// Per-node storage: the reads the home node did not do, their bytes, and the time recomputed instead
+    pub reads_not_issued: u64,
+    pub bytes_not_read: u64,
+    pub recompute_ns: i64,
+    /// Per-node storage: what the receiving nodes wrote of the moved requests (never read again)
+    pub extra_writes: u64,
+    pub extra_write_bytes: u64,
+    /// Per-node storage: the same writes done by the home engine too, only so that its later loads find their objects.
+    /// In a real system they would exist only on the receiving node, and the home node's later loads would partly
+    /// recompute: these are not real traffic, and the replay understates the cost of moved sessions.
+    pub home_writes_kept: u64,
+    pub home_write_bytes_kept: u64,
+    /// The recompute time avoided, less the load time, as a share of the recompute time, over the measured loads; a
+    /// load recomputed on another node saves nothing. Without the moved loads, for comparison. Only with a recompute
+    /// speed and bytes per token.
+    pub gpu_time_saved: Option<f64>,
+    pub gpu_time_saved_without_moves: Option<f64>,
 }
 
 /// One host's part of a replay on several hosts.
@@ -378,6 +414,13 @@ pub fn build_report(
     skipped_rows: u64,
     ending: Ending,
 ) -> Report {
+    // Guests (the receiving nodes of moved requests) come last; they are not engines of their own.
+    let split = runs.partition_point(|r| r.guest_of.is_none());
+    assert!(
+        runs[split..].iter().all(|r| r.guest_of.is_some()),
+        "the guests must come after the engines"
+    );
+    let (runs, guests) = runs.split_at(split);
     let mut engines: Vec<EngineReport> = runs
         .iter()
         .map(|r| engine_report(std::slice::from_ref(r), settings, Some(r)))
@@ -409,6 +452,113 @@ pub fn build_report(
         not_started_ops: planned.saturating_sub(started),
         hosts: Vec::new(),
         worst_hosts: Vec::new(),
+        moved: settings
+            .moved
+            .as_ref()
+            .map(|m| moved_report(m, runs, guests, &engines_measured(runs, settings))),
+    }
+}
+
+/// The loads that are measured, as (engine, load number).
+fn engines_measured(
+    runs: &[EngineRun],
+    settings: &ReportSettings,
+) -> std::collections::HashSet<(u32, u32)> {
+    runs.iter()
+        .flat_map(|r| {
+            let e = engine_report(std::slice::from_ref(r), settings, Some(r));
+            e.measured_loads
+                .into_iter()
+                .map(move |l| (r.engine, l.load))
+        })
+        .collect()
+}
+
+fn moved_report(
+    m: &super::moved::MovedSettings,
+    runs: &[EngineRun],
+    guests: &[EngineRun],
+    measured: &std::collections::HashSet<(u32, u32)>,
+) -> MovedReport {
+    use super::moved::MovedStorage;
+    let per_node = m.storage == MovedStorage::PerNode;
+    let moved: Vec<&LoadRecord> = runs
+        .iter()
+        .flat_map(|r| &r.loads)
+        .filter(|l| l.moved)
+        .collect();
+    let extra = guests
+        .iter()
+        .flat_map(|g| &g.ops)
+        .filter(|o| o.kind == OpKind::Write && o.error.is_none());
+    let kept = runs
+        .iter()
+        .flat_map(|r| &r.ops)
+        .filter(|o| o.of_moved && o.kind == OpKind::Write && o.error.is_none());
+    // GPU time saved: recompute avoided less load time, over the recompute time of the measured loads.
+    let saved = |with_moved: bool| -> Option<f64> {
+        let ns_per_byte = m.ns_per_byte()?;
+        let (mut avoided, mut all) = (0.0, 0.0);
+        for l in runs.iter().flat_map(|r| &r.loads) {
+            let Some(end) = l.end_ns else { continue };
+            if !measured.contains(&(l.engine, l.number)) || (l.moved && !with_moved) {
+                continue;
+            }
+            let recompute = l.bytes as f64 * ns_per_byte;
+            let cost = if l.moved && per_node {
+                recompute
+            } else {
+                (end - l.start_ns) as f64
+            };
+            avoided += recompute - cost;
+            all += recompute;
+        }
+        (all > 0.0).then(|| avoided / all)
+    };
+    MovedReport {
+        share: m.rule.share,
+        seed: m.rule.seed,
+        storage: m.storage,
+        recompute_tokens_per_sec: m.recompute_tokens_per_sec,
+        recompute_source: m.recompute_source.clone(),
+        kv_bytes_per_token: m.kv_bytes_per_token,
+        loads: moved.len() as u64,
+        loads_measured: moved
+            .iter()
+            .filter(|l| measured.contains(&(l.engine, l.number)))
+            .count() as u64,
+        reads_not_issued: if per_node {
+            moved.iter().map(|l| u64::from(l.reads)).sum()
+        } else {
+            0
+        },
+        bytes_not_read: if per_node {
+            moved.iter().map(|l| l.bytes).sum()
+        } else {
+            0
+        },
+        recompute_ns: if per_node {
+            moved
+                .iter()
+                .filter_map(|l| l.end_ns.map(|e| e - l.start_ns))
+                .sum()
+        } else {
+            0
+        },
+        extra_writes: extra.clone().count() as u64,
+        extra_write_bytes: extra.map(|o| o.bytes).sum(),
+        home_writes_kept: if per_node {
+            kept.clone().count() as u64
+        } else {
+            0
+        },
+        home_write_bytes_kept: if per_node {
+            kept.map(|o| o.bytes).sum()
+        } else {
+            0
+        },
+        gpu_time_saved: saved(true),
+        gpu_time_saved_without_moves: saved(false),
     }
 }
 
@@ -1079,6 +1229,52 @@ pub fn render_text(report: &Report) -> String {
             );
         }
     }
+    if let Some(m) = &report.moved {
+        let pct = |v: Option<f64>| {
+            v.map_or("not known (no recompute speed)".to_string(), |v| {
+                format!("{:.1} %", v * 100.0)
+            })
+        };
+        let _ = writeln!(
+            out,
+            "Returns on another node: {:.1} % of the loads (seed {}), {:?} storage: {} loads moved ({} measured)",
+            m.share * 100.0,
+            m.seed,
+            m.storage,
+            m.loads,
+            m.loads_measured
+        );
+        if m.storage == super::moved::MovedStorage::PerNode {
+            let _ = writeln!(
+                out,
+                "  recomputed instead of read: {} reads, {} bytes, {:.3} s; the receiving nodes wrote {} objects, {} bytes (extra)",
+                m.reads_not_issued,
+                m.bytes_not_read,
+                m.recompute_ns as f64 / 1e9,
+                m.extra_writes,
+                m.extra_write_bytes
+            );
+            let _ = writeln!(
+                out,
+                "  kept for consistency, NOT real traffic: the home engines also wrote those {} objects, {} bytes, so that their later loads find them (a real home node would not have them and would partly recompute: this replay understates the cost of moved sessions)",
+                m.home_writes_kept,
+                m.home_write_bytes_kept
+            );
+        }
+        if let (Some(t), Some(b)) = (m.recompute_tokens_per_sec, m.kv_bytes_per_token) {
+            let _ = writeln!(
+                out,
+                "  recompute speed {t} tokens/s at {b} bytes per token ({})",
+                m.recompute_source.as_deref().unwrap_or("source not given")
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  GPU time saved: {} (without the moved loads: {})",
+            pct(m.gpu_time_saved),
+            pct(m.gpu_time_saved_without_moves)
+        );
+    }
     if !report.hosts.is_empty() {
         let _ = writeln!(out, "Hosts: {}", report.hosts.len());
         for h in &report.hosts {
@@ -1098,7 +1294,11 @@ pub fn render_text(report: &Report) -> String {
         if report.hosts.len() > 1 {
             let _ = writeln!(out, "Worst host for each measure");
             for w in &report.worst_hosts {
-                let _ = writeln!(out, "  {}: {}, {:.3} {}", w.measure, w.agent, w.value, w.unit);
+                let _ = writeln!(
+                    out,
+                    "  {}: {}, {:.3} {}",
+                    w.measure, w.agent, w.value, w.unit
+                );
             }
         }
         for h in &report.hosts {
@@ -1226,6 +1426,7 @@ mod tests {
             slow_load_secs: vec![0.5, 1.0, 2.0],
             backlog_sample_ns: 10_000_000_000,
             stretch: None,
+            moved: None,
         }
     }
 
@@ -1244,6 +1445,8 @@ mod tests {
             bytes,
             data_wait_ns: 0,
             error: None,
+            guest: false,
+            of_moved: false,
         }
     }
 
@@ -1356,6 +1559,8 @@ mod tests {
             recorded_start_ns: rec,
             recorded_end_ns: rec + S / 4,
             end_ns: end,
+            bytes: 0,
+            moved: false,
         };
         let run = EngineRun {
             engine: 1,
@@ -1416,6 +1621,8 @@ mod tests {
                 recorded_start_ns: t.1,
                 recorded_end_ns: t.2,
                 end_ns: t.3,
+                bytes: 0,
+                moved: false,
             }],
             planned_ops: 1, // more to come: the window ends at its set end
             end_ns: t.3.unwrap_or(0),

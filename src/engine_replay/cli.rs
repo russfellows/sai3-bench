@@ -3,15 +3,15 @@
 use super::buffers::{free_memory, limit_generator_threads};
 use super::core::{CoreConfig, EnginePlan, Timing};
 use super::direct::DirectCheck;
+use super::multi::HostLink;
 use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams, Threads};
 use super::report::{
     build_report, render_text, write_json, write_log, Ending, ReplayLog, ReportSettings,
 };
 use super::start::StartRange;
 use super::store::S3dlioStore;
-use super::trace::{load_trace, OpKind, TraceOptions};
-use super::multi::HostLink;
 use super::trace::Trace;
+use super::trace::{load_trace, OpKind, TraceOptions};
 use super::virtual_driver::{finish_stretch, run_virtual, stretch_ends, SimMode, StretchEnds};
 use super::{check_complete, ClientLimited, EngineRun, Stretch};
 use crate::constants::*;
@@ -118,6 +118,25 @@ pub struct EngineReplayArgs {
     /// Report: interval of the write backlog samples, in seconds [default: 10]
     #[arg(long, value_name = "SECS")]
     pub backlog_sample_secs: Option<u64>,
+
+    /// Returns that land on another node: this share of the loads (0 to 1) moves, chosen by --moved-seed
+    #[arg(long, value_name = "F")]
+    pub moved_share: Option<f64>,
+    /// Seed of the choice of moved loads [default: 0]
+    #[arg(long, value_name = "N")]
+    pub moved_seed: Option<u64>,
+    /// Where a moved load's data is: per-node (recomputed on the receiving node) or shared (read from shared storage)
+    #[arg(long, value_enum)]
+    pub moved_storage: Option<super::moved::MovedStorage>,
+    /// Tokens per second the GPU recomputes (per-node moved returns, and the GPU time saved)
+    #[arg(long, value_name = "T")]
+    pub recompute_tokens_per_sec: Option<f64>,
+    /// Where the recompute speed comes from, for the report
+    #[arg(long, value_name = "TEXT")]
+    pub recompute_source: Option<String>,
+    /// Bytes of cached data per token
+    #[arg(long, value_name = "B")]
+    pub kv_bytes_per_token: Option<u64>,
 }
 
 impl EngineReplayArgs {
@@ -177,6 +196,7 @@ pub fn engine_setups(
             number: n,
             start_point_ns: range.start_ns_of(u64::from(n - 1)),
             delay_ns: range.delay_ns_of(u64::from(n - 1)),
+            guest_of: None,
         })
         .collect())
 }
@@ -467,6 +487,15 @@ pub fn report_settings(args: &EngineReplayArgs) -> Result<ReportSettings> {
             .unwrap_or(DEFAULT_REPORT_BACKLOG_SAMPLE_SECS) as i64
             * 1_000_000_000,
         stretch,
+        moved: super::moved::MovedSettings::from_options(
+            args.moved_share,
+            args.moved_seed,
+            args.moved_storage,
+            args.recompute_tokens_per_sec,
+            args.kv_bytes_per_token,
+            args.recompute_source.clone(),
+            args.engine_timing.unwrap_or(TimingArg::Paced) == TimingArg::Paced,
+        )?,
     })
 }
 
@@ -492,15 +521,43 @@ pub fn run_engines(
         continue_on_error,
         ..
     } = p;
-    let (reads, writes, writes_ahead, timing, stop, stretch, continue_on_error) =
-        (*reads, *writes, *writes_ahead, *timing, *stop, *stretch, *continue_on_error);
-    let setups: Vec<EngineSetup> = setups.iter().filter(|s| only.contains(&s.number)).copied().collect();
+    let (reads, writes, writes_ahead, timing, stop, stretch, continue_on_error) = (
+        *reads,
+        *writes,
+        *writes_ahead,
+        *timing,
+        *stop,
+        *stretch,
+        *continue_on_error,
+    );
+    let mut setups: Vec<EngineSetup> = setups
+        .iter()
+        .filter(|s| only.contains(&s.number))
+        .copied()
+        .collect();
+    // The receiving node keeps what a moved request computed: a guest engine on the receiving engine's host
+    // replays those writes on the home engine's timeline.
+    if let Some(m) = &p.settings.moved {
+        let total = p.setups.len() as u32;
+        for (receiver, home) in m.guests(total, &only) {
+            let h = p.setups[home as usize - 1];
+            setups.push(EngineSetup {
+                number: receiver,
+                guest_of: Some(home),
+                ..h
+            });
+        }
+    }
+    let moved = p.settings.moved.clone();
     let n_engines = setups.len() as u32;
     let (link, combine, interrupt, start) = match hosts {
         Hosts::Alone => (None, None, None, None),
-        Hosts::Several { link, combine, interrupt, start } => {
-            (Some(link), Some(combine), Some(interrupt), Some(start))
-        }
+        Hosts::Several {
+            link,
+            combine,
+            interrupt,
+            start,
+        } => (Some(link), Some(combine), Some(interrupt), Some(start)),
     };
     let several = link.is_some();
     let mut report_file = None;
@@ -511,15 +568,15 @@ pub fn run_engines(
         let configs: Vec<(u32, CoreConfig)> = setups
             .iter()
             .map(|s| {
-                let cfg = CoreConfig {
+                let cfg = super::real_driver::core_config(
+                    s,
                     reads,
                     writes,
                     timing,
-                    start_point: s.start_point_ns,
-                    delay: s.delay_ns,
-                    stop_issuing_at: stop.map(|d| d.as_nanos() as i64),
-                    stretch: stretch.map(|s| s.range()),
-                };
+                    stop,
+                    stretch,
+                    moved.as_ref(),
+                );
                 (s.number, cfg)
             })
             .collect();
@@ -575,6 +632,7 @@ pub fn run_engines(
             interrupt: None,
             link,
             start,
+            moved: moved.clone(),
         };
         let m = params.memory();
         println!(

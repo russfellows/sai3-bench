@@ -87,6 +87,30 @@ pub struct CoreConfig {
     /// A part of the recording to find the actual begin and end of: from and to, ns of recorded time after the
     /// starting point
     pub stretch: Option<(i64, i64)>,
+    /// Returns that land on another node (see `super::moved`), if any
+    pub moved: Option<Moved>,
+}
+
+/// Loads of a home engine that land on another node, and what that means for this plan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moved {
+    /// Which loads move: see [`super::moved::is_moved`]
+    pub rule: super::moved::MoveRule,
+    /// The home engine (its number decides which loads move)
+    pub home: u32,
+    pub role: MovedRole,
+}
+
+/// What the plan replays of the moved loads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MovedRole {
+    /// The home engine with storage on each node: a moved load reads nothing; its clock waits this many ns per byte
+    /// the load would have read (the recompute on the receiving node)
+    HomeRecomputes { ns_per_byte: f64 },
+    /// The home engine with shared storage: a moved load reads as before (from the receiving node), it is only marked
+    HomeShared,
+    /// The receiving node: only the writes of the moved requests, at their recorded times on the home engine's clock
+    Guest,
 }
 
 /// What must have happened before the engine is at a recorded time.
@@ -111,6 +135,10 @@ pub struct LoadPlan {
     pub rec_end: i64,
     reads_off: u32,
     reads_len: u32,
+    /// It landed on another node (see [`Moved`])
+    pub moved: bool,
+    /// The home engine waits this long instead of reading (ns); 0 when it reads
+    pub recompute_ns: i64,
 }
 
 impl LoadPlan {
@@ -145,6 +173,11 @@ pub struct EnginePlan {
     dep_count: Vec<u32>,
     /// Begin and end of `cfg.stretch`
     marks: Vec<Mark>,
+    /// Operations that are not done here: they count as done when they are due, without a record
+    skip: Vec<bool>,
+    skipped: usize,
+    /// A write of a request whose load moved to another node
+    of_moved: Vec<bool>,
     /// Loads that began before the starting point and are left out
     pub excluded_loads: usize,
 }
@@ -181,6 +214,8 @@ impl EnginePlan {
                         rec_end: row.end - s,
                         reads_off: 0,
                         reads_len: 0,
+                        moved: false,
+                        recompute_ns: 0,
                     });
                     load_op_lists.push(Vec::new());
                     (loads.len() - 1) as u32
@@ -261,6 +296,49 @@ impl EnginePlan {
                 .collect()
         });
 
+        // Returns that land on another node.
+        let mut skip = vec![false; n];
+        let mut of_moved = vec![false; n];
+        if let Some(m) = cfg.moved {
+            for l in loads.iter_mut() {
+                l.moved = super::moved::is_moved(m.rule, m.home, l.number);
+            }
+            // The writes of the moved requests: those after the start of a moved load and before the next load begins.
+            let mut starts: Vec<(i64, bool)> =
+                loads.iter().map(|l| (l.rec_start, l.moved)).collect();
+            starts.sort_unstable_by_key(|x| x.0);
+            for (p, flag) in of_moved.iter_mut().enumerate() {
+                let row = &rows[ops[p] as usize];
+                let at = starts.partition_point(|x| x.0 <= row.start - s);
+                *flag = row.kind == OpKind::Write && at > 0 && starts[at - 1].1;
+            }
+            match m.role {
+                MovedRole::HomeShared => {}
+                MovedRole::HomeRecomputes { ns_per_byte } => {
+                    for (k, l) in loads.iter_mut().enumerate() {
+                        if l.moved {
+                            let reads = &load_op_lists[k];
+                            let bytes: u64 = reads
+                                .iter()
+                                .map(|&p| rows[ops[p as usize] as usize].bytes)
+                                .sum();
+                            l.recompute_ns = (bytes as f64 * ns_per_byte).round() as i64;
+                            for &p in reads {
+                                skip[p as usize] = true;
+                            }
+                        }
+                    }
+                }
+                MovedRole::Guest => {
+                    // Only the writes of the moved requests
+                    for p in 0..n {
+                        skip[p] = !of_moved[p];
+                    }
+                }
+            }
+        }
+        let skipped = skip.iter().filter(|x| **x).count();
+
         let mut tied_off = vec![0u32; nb + 1];
         for b in 0..nb {
             tied_off[b + 1] = tied_off[b] + tied_count[b];
@@ -317,7 +395,39 @@ impl EnginePlan {
             dep_to,
             dep_count,
             marks,
+            skip,
+            skipped,
+            of_moved,
         })
+    }
+
+    /// Number of operations this engine really does (those of [`total_ops`](Self::total_ops) that are not skipped).
+    pub fn planned_ops(&self) -> usize {
+        self.ops.len() - self.skipped
+    }
+
+    /// A write of a request whose load moved to another node (see [`Moved`]).
+    pub fn is_of_moved(&self, p: u32) -> bool {
+        self.of_moved[p as usize]
+    }
+
+    /// The operation is not done here (see [`Moved`]).
+    pub fn is_skipped(&self, p: u32) -> bool {
+        self.skip[p as usize]
+    }
+
+    /// Bytes the reads of load `k` (dense index) read, or would read.
+    pub fn load_bytes(&self, k: usize) -> u64 {
+        self.load_reads_of(k)
+            .iter()
+            .map(|&p| self.row(p).bytes)
+            .sum()
+    }
+
+    /// Its reads are all skipped: the load is recomputed on another node.
+    pub fn is_skipped_load(&self, k: usize) -> bool {
+        let l = &self.loads[k];
+        l.moved && l.reads_len > 0 && self.load_reads_of(k).iter().all(|&p| self.skip[p as usize])
     }
 
     /// Number of operations this engine replays.
@@ -376,6 +486,8 @@ enum EventKind {
     OpDue(u32),
     /// The begin or end of the stretch: nothing to do, but the driver wants to be there
     Mark,
+    /// The recompute of this moved load (dense index) has ended
+    Recomputed(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -418,6 +530,8 @@ pub struct EngineCore {
     startable_reads: BTreeSet<u32>,
     startable_writes: BTreeSet<u32>,
     startable_deletes: BTreeSet<u32>,
+    /// Skipped operations that can count as done, with the time at which they could
+    skippable: Vec<(u32, i64)>,
     /// Times the free read and write slots became free (`NO_TIME`: free from the start)
     read_slots: Vec<i64>,
     write_slots: Vec<i64>,
@@ -452,6 +566,7 @@ impl EngineCore {
             startable_reads: BTreeSet::new(),
             startable_writes: BTreeSet::new(),
             startable_deletes: BTreeSet::new(),
+            skippable: Vec::new(),
             read_slots: vec![NO_TIME; plan.cfg.reads.max(1)],
             write_slots: vec![NO_TIME; plan.cfg.writes.max(1)],
             running: 0,
@@ -591,6 +706,12 @@ impl EngineCore {
     }
 
     fn make_startable(&mut self, p: u32) {
+        if self.plan.is_skipped(p) {
+            let pu = p as usize;
+            self.skippable
+                .push((p, self.due_at[pu].max(self.ready_at[pu])));
+            return;
+        }
         match self.plan.row(p).kind {
             OpKind::Read => self.startable_reads.insert(p),
             OpKind::Write => self.startable_writes.insert(p),
@@ -603,12 +724,26 @@ impl EngineCore {
     pub fn completed(&mut self, op: u32, now: i64) {
         let kind = self.plan.row(op).kind;
         self.running -= 1;
-        self.done += 1;
         match kind {
             OpKind::Read => self.read_slots.push(now),
             OpKind::Write => self.write_slots.push(now),
             OpKind::Delete => {}
         }
+        self.finish(op, now);
+        self.skip_what_can_be_skipped();
+    }
+
+    /// Skipped operations that can count as done do so, and what they free in turn.
+    fn skip_what_can_be_skipped(&mut self) {
+        while let Some((p, at)) = self.skippable.pop() {
+            self.started[p as usize] = true;
+            self.finish(p, at);
+        }
+    }
+
+    /// Operation `op` is done at `now`: what waits for it is freed.
+    fn finish(&mut self, op: u32, now: i64) {
+        self.done += 1;
         let plan = Arc::clone(&self.plan);
         for &d in
             &plan.dep_to[plan.dep_off[op as usize] as usize..plan.dep_off[op as usize + 1] as usize]
@@ -658,6 +793,19 @@ impl EngineCore {
             match ev.kind {
                 EventKind::LoadStart(k) => {
                     let plan = Arc::clone(&self.plan);
+                    let l = plan.loads[k as usize];
+                    if plan.is_skipped_load(k as usize) {
+                        // Recomputed elsewhere: the load ends when that is done.
+                        self.load_begun[k as usize] = true;
+                        self.push(ev.time + l.recompute_ns, EventKind::Recomputed(k));
+                    } else {
+                        for &p in plan.load_reads_of(k as usize) {
+                            self.make_due(p, ev.time);
+                        }
+                    }
+                }
+                EventKind::Recomputed(k) => {
+                    let plan = Arc::clone(&self.plan);
                     for &p in plan.load_reads_of(k as usize) {
                         self.make_due(p, ev.time);
                     }
@@ -665,6 +813,7 @@ impl EngineCore {
                 EventKind::OpDue(p) => self.make_due(p, ev.time),
                 EventKind::Mark => {}
             }
+            self.skip_what_can_be_skipped();
         }
         // Whatever was due before the stop still runs. Cutting off a load that is under way would
         // leave the slowest loads out of the report.

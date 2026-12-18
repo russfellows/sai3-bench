@@ -12,6 +12,7 @@ use super::buffers::{
 };
 use super::core::{CoreConfig, EngineCore, EnginePlan, StartOp, Timing};
 use super::folder::{read_folder, FolderEntry};
+use super::multi::{host_clock_ns, LocalEvent, Remote};
 use super::report::ReplayLog;
 use super::store::EngineStore;
 use super::trace::{objects_present_at, OpKind, Trace};
@@ -23,7 +24,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use super::multi::{host_clock_ns, LocalEvent, Remote};
 
 /// The last part of the wait for a common start is spent awake, so that it ends on time.
 const START_SPIN: Duration = Duration::from_millis(2);
@@ -38,6 +38,47 @@ pub struct EngineSetup {
     pub start_point_ns: i64,
     /// The engine's clock starts this much after the replay (ns); see [`super::start`]
     pub delay_ns: i64,
+    /// A guest: on the node of engine `number`, the writes of the requests of this home engine that moved there (see
+    /// `super::moved`). Its starting point and clock are the home engine's; its folder is `engine-NNNN-moved`.
+    pub guest_of: Option<u32>,
+}
+
+impl EngineSetup {
+    /// URI of its folder.
+    pub fn folder(&self, target: &str) -> String {
+        match self.guest_of {
+            None => engine_folder(target, self.number),
+            Some(_) => format!("{}-moved", engine_folder(target, self.number)),
+        }
+    }
+}
+
+/// The configuration of the core of `s`. A guest replays at the recorded times and has no stretch of its own: it stops
+/// with the others.
+pub fn core_config(
+    s: &EngineSetup,
+    reads: usize,
+    writes: usize,
+    timing: Timing,
+    stop: Option<Duration>,
+    stretch: Option<Stretch>,
+    moved: Option<&super::moved::MovedSettings>,
+) -> CoreConfig {
+    let guest = s.guest_of.is_some();
+    CoreConfig {
+        reads,
+        writes,
+        timing: if guest { Timing::Recorded } else { timing },
+        start_point: s.start_point_ns,
+        delay: s.delay_ns,
+        stop_issuing_at: stop.map(|d| d.as_nanos() as i64),
+        stretch: if guest {
+            None
+        } else {
+            stretch.map(|s| s.range())
+        },
+        moved: moved.map(|m| m.for_engine(s.number, s.guest_of)),
+    }
 }
 
 /// What a real run needs.
@@ -66,6 +107,8 @@ pub struct RealParams {
     /// On several hosts: called when everything is ready, just before the clock would start. Returns when to start, ns
     /// since the Unix epoch on this host's clock ([`super::multi::host_clock_ns`]).
     pub start: Option<Box<dyn FnOnce() -> Result<i64> + Send>>,
+    /// Returns that land on another node, if any
+    pub moved: Option<super::moved::MovedSettings>,
 }
 
 impl RealParams {
@@ -116,7 +159,8 @@ pub async fn verify_start_state(
     target: &str,
     engines: &[EngineSetup],
 ) -> Result<()> {
-    for e in engines {
+    // A guest's folder starts empty: what it writes is never read in this replay.
+    for e in engines.iter().filter(|e| e.guest_of.is_none()) {
         let folder = engine_folder(target, e.number);
         let expected: BTreeMap<String, u64> = objects_present_at(trace, e.start_point_ns)
             .into_iter()
@@ -369,7 +413,9 @@ async fn listen_to_others(mut from_others: watch::Receiver<Remote>, shared: Arc<
         match remote {
             Remote::Nothing | Remote::Failed(_) => {}
             Remote::AllDone => {
-                together.stop.send_replace(AllStop::Finished(shared.now_ns()));
+                together
+                    .stop
+                    .send_replace(AllStop::Finished(shared.now_ns()));
             }
             Remote::TooSlow(engine) => {
                 let mut first = together.too_slow.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,15 +433,15 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     // Plans are built before the clock starts.
     let mut plans = Vec::new();
     for e in &params.engines {
-        let cfg = CoreConfig {
-            reads: params.reads,
-            writes: params.writes,
-            timing: params.timing,
-            start_point: e.start_point_ns,
-            delay: e.delay_ns,
-            stop_issuing_at: params.stop_issuing_at.map(|d| d.as_nanos() as i64),
-            stretch: params.stretch.map(|s| s.range()),
-        };
+        let cfg = core_config(
+            e,
+            params.reads,
+            params.writes,
+            params.timing,
+            params.stop_issuing_at,
+            params.stretch,
+            params.moved.as_ref(),
+        );
         plans.push((
             *e,
             Arc::new(EnginePlan::build(Arc::clone(&params.trace), cfg)?),
@@ -476,14 +522,20 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     let started_at_ns = host_clock_ns();
     if params.link.is_some() {
         // In the log of each host, on its real clock: how far apart the hosts started can be checked from outside.
-        let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        println!("  engine clocks started at {} ns since the Unix epoch (real clock)", real.as_nanos());
+        let real = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        println!(
+            "  engine clocks started at {} ns since the Unix epoch (real clock)",
+            real.as_nanos()
+        );
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     let shared = Arc::new(Shared {
         together: params.stretch.map(|stretch| Together {
             stretch,
-            left: AtomicUsize::new(engines.len()),
+            // Guests have no stretch of their own
+            left: AtomicUsize::new(engines.iter().filter(|e| e.0.guest_of.is_none()).count()),
             stop: watch::channel(AllStop::No).0,
             too_slow: Mutex::new(None),
             to_others: params.link.as_ref().map(|l| l.to_others.clone()),
@@ -554,7 +606,10 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         .join()
         .map_err(|_| anyhow!("the log thread panicked"))?;
     for r in records {
-        if let Some(run) = runs.iter_mut().find(|x| x.engine == r.engine) {
+        if let Some(run) = runs
+            .iter_mut()
+            .find(|x| x.engine == r.engine && x.guest_of.is_some() == r.guest)
+        {
             run.end_ns = run.end_ns.max(r.end_ns);
             run.ops.push(r);
         }
@@ -577,7 +632,7 @@ async fn engine_task(
     target: String,
     continue_on_error: bool,
 ) -> Result<EngineRun> {
-    let folder = engine_folder(&target, setup.number);
+    let folder = setup.folder(&target);
     let (dtx, mut drx) = mpsc::unbounded_channel::<Done>();
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let timer = PreciseTimer::global();
@@ -588,14 +643,18 @@ async fn engine_task(
         engine: setup.number,
         start_point_ns: setup.start_point_ns,
         delay_ns: setup.delay_ns,
-        planned_ops: plan.total_ops() as u64,
+        planned_ops: plan.planned_ops() as u64,
         excluded_loads: plan.excluded_loads as u64,
+        guest_of: setup.guest_of,
         ..Default::default()
     };
     let mut stuck = false;
     // With a stretch: this engine has finished its own, and what the engines do together
     let together = shared.together.as_ref();
-    let limit = together.map(|t| t.stretch.limit_ns(setup.delay_ns));
+    // A guest stops with the others, but has no stretch of its own to finish
+    let limit = together
+        .filter(|_| setup.guest_of.is_none())
+        .map(|t| t.stretch.limit_ns(setup.delay_ns));
     let mut stretch_done = false;
     let mut given_up = false;
     let mut all_stop = together.map(|t| t.stop.subscribe());
@@ -636,10 +695,14 @@ async fn engine_task(
             let dtx = dtx.clone();
             let start_op = *s;
             let engine = setup.number;
+            let guest = setup.guest_of.is_some();
+            let of_moved = plan.is_of_moved(s.op);
             let recorded_ns = plan.belongs_to(s.op);
             tasks.spawn(async move {
                 let mut record = run_one(&shared, engine, start_op, row, uri, prep).await;
                 record.recorded_ns = recorded_ns;
+                record.guest = guest;
+                record.of_moved = of_moved;
                 let _ = dtx.send(Done {
                     op: start_op.op,
                     record,
@@ -751,6 +814,8 @@ async fn engine_task(
             run.loads.push(LoadRecord {
                 engine: setup.number,
                 number: l.number,
+                moved: l.moved,
+                bytes: plan.load_bytes(k),
                 reads: l.reads(),
                 start_ns: start,
                 recorded_start_ns: l.rec_start,
@@ -827,6 +892,8 @@ async fn run_one(
         bytes: row.bytes,
         data_wait_ns,
         error: result.err().map(|e| format!("{e:#}")),
+        guest: false,
+        of_moved: false,
     }
 }
 
@@ -856,6 +923,7 @@ mod tests {
             delay: 1_000_000_000,
             stop_issuing_at: None,
             stretch: None,
+            moved: None,
         };
         let plan = Arc::new(EnginePlan::build(Arc::new(trace), cfg).unwrap());
         let core = EngineCore::new(Arc::clone(&plan));
@@ -904,6 +972,7 @@ mod tests {
             delay: 0,
             stop_issuing_at: None,
             stretch: None,
+            moved: None,
         };
         let plan = Arc::new(EnginePlan::build(Arc::new(trace), cfg).unwrap());
         let core = EngineCore::new(Arc::clone(&plan));

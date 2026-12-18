@@ -45,6 +45,12 @@ All notable changes to sai3-bench are documented in this file.
   host's clock is measured with probes and reported with its uncertainty. One `engine_replay` stage per job. The
   controller makes one report from everything the engines did, with each host's part and the worst host, and writes
   `engine_replay_report.json`. See "Engine replay on several hosts" in docs/USAGE.md.
+- **Returns on another node** in engine replay (`--moved-share`, `--moved-seed`, `--moved-storage per-node|shared`,
+  `--recompute-tokens-per-sec`, `--kv-bytes-per-token`, `--recompute-source`; the same as stage settings). A stated
+  share of the loads lands on another node, chosen by seed, engine and load only. On per-node storage the load is
+  recomputed (no reads, the clock waits the recompute time) and the receiving node writes what the request wrote into
+  `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
+  GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
   trace the way an inference engine that loads cached data before it computes would issue it: a
   *load* (all the GETs with one load number, the `thread` column of a GET) is read with a few reads at

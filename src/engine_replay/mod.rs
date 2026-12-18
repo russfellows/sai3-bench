@@ -18,11 +18,12 @@ pub mod cli;
 pub mod core;
 pub mod direct;
 mod folder;
+pub mod moved;
+pub mod multi;
 pub mod prefill;
 pub mod real_driver;
 pub mod report;
 pub mod start;
-pub mod multi;
 pub mod store;
 pub mod trace;
 pub mod virtual_driver;
@@ -55,6 +56,12 @@ pub struct OpRecord {
     pub data_wait_ns: i64,
     /// The error, if the operation failed
     pub error: Option<String>,
+    /// Done by a guest engine (the receiving node of moved requests), not by the engine of that number
+    #[serde(default)]
+    pub guest: bool,
+    /// A write of a request whose load moved to another node
+    #[serde(default)]
+    pub of_moved: bool,
 }
 
 /// A load as it happened.
@@ -73,6 +80,12 @@ pub struct LoadRecord {
     pub recorded_end_ns: i64,
     /// Actual end (end of the last read), when all its reads ended
     pub end_ns: Option<i64>,
+    /// It landed on another node (see `moved`)
+    #[serde(default)]
+    pub moved: bool,
+    /// Bytes its reads would read
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 impl LoadRecord {
@@ -124,6 +137,9 @@ pub struct EngineRun {
     /// When it began and ended the measured stretch of the recording (`--recorded-duration`), if it did
     pub stretch_begin_ns: Option<i64>,
     pub stretch_end_ns: Option<i64>,
+    /// A guest (see `real_driver::EngineSetup::guest_of`): the receiving node of this home engine's moved requests
+    #[serde(default)]
+    pub guest_of: Option<u32>,
 }
 
 impl EngineRun {

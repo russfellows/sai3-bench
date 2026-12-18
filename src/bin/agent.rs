@@ -3478,6 +3478,12 @@ async fn engine_replay_stage(
         return Err("engine replay: `prefill` needs `present` and a target (not `simulate`)".to_string());
     }
     let range = engine_range(total, hosts as u32, index as u32);
+    // Moved returns on each node's own storage must land on another host.
+    let per_node = stage.args.moved_share.unwrap_or(0.0) > 0.0
+        && stage.args.moved_storage == Some(sai3_bench::engine_replay::moved::MovedStorage::PerNode);
+    if per_node {
+        sai3_bench::engine_replay::moved::check_hosts(total, hosts as u32).map_err(|e| format!("engine replay: {e:#}"))?;
+    }
     let to_controller = |m: &ToController| LiveStats {
         agent_id: agent_id.to_string(),
         status: 2,

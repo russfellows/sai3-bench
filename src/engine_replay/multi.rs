@@ -171,12 +171,18 @@ pub fn merge(hosts: Vec<HostResult>, problems: &[String], settings: &ReportSetti
     let parts: Vec<HostReport> = hosts
         .iter()
         .map(|h| {
-            let engines: Vec<_> = h
+            // A host's own engines; its guests write for others.
+            let own: Vec<EngineRun> = h
                 .runs
+                .iter()
+                .filter(|r| r.guest_of.is_none())
+                .cloned()
+                .collect();
+            let engines: Vec<_> = own
                 .iter()
                 .map(|r| engine_report(std::slice::from_ref(r), settings, Some(r)))
                 .collect();
-            let overall = engine_report(&h.runs, settings, None);
+            let overall = engine_report(&own, settings, None);
             HostReport {
                 agent: h.agent.clone(),
                 first_engine: h.first_engine,
@@ -191,7 +197,9 @@ pub fn merge(hosts: Vec<HostResult>, problems: &[String], settings: &ReportSetti
             }
         })
         .collect();
-    let runs: Vec<EngineRun> = hosts.into_iter().flat_map(|h| h.runs).collect();
+    let mut runs: Vec<EngineRun> = hosts.into_iter().flat_map(|h| h.runs).collect();
+    // The guests after the engines, as the report wants them
+    runs.sort_by_key(|r| r.guest_of.is_some());
     let ending = Ending {
         error: (!wrong.is_empty()).then(|| wrong.join("; also: ")),
         direct_io,
@@ -662,94 +670,199 @@ mod tests {
         assert_eq!(engine_range(16, 4, 1), 5..=8);
     }
 
-    /// The same engines on 1, 2 and 4 hosts: the same work, the same report.
-    #[test]
-    fn the_number_of_hosts_changes_nothing() {
-        use super::super::cli::{prepare, run_engines, EngineReplayArgs, Hosts};
+    /// The engines of `p` on `hosts` hosts, as the controller joins them: the report (without the hosts' parts) and
+    /// everything the engines did.
+    fn on_hosts(
+        p: &super::super::cli::Prepared,
+        args: &super::super::cli::EngineReplayArgs,
+        hosts: u32,
+    ) -> (Report, Vec<EngineRun>) {
+        use super::super::cli::{run_engines, Hosts};
         use super::super::virtual_driver::StretchEnds;
+        let total = p.setups.len() as u32;
+        let link = || {
+            let (tx, _) = mpsc::unbounded_channel();
+            let (_, rx) = watch::channel(Remote::Nothing);
+            let (_, interrupt) = watch::channel(false);
+            (
+                HostLink {
+                    to_others: tx,
+                    from_others: rx,
+                },
+                interrupt,
+            )
+        };
+        // First passes of all hosts, then the second with all of them together.
+        let ends = (0..hosts)
+            .map(|i| {
+                let mine = std::cell::Cell::new(StretchEnds::default());
+                let probe = |e: StretchEnds| {
+                    mine.set(e);
+                    anyhow::bail!("first pass only")
+                };
+                let (link, interrupt) = link();
+                let several = Hosts::Several {
+                    link,
+                    combine: &probe,
+                    interrupt,
+                    start: Box::new(|| Ok(0)),
+                };
+                let _ = run_engines(p, engine_range(total, hosts, i), None, args, several);
+                mine.get()
+            })
+            .reduce(StretchEnds::with)
+            .unwrap();
+        let results: Vec<HostResult> = (0..hosts)
+            .map(|i| {
+                let range = engine_range(total, hosts, i);
+                let all = |_: StretchEnds| Ok(ends);
+                let (link, interrupt) = link();
+                let several = Hosts::Several {
+                    link,
+                    combine: &all,
+                    interrupt,
+                    start: Box::new(|| Ok(0)),
+                };
+                let (runs, ending, _) = run_engines(p, range.clone(), None, args, several).unwrap();
+                HostResult {
+                    agent: format!("host-{i}"),
+                    first_engine: *range.start(),
+                    last_engine: *range.end(),
+                    runs,
+                    error: ending.error,
+                    direct_io: ending.direct_io,
+                    cannot_keep_up: ending.cannot_keep_up,
+                    started_at_ns: None,
+                    skipped_rows: 0,
+                    clock_offset_ns: None,
+                    clock_uncertainty_ns: None,
+                }
+            })
+            .collect();
+        let mut runs: Vec<EngineRun> = results.iter().flat_map(|h| h.runs.clone()).collect();
+        runs.sort_by_key(|r| (r.guest_of.is_some(), r.engine));
+        let mut report = merge(results, &[], &p.settings);
+        report.hosts.clear();
+        report.worst_hosts.clear();
+        (report, runs)
+    }
+
+    fn example_args(stretch: bool) -> super::super::cli::EngineReplayArgs {
+        super::super::cli::EngineReplayArgs {
+            engines: Some(16),
+            simulate: Some("recorded".into()),
+            start_from: Some(std::time::Duration::from_secs(0)),
+            start_to: Some(std::time::Duration::from_secs(60)),
+            recorded_duration: stretch.then(|| std::time::Duration::from_secs(20)),
+            ..Default::default()
+        }
+    }
+
+    fn prepared(
+        args: &super::super::cli::EngineReplayArgs,
+    ) -> (tempfile::TempDir, super::super::cli::Prepared) {
         let dir = tempfile::tempdir().unwrap();
         let trace = dir.path().join("t.tsv");
         std::fs::write(&trace, example_trace()).unwrap();
+        let p = super::super::cli::prepare(&trace, false, false, false, args)
+            .unwrap()
+            .unwrap();
+        (dir, p)
+    }
+
+    /// The same engines on 1, 2 and 4 hosts: the same work, the same report.
+    #[test]
+    fn the_number_of_hosts_changes_nothing() {
         for stretch in [false, true] {
-            let args = EngineReplayArgs {
-                engines: Some(16),
-                simulate: Some("recorded".into()),
-                start_from: Some(std::time::Duration::from_secs(0)),
-                start_to: Some(std::time::Duration::from_secs(60)),
-                recorded_duration: stretch.then(|| std::time::Duration::from_secs(20)),
-                ..Default::default()
-            };
-            let p = prepare(&trace, false, false, false, &args)
-                .unwrap()
-                .unwrap();
-            let report_of = |hosts: u32| {
-                // First passes of all hosts, then the second with all of them together.
-                let ends = (0..hosts)
-                    .map(|i| {
-                        let mine = std::cell::Cell::new(StretchEnds::default());
-                        let probe = |e: StretchEnds| {
-                            mine.set(e);
-                            anyhow::bail!("first pass only")
-                        };
-                        let (tx, _) = mpsc::unbounded_channel();
-                        let (_, rx) = watch::channel(Remote::Nothing);
-                        let (_, interrupt) = watch::channel(false);
-                        let hosts_ = Hosts::Several {
-                            link: HostLink {
-                                to_others: tx,
-                                from_others: rx,
-                            },
-                            combine: &probe,
-                            interrupt,
-                            start: Box::new(|| Ok(0)),
-                        };
-                        let _ = run_engines(&p, engine_range(16, hosts, i), None, &args, hosts_);
-                        mine.get()
-                    })
-                    .reduce(StretchEnds::with)
-                    .unwrap();
-                let results: Vec<HostResult> = (0..hosts)
-                    .map(|i| {
-                        let range = engine_range(16, hosts, i);
-                        let all = |_: StretchEnds| Ok(ends);
-                        let (tx, _) = mpsc::unbounded_channel();
-                        let (_, rx) = watch::channel(Remote::Nothing);
-                        let (_, interrupt) = watch::channel(false);
-                        let hosts_ = Hosts::Several {
-                            link: HostLink {
-                                to_others: tx,
-                                from_others: rx,
-                            },
-                            combine: &all,
-                            interrupt,
-                            start: Box::new(|| Ok(0)),
-                        };
-                        let (runs, ending, _) =
-                            run_engines(&p, range.clone(), None, &args, hosts_).unwrap();
-                        HostResult {
-                            agent: format!("host-{i}"),
-                            first_engine: *range.start(),
-                            last_engine: *range.end(),
-                            runs,
-                            error: ending.error,
-                            direct_io: ending.direct_io,
-                            cannot_keep_up: ending.cannot_keep_up,
-                            started_at_ns: None,
-                            skipped_rows: 0,
-                            clock_offset_ns: None,
-                            clock_uncertainty_ns: None,
-                        }
-                    })
-                    .collect();
-                let mut report = merge(results, &[], &p.settings);
-                report.hosts.clear();
-                report.worst_hosts.clear();
-                report
-            };
-            let one = report_of(1);
+            let args = example_args(stretch);
+            let (_dir, p) = prepared(&args);
+            let (one, _) = on_hosts(&p, &args, 1);
             assert!(one.planned_ops > 0 && one.engines.len() == 16);
-            assert_eq!(report_of(2), one, "2 hosts, stretch {stretch}");
-            assert_eq!(report_of(4), one, "4 hosts, stretch {stretch}");
+            assert_eq!(on_hosts(&p, &args, 2).0, one, "2 hosts, stretch {stretch}");
+            assert_eq!(on_hosts(&p, &args, 4).0, one, "4 hosts, stretch {stretch}");
+        }
+    }
+
+    /// Test 7: returns that land on another node are the same loads on any number of hosts. On storage of each node,
+    /// the reads drop by exactly the moved loads, each of which takes its recompute time, and the receiving nodes write
+    /// what those requests wrote; on shared storage nothing changes but the count.
+    #[test]
+    fn returns_on_another_node() {
+        use super::super::moved::MovedStorage;
+        // 1000 tokens/s at 4096 bytes per token: a read of 4096 bytes takes 1 ms to recompute.
+        let with = |share: f64, storage: MovedStorage, stretch: bool| {
+            super::super::cli::EngineReplayArgs {
+                moved_share: Some(share),
+                moved_seed: Some(42),
+                moved_storage: Some(storage),
+                recompute_tokens_per_sec: Some(1000.0),
+                kv_bytes_per_token: Some(4096),
+                recompute_source: Some("a test".into()),
+                ..example_args(stretch)
+            }
+        };
+        let reads = |runs: &[EngineRun]| -> u64 {
+            let homes = runs.iter().filter(|r| r.guest_of.is_none());
+            homes
+                .flat_map(|r| &r.ops)
+                .filter(|o| o.kind == super::super::trace::OpKind::Read)
+                .count() as u64
+        };
+        let (_dir, p0) = prepared(&with(0.0, MovedStorage::PerNode, false));
+        let (none, runs0) = on_hosts(&p0, &with(0.0, MovedStorage::PerNode, false), 1);
+        assert!(none.moved.is_none());
+        for share in [0.1, 1.0] {
+            for storage in [MovedStorage::PerNode, MovedStorage::Shared] {
+                for stretch in [false, true] {
+                    let args = with(share, storage, stretch);
+                    let (_dir, p) = prepared(&args);
+                    let (one, runs) = on_hosts(&p, &args, 1);
+                    for hosts in [2, 4] {
+                        let (several, runs_n) = on_hosts(&p, &args, hosts);
+                        assert_eq!(
+                            several, one,
+                            "{share} {storage:?} stretch {stretch} on {hosts} hosts"
+                        );
+                        assert_eq!(
+                            runs_n, runs,
+                            "{share} {storage:?} stretch {stretch} on {hosts} hosts"
+                        );
+                    }
+                    if stretch {
+                        continue;
+                    }
+                    // The whole trace: every load runs, so the counts can be compared exactly.
+                    let m = one.moved.clone().unwrap();
+                    let homes = runs.iter().filter(|r| r.guest_of.is_none());
+                    let moved: Vec<&super::super::LoadRecord> =
+                        homes.flat_map(|r| &r.loads).filter(|l| l.moved).collect();
+                    assert!(m.loads > 0 && m.loads == moved.len() as u64);
+                    match storage {
+                        MovedStorage::PerNode => {
+                            assert_eq!(reads(&runs), reads(&runs0) - m.reads_not_issued, "{share}");
+                            for l in &moved {
+                                assert_eq!(
+                                    l.end_ns.unwrap() - l.start_ns,
+                                    (l.bytes as f64 * 1e9 / 4_096_000.0).round() as i64
+                                );
+                            }
+                            // Each request of the trace writes one object
+                            assert_eq!(m.extra_writes, m.loads, "{share}");
+                            assert_eq!(m.home_writes_kept, m.extra_writes, "{share}");
+                            if share == 1.0 {
+                                assert_eq!(reads(&runs), 0);
+                            }
+                        }
+                        MovedStorage::Shared => {
+                            assert_eq!(one.overall.counts, none.overall.counts);
+                            assert_eq!(
+                                (m.reads_not_issued, m.extra_writes, m.home_writes_kept),
+                                (0, 0, 0)
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -948,6 +1061,7 @@ mod tests {
             slow_load_secs: vec![],
             backlog_sample_ns: 1,
             stretch: Some(stretch),
+            moved: None,
         };
         for hosts in [
             vec![host("a", 3), host("b", 1)],

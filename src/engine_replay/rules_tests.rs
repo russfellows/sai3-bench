@@ -29,6 +29,7 @@ fn cfg(reads: usize, writes: usize, timing: Timing) -> CoreConfig {
         delay: 0,
         stop_issuing_at: None,
         stretch: None,
+        moved: None,
     }
 }
 
@@ -511,6 +512,7 @@ fn report_of(s: Stretch, out: &StretchOutcome) -> Report {
         slow_load_secs: vec![0.5],
         backlog_sample_ns: 0,
         stretch: Some(s),
+        moved: None,
     };
     let ending = Ending {
         cannot_keep_up: out.cannot_keep_up.clone(),
@@ -1051,6 +1053,7 @@ fn check_against_naive(seed: u64, timing: Timing, mode: SimMode) {
         delay,
         stop_issuing_at: None,
         stretch: None,
+        moved: None,
     };
     let plan = Arc::new(EnginePlan::build(Arc::new(trace), c).unwrap());
     // durations in recorded order for the operations the engine replays
