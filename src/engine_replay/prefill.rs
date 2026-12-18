@@ -24,7 +24,7 @@ use super::direct::DirectCheck;
 use super::folder::{local_path, read_folder, FolderEntry};
 use super::real_driver::{engine_folder, EngineSetup, Threads};
 use super::store::{EngineStore, S3dlioStore};
-use super::trace::{check_object_name, load_trace, TraceOptions};
+use super::trace::{check_object_name, load_trace, part_name, part_sizes, TraceOptions};
 use crate::constants::{PREFILL_FREE_SPACE_MARGIN_BYTES, PREFILL_WRITES_AT_ONCE};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
@@ -72,6 +72,13 @@ pub struct PrefillArgs {
     /// Only these engines (a host's share of a replay on several hosts); all if None
     #[arg(skip)]
     pub only: Option<std::ops::RangeInclusive<u32>>,
+
+    /// One engine on several GPUs: the parts NAME.gpuK of each object (the same as in the replay)
+    #[arg(long, value_name = "G")]
+    pub gpus_per_engine: Option<u32>,
+    /// 1: the cache is stored once for all GPUs (the same as in the replay)
+    #[arg(long, value_name = "N")]
+    pub store_ranks: Option<u32>,
 }
 
 /// The objects listed for each minute.
@@ -235,6 +242,7 @@ pub async fn prefill(
     if args.clear && args.op_log.is_none() {
         bail!("--clear needs --op-log TRACE: it deletes only files whose names are object names of that trace");
     }
+    let parts = super::cli::parts_per_object(args.gpus_per_engine, args.store_ranks)?;
     let mut setups: Vec<EngineSetup> = engine_setups(args.engines, args.start_from, args.start_to)?;
     if let Some(only) = &args.only {
         setups.retain(|s| only.contains(&s.number));
@@ -247,7 +255,16 @@ pub async fn prefill(
         let objects = list
             .at(minute)
             .with_context(|| format!("engine {:04}", s.number))?;
-        wanted.push((*s, minute, objects));
+        let mut split = Vec::with_capacity(objects.len() * parts as usize);
+        for (name, bytes) in objects {
+            let sizes =
+                part_sizes(bytes, parts).with_context(|| format!("{name} in the present list"))?;
+            for (k, b) in sizes.into_iter().enumerate() {
+                split.push((part_name(&name, k as u32, parts), b));
+            }
+        }
+        split.sort();
+        wanted.push((*s, minute, split));
     }
     let local = local_path(&args.target);
     println!(
@@ -272,6 +289,7 @@ pub async fn prefill(
                     require_load_numbers: false,
                 },
             )?;
+            let t = t.split_for_gpus(parts)?;
             Some(t.objects.iter().map(|o| o.to_string()).collect())
         }
         _ => None,

@@ -53,6 +53,12 @@ All notable changes to sai3-bench are documented in this file.
   host's clock is measured with probes and reported with its uncertainty. One `engine_replay` stage per job. The
   controller makes one report from everything the engines did, with each host's part and the worst host, and writes
   `engine_replay_report.json`. See "Engine replay on several hosts" in docs/USAGE.md.
+- **One engine on several GPUs** in engine replay (`--gpus-per-engine G`, `--store-ranks 1`; the same for
+  `replay-prefill` and as stage settings). Every object becomes G parts `NAME.gpuK` of the recorded size divided by G,
+  rounded up to 4 KiB (the same bytes on every target); every operation one per GPU, each GPU with its own reads and
+  writes at once; a load ends with its last GPU's share. The report adds how far apart the GPUs start and end loads and
+  writes, the slowest GPU, and the most reads at once per GPU and per engine. See "One engine on several GPUs" in
+  docs/USAGE.md.
 - **Returns on another node** in engine replay (`--moved-share`, `--moved-seed`, `--moved-storage per-node|shared`,
   `--recompute-tokens-per-sec`, `--kv-bytes-per-token`, `--recompute-source`; the same as stage settings). A stated
   share of the loads lands on another node, chosen by seed, engine and load only. On per-node storage the load is

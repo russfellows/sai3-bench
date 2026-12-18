@@ -1062,6 +1062,8 @@ mod tests {
             backlog_sample_ns: 1,
             stretch: Some(stretch),
             moved: None,
+            gpus_per_engine: 1,
+            parts_per_object: 1,
         };
         for hosts in [
             vec![host("a", 3), host("b", 1)],

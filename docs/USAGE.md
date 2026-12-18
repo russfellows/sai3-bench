@@ -518,6 +518,32 @@ at once; the report is still written, says that the run is not valid, and names 
 before every operation of its part has ended. A job can have one `engine_replay` stage. With `simulate`, the hosts give
 the same report as one host would.
 
+### One engine on several GPUs
+
+A model spread over G GPUs (tensor parallel) stores its cache in parts: every GPU writes and reads its own part of each
+chunk, and one request makes all of them read at once.
+
+| Option (stage setting) | Meaning |
+|---|---|
+| `--gpus-per-engine G` (`gpus_per_engine`) | 1 (default), 2, 4 or 8 |
+| `--store-ranks 1` (`store_ranks: 1`) | The cache is stored once for all GPUs (a compressed cache, MLA): one object per chunk, as with one GPU |
+
+Every recorded object becomes G objects `NAME.gpu0` to `NAME.gpu{G-1}` in the engine's folder. Each is the recorded size
+divided by G, rounded up to 4 KiB, and the last takes the rest: the bytes are the recorded ones, and the same on every
+target, so that results stay comparable. An object too small for that is refused. Every read, write and delete becomes
+one per GPU, on its own part; the order rules hold for each part. Each GPU has its own reads and writes at once
+(`--reads-per-engine` and `--writes-per-engine` are per GPU), so an engine has up to G times as many. A load's parts are
+due on all GPUs at the same moment; each GPU's share ends with its last part, and the load with the last share.
+`replay-prefill` and the check of what is present take the same options and work on the parts.
+
+The report adds how far apart the GPUs began and ended each load and each write (p50, p99, max), which GPU finished a
+load last and how often, the slowest GPU of each engine, and the most reads at once on one GPU and on one engine.
+
+The only recording of an engine on several GPUs we have is a summary of one capture (four GPUs, seven loads): the GPUs
+began within 2.5 ms and ended within 0.8 ms of each other, loads took about 182 ms, and 16 reads were in flight. A
+replay with `--gpus-per-engine 4` on the same drives can be compared with those figures for plausibility only; it is
+not a check against a replayed recording.
+
 ### Returns on another node
 
 Every engine replay assumes session affinity: a session's requests go to the node that has its cache. A stated share of

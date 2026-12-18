@@ -153,6 +153,8 @@ fn args(dir: &Path, list: &Path, target: &str, engines: u32) -> PrefillArgs {
         op_log: None,
         writes_at_once: 4,
         only: None,
+        gpus_per_engine: None,
+        store_ranks: None,
     }
 }
 

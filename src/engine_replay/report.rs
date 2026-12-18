@@ -47,6 +47,9 @@ pub struct ReportSettings {
     pub stretch: Option<Stretch>,
     /// Returns that land on another node, if any
     pub moved: Option<super::moved::MovedSettings>,
+    /// GPUs per engine, and parts per object (1 when the cache is stored once)
+    pub gpus_per_engine: u32,
+    pub parts_per_object: u32,
 }
 
 impl ReportSettings {
@@ -345,6 +348,38 @@ pub struct Report {
     /// Returns that landed on another node
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved: Option<MovedReport>,
+    /// One engine on several GPUs
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<GpuReport>,
+}
+
+/// One engine on several GPUs (see `Trace::split_for_gpus`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GpuReport {
+    pub gpus_per_engine: u32,
+    /// Parts of each object: the recorded size divided by this, rounded up to 4 KiB, the last part taking the rest
+    /// (the same bytes on every target). 1 when the cache is stored once.
+    pub parts_per_object: u32,
+    /// Measured loads: how far apart the GPUs' first starts and last ends are (ns)
+    pub read_start_spread: Dist,
+    pub read_end_spread: Dist,
+    /// Writes (each recorded write is one part per GPU): the same
+    pub write_start_spread: Dist,
+    pub write_end_spread: Dist,
+    /// For each GPU, the share of the measured loads it finished last
+    pub last_to_finish: Vec<f64>,
+    /// For each engine, the GPU that finished last most often, and how often (share of its loads)
+    pub slowest: Vec<SlowestGpu>,
+    /// The most reads in flight at once: of one GPU, and of one engine
+    pub most_reads_per_gpu: u64,
+    pub most_reads_per_engine: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SlowestGpu {
+    pub engine: u32,
+    pub gpu: u32,
+    pub share: f64,
 }
 
 /// Returns that landed on another node (see `super::moved`).
@@ -456,6 +491,107 @@ pub fn build_report(
             .moved
             .as_ref()
             .map(|m| moved_report(m, runs, guests, &engines_measured(runs, settings))),
+        gpus: (settings.parts_per_object > 1)
+            .then(|| gpu_report(settings, runs, &engines_measured(runs, settings))),
+    }
+}
+
+/// How the GPUs of each engine kept together.
+fn gpu_report(
+    settings: &ReportSettings,
+    runs: &[EngineRun],
+    measured: &std::collections::HashSet<(u32, u32)>,
+) -> GpuReport {
+    use std::collections::BTreeMap;
+    let g = settings.parts_per_object as usize;
+    // (first start, last end) per GPU, of each group of parts
+    type Spans = BTreeMap<(u32, u64), Vec<(i64, i64)>>;
+    let mut reads: Spans = BTreeMap::new();
+    let mut writes: Spans = BTreeMap::new();
+    for o in runs.iter().flat_map(|r| &r.ops) {
+        let (map, key) = match o.kind {
+            OpKind::Read if measured.contains(&(o.engine, o.load)) => {
+                (&mut reads, (o.engine, u64::from(o.load)))
+            }
+            OpKind::Write => (&mut writes, (o.engine, o.idx)),
+            _ => continue,
+        };
+        let spans = map
+            .entry(key)
+            .or_insert_with(|| vec![(i64::MAX, i64::MIN); g]);
+        let s = &mut spans[usize::from(o.gpu)];
+        *s = (s.0.min(o.start_ns), s.1.max(o.end_ns));
+    }
+    let spread = |map: &Spans| -> (Dist, Dist) {
+        let complete = map.values().filter(|s| s.iter().all(|x| x.0 != i64::MAX));
+        let (starts, ends): (Vec<i64>, Vec<i64>) = complete
+            .map(|s| {
+                let first = s.iter().map(|x| x.0);
+                let last = s.iter().map(|x| x.1);
+                (
+                    first.clone().max().unwrap_or(0) - first.min().unwrap_or(0),
+                    last.clone().max().unwrap_or(0) - last.min().unwrap_or(0),
+                )
+            })
+            .unzip();
+        (Dist::of(starts), Dist::of(ends))
+    };
+    let (read_start_spread, read_end_spread) = spread(&reads);
+    let (write_start_spread, write_end_spread) = spread(&writes);
+    // Which GPU finished each load last (the first of equals)
+    let mut last = vec![0u64; g];
+    let mut per_engine: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    for ((engine, _), s) in reads
+        .iter()
+        .filter(|(_, s)| s.iter().all(|x| x.0 != i64::MAX))
+    {
+        let gpu = (0..g)
+            .max_by_key(|&k| (s[k].1, std::cmp::Reverse(k)))
+            .unwrap_or(0);
+        last[gpu] += 1;
+        per_engine.entry(*engine).or_insert_with(|| vec![0; g])[gpu] += 1;
+    }
+    let loads = last.iter().sum::<u64>().max(1) as f64;
+    let slowest = per_engine
+        .into_iter()
+        .map(|(engine, counts)| {
+            let (gpu, n) = counts
+                .iter()
+                .enumerate()
+                .max_by_key(|(k, n)| (**n, std::cmp::Reverse(*k)))
+                .unwrap();
+            SlowestGpu {
+                engine,
+                gpu: gpu as u32,
+                share: *n as f64 / counts.iter().sum::<u64>().max(1) as f64,
+            }
+        })
+        .collect();
+    let in_flight = |filter: &dyn Fn(&OpRecord) -> bool| -> u64 {
+        runs.iter()
+            .map(|r| {
+                let ops = r.ops.iter().filter(|o| o.kind == OpKind::Read && filter(o));
+                most_at_once(ops.map(|o| (o.start_ns, o.end_ns)), i64::MIN, i64::MAX)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let most_reads_per_engine = in_flight(&|_| true);
+    let most_reads_per_gpu = (0..g as u8)
+        .map(|k| in_flight(&|o| o.gpu == k))
+        .max()
+        .unwrap_or(0);
+    GpuReport {
+        gpus_per_engine: settings.gpus_per_engine,
+        parts_per_object: settings.parts_per_object,
+        read_start_spread,
+        read_end_spread,
+        write_start_spread,
+        write_end_spread,
+        last_to_finish: last.iter().map(|n| *n as f64 / loads).collect(),
+        slowest,
+        most_reads_per_gpu,
+        most_reads_per_engine,
     }
 }
 
@@ -1275,6 +1411,57 @@ pub fn render_text(report: &Report) -> String {
             pct(m.gpu_time_saved_without_moves)
         );
     }
+    if let Some(gp) = &report.gpus {
+        let ms = |d: &Dist, p: &str| {
+            let v = match p {
+                "p50" => d.p50_ns,
+                "p99" => d.p99_ns,
+                _ => d.max_ns,
+            };
+            v.map_or("-".to_string(), |v| format!("{:.3}", v as f64 / 1e6))
+        };
+        let _ = writeln!(
+            out,
+            "GPUs: {} per engine; every object in {} parts of the recorded size / {}, rounded up to 4 KiB, the same bytes on every target",
+            gp.gpus_per_engine, gp.parts_per_object, gp.parts_per_object
+        );
+        for (what, s, e) in [
+            ("loads", &gp.read_start_spread, &gp.read_end_spread),
+            ("writes", &gp.write_start_spread, &gp.write_end_spread),
+        ] {
+            let _ = writeln!(
+                out,
+                "  {what}: the GPUs began within {} / {} / {} ms and ended within {} / {} / {} ms (p50 / p99 / max)",
+                ms(s, "p50"),
+                ms(s, "p99"),
+                ms(s, "max"),
+                ms(e, "p50"),
+                ms(e, "p99"),
+                ms(e, "max")
+            );
+        }
+        let shares: Vec<String> = gp
+            .last_to_finish
+            .iter()
+            .enumerate()
+            .map(|(k, s)| format!("GPU {k} {:.1} %", s * 100.0))
+            .collect();
+        let _ = writeln!(out, "  finished a load last: {}", shares.join(", "));
+        for s in &gp.slowest {
+            let _ = writeln!(
+                out,
+                "  engine {:04}: slowest GPU {} ({:.1} % of its loads)",
+                s.engine,
+                s.gpu,
+                s.share * 100.0
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  most reads at once: {} on one GPU, {} on one engine",
+            gp.most_reads_per_gpu, gp.most_reads_per_engine
+        );
+    }
     if !report.hosts.is_empty() {
         let _ = writeln!(out, "Hosts: {}", report.hosts.len());
         for h in &report.hosts {
@@ -1427,6 +1614,8 @@ mod tests {
             backlog_sample_ns: 10_000_000_000,
             stretch: None,
             moved: None,
+            gpus_per_engine: 1,
+            parts_per_object: 1,
         }
     }
 
@@ -1447,6 +1636,7 @@ mod tests {
             error: None,
             guest: false,
             of_moved: false,
+            gpu: 0,
         }
     }
 

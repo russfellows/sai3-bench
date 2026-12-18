@@ -2529,6 +2529,10 @@ mod hosts {
     /// Eight minutes: the chunks are written first; then a load of three reads every 3 s, each load writing a new object
     /// that the load after the next deletes.
     fn trace_text(extra_read_ns: i64) -> String {
+        trace_text_of(extra_read_ns, CHUNK)
+    }
+
+    fn trace_text_of(extra_read_ns: i64, chunk: u64) -> String {
         let at = |ns: i64| {
             let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
             (base + chrono::Duration::nanoseconds(ns))
@@ -2554,7 +2558,7 @@ mod hosts {
                 format!("chunk-{c:04}"),
                 i64::from(c) * 1_000_000,
                 5_000_000,
-                CHUNK,
+                chunk,
             );
         }
         for load in 1..=LOADS {
@@ -2567,7 +2571,7 @@ mod hosts {
                     object,
                     t + i64::from(k) * 1_000_000,
                     20_000_000 + extra_read_ns,
-                    CHUNK,
+                    chunk,
                 );
             }
             row(
@@ -2576,7 +2580,7 @@ mod hosts {
                 format!("new-{load:04}"),
                 t + SECOND,
                 5_000_000,
-                CHUNK,
+                chunk,
             );
             if load > 2 {
                 row(
@@ -2595,13 +2599,17 @@ mod hosts {
     /// What is present at minutes 1 to 7: the chunks, and the two newest objects (written 2 s and 5 s before the minute,
     /// deleted after it).
     fn present_text() -> String {
+        present_text_of(CHUNK)
+    }
+
+    fn present_text_of(chunk: u64) -> String {
         let mut text = String::from("minute\tfile\tbytes\n");
         for minute in 1..8u32 {
             for c in 0..CHUNKS {
-                text.push_str(&format!("{minute}\tchunk-{c:04}\t{CHUNK}\n"));
+                text.push_str(&format!("{minute}\tchunk-{c:04}\t{chunk}\n"));
             }
             for load in [20 * minute - 2, 20 * minute - 1] {
-                text.push_str(&format!("{minute}\tnew-{load:04}\t{CHUNK}\n"));
+                text.push_str(&format!("{minute}\tnew-{load:04}\t{chunk}\n"));
             }
         }
         text
@@ -3061,5 +3069,42 @@ mod hosts {
             "{written} files for {extra} writes"
         );
         assert_eq!(m["recompute_source"], "a test");
+    }
+
+    /// One engine on two GPUs on real storage: the parts NAME.gpuK are written by the prefill, found by the check of what
+    /// is present, and read and written by the replay; the report has the GPUs' figures.
+    #[test]
+    fn engines_on_two_gpus_on_real_storage() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        const BIG: u64 = 1 << 20;
+        let a = agents(work, 2, &trace_text_of(0, BIG), &[]);
+        for i in 1..=2 {
+            std::fs::write(work.join(format!("a{i}/present.tsv")), present_text_of(BIG)).unwrap();
+        }
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 10s\n      gpus_per_engine: 2\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let out = run_job(&cfg, "gpus", &refs);
+        assert_job_ok(&out, &refs);
+        let r = report(&out, &ctl_cwd(refs[0], "gpus"));
+        assert_eq!(r["complete"], true, "{r}");
+        assert_eq!(r["gpus"]["parts_per_object"], 2, "{r}");
+        assert_eq!(
+            r["gpus"]["most_reads_per_engine"].as_u64().unwrap(),
+            6,
+            "{r}"
+        );
+        for part in ["chunk-0000.gpu0", "chunk-0000.gpu1"] {
+            let len = std::fs::metadata(target.join("engine-0001").join(part))
+                .unwrap()
+                .len();
+            assert_eq!(len, BIG / 2);
+        }
+        assert!(!target.join("engine-0001/chunk-0000").exists());
     }
 }

@@ -178,6 +178,10 @@ pub struct EnginePlan {
     skipped: usize,
     /// A write of a request whose load moved to another node
     of_moved: Vec<bool>,
+    /// GPUs of the engine (1 unless the trace is split, see `Trace::split_for_gpus`)
+    pub gpus: u32,
+    /// Per load and GPU (`k * gpus + g`): reads of that GPU in the load
+    share_parts: Vec<u32>,
     /// Loads that began before the starting point and are left out
     pub excluded_loads: usize,
 }
@@ -296,6 +300,19 @@ impl EnginePlan {
                 .collect()
         });
 
+        // The GPUs, and each one's share of each load.
+        let gpus = ops
+            .iter()
+            .map(|&i| u32::from(rows[i as usize].gpu) + 1)
+            .max()
+            .unwrap_or(1);
+        let mut share_parts = vec![0u32; loads.len() * gpus as usize];
+        for (k, list) in load_op_lists.iter().enumerate() {
+            for &p in list {
+                share_parts[k * gpus as usize + rows[ops[p as usize] as usize].gpu as usize] += 1;
+            }
+        }
+
         // Returns that land on another node.
         let mut skip = vec![false; n];
         let mut of_moved = vec![false; n];
@@ -398,12 +415,19 @@ impl EnginePlan {
             skip,
             skipped,
             of_moved,
+            gpus,
+            share_parts,
         })
     }
 
     /// Number of operations this engine really does (those of [`total_ops`](Self::total_ops) that are not skipped).
     pub fn planned_ops(&self) -> usize {
         self.ops.len() - self.skipped
+    }
+
+    /// The GPU of operation `p`.
+    pub fn gpu(&self, p: u32) -> usize {
+        usize::from(self.row(p).gpu)
     }
 
     /// A write of a request whose load moved to another node (see [`Moved`]).
@@ -527,14 +551,21 @@ pub struct EngineCore {
     next_load: usize,
     events: BinaryHeap<Reverse<Event>>,
     seq: u64,
-    startable_reads: BTreeSet<u32>,
-    startable_writes: BTreeSet<u32>,
+    /// Per GPU of the engine
+    startable_reads: Vec<BTreeSet<u32>>,
+    startable_writes: Vec<BTreeSet<u32>>,
     startable_deletes: BTreeSet<u32>,
     /// Skipped operations that can count as done, with the time at which they could
     skippable: Vec<(u32, i64)>,
     /// Times the free read and write slots became free (`NO_TIME`: free from the start)
-    read_slots: Vec<i64>,
-    write_slots: Vec<i64>,
+    /// Per GPU: each GPU has its own reads and writes at once
+    read_slots: Vec<Vec<i64>>,
+    write_slots: Vec<Vec<i64>>,
+    /// Per load and GPU (`k * gpus + g`): parts left of that GPU's share of the load, and when the share ended
+    share_left: Vec<u32>,
+    share_end: Vec<i64>,
+    /// Per load: shares that have not ended. The load ends when the last share has.
+    shares_open: Vec<u32>,
     running: usize,
     done: usize,
     stopped: bool,
@@ -563,12 +594,23 @@ impl EngineCore {
             next_load: 0,
             events: BinaryHeap::new(),
             seq: 0,
-            startable_reads: BTreeSet::new(),
-            startable_writes: BTreeSet::new(),
+            startable_reads: vec![BTreeSet::new(); plan.gpus as usize],
+            startable_writes: vec![BTreeSet::new(); plan.gpus as usize],
             startable_deletes: BTreeSet::new(),
             skippable: Vec::new(),
-            read_slots: vec![NO_TIME; plan.cfg.reads.max(1)],
-            write_slots: vec![NO_TIME; plan.cfg.writes.max(1)],
+            read_slots: vec![vec![NO_TIME; plan.cfg.reads.max(1)]; plan.gpus as usize],
+            write_slots: vec![vec![NO_TIME; plan.cfg.writes.max(1)]; plan.gpus as usize],
+            share_left: plan.share_parts.clone(),
+            share_end: vec![NO_TIME; plan.share_parts.len()],
+            shares_open: (0..nl)
+                .map(|k| {
+                    let g = plan.gpus as usize;
+                    plan.share_parts[k * g..(k + 1) * g]
+                        .iter()
+                        .filter(|n| **n > 0)
+                        .count() as u32
+                })
+                .collect(),
             running: 0,
             done: 0,
             stopped: false,
@@ -713,8 +755,8 @@ impl EngineCore {
             return;
         }
         match self.plan.row(p).kind {
-            OpKind::Read => self.startable_reads.insert(p),
-            OpKind::Write => self.startable_writes.insert(p),
+            OpKind::Read => self.startable_reads[self.plan.gpu(p)].insert(p),
+            OpKind::Write => self.startable_writes[self.plan.gpu(p)].insert(p),
             OpKind::Delete => self.startable_deletes.insert(p),
         };
     }
@@ -725,8 +767,8 @@ impl EngineCore {
         let kind = self.plan.row(op).kind;
         self.running -= 1;
         match kind {
-            OpKind::Read => self.read_slots.push(now),
-            OpKind::Write => self.write_slots.push(now),
+            OpKind::Read => self.read_slots[self.plan.gpu(op)].push(now),
+            OpKind::Write => self.write_slots[self.plan.gpu(op)].push(now),
             OpKind::Delete => {}
         }
         self.finish(op, now);
@@ -758,16 +800,36 @@ impl EngineCore {
         if let Some(k) = plan.load_of(op) {
             let k = k as usize;
             self.load_left[k] -= 1;
-            self.load_end[k] = self.load_end[k].max(now);
-            if self.load_left[k] == 0 {
-                let end = self.load_end[k];
-                if plan.cfg.timing == Timing::Paced {
-                    self.release_tied(2 * k + 1, end);
-                    self.schedule_loads();
-                }
-                self.find_marks();
+            let share = k * plan.gpus as usize + plan.gpu(op);
+            self.share_end[share] = self.share_end[share].max(now);
+            self.share_left[share] -= 1;
+            if self.share_left[share] == 0 {
+                self.share_ended(k, plan.gpu(op), self.share_end[share]);
             }
         }
+    }
+
+    /// GPU `g`'s share of load `k` (dense index) ended at `at`. The load ends with its last share. (Later, a share may
+    /// end on another host and be reported here.)
+    fn share_ended(&mut self, k: usize, g: usize, at: i64) {
+        let _ = g;
+        self.load_end[k] = self.load_end[k].max(at);
+        self.shares_open[k] -= 1;
+        if self.shares_open[k] == 0 {
+            let end = self.load_end[k];
+            if self.plan.cfg.timing == Timing::Paced {
+                self.release_tied(2 * k + 1, end);
+                self.schedule_loads();
+            }
+            self.find_marks();
+        }
+    }
+
+    /// When GPU `g`'s share of load `k` ended, if it has.
+    pub fn share_end(&self, k: u32, g: usize) -> Option<i64> {
+        let share = k as usize * self.plan.gpus as usize + g;
+        let left = self.share_left.get(share).copied().unwrap_or(1);
+        (left == 0 && self.share_end[share] != NO_TIME).then_some(self.share_end[share])
     }
 
     /// Append to `out` the operations to start now, at time `now`.
@@ -817,18 +879,21 @@ impl EngineCore {
         }
         // Whatever was due before the stop still runs. Cutting off a load that is under way would
         // leave the slowest loads out of the report.
-        while !self.startable_reads.is_empty() && !self.read_slots.is_empty() {
-            let p = self.startable_reads.pop_first().expect("checked non-empty");
-            let slot = take_slot(&mut self.read_slots);
-            out.push(self.start(p, slot));
-        }
-        while !self.startable_writes.is_empty() && !self.write_slots.is_empty() {
-            let p = self
-                .startable_writes
-                .pop_first()
-                .expect("checked non-empty");
-            let slot = take_slot(&mut self.write_slots);
-            out.push(self.start(p, slot));
+        for g in 0..self.plan.gpus as usize {
+            while !self.startable_reads[g].is_empty() && !self.read_slots[g].is_empty() {
+                let p = self.startable_reads[g]
+                    .pop_first()
+                    .expect("checked non-empty");
+                let slot = take_slot(&mut self.read_slots[g]);
+                out.push(self.start(p, slot));
+            }
+            while !self.startable_writes[g].is_empty() && !self.write_slots[g].is_empty() {
+                let p = self.startable_writes[g]
+                    .pop_first()
+                    .expect("checked non-empty");
+                let slot = take_slot(&mut self.write_slots[g]);
+                out.push(self.start(p, slot));
+            }
         }
         while let Some(p) = self.startable_deletes.pop_first() {
             out.push(self.start(p, NO_TIME));
@@ -876,8 +941,8 @@ impl EngineCore {
         !self.is_finished()
             && self.running == 0
             && self.events.is_empty()
-            && self.startable_reads.is_empty()
-            && self.startable_writes.is_empty()
+            && self.startable_reads.iter().all(BTreeSet::is_empty)
+            && self.startable_writes.iter().all(BTreeSet::is_empty)
             && self.startable_deletes.is_empty()
             && self.stop_at.is_none_or(|_| self.stopped)
     }

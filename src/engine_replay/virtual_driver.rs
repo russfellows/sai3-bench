@@ -314,6 +314,7 @@ fn run_virtual_until(
                 s.op,
                 OpRecord {
                     engine,
+                    gpu: row.gpu,
                     idx: row.idx,
                     kind: row.kind,
                     load: row.load,

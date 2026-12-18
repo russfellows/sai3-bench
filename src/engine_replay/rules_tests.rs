@@ -513,6 +513,8 @@ fn report_of(s: Stretch, out: &StretchOutcome) -> Report {
         backlog_sample_ns: 0,
         stretch: Some(s),
         moved: None,
+        gpus_per_engine: 1,
+        parts_per_object: 1,
     };
     let ending = Ending {
         cannot_keep_up: out.cannot_keep_up.clone(),
@@ -1126,6 +1128,7 @@ fn the_virtual_driver_is_fast() {
                 load,
                 object: (idx % 5000) as u32,
                 kind: OpKind::Read,
+                gpu: 0,
             });
             idx += 1;
         }
@@ -1142,6 +1145,7 @@ fn the_virtual_driver_is_fast() {
                 } else {
                     OpKind::Write
                 },
+                gpu: 0,
             });
             idx += 1;
         }

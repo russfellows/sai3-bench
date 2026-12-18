@@ -48,7 +48,7 @@ impl OpKind {
 }
 
 /// One operation of the trace (48 bytes).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TraceRow {
     /// The `idx` column
     pub idx: u64,
@@ -63,10 +63,12 @@ pub struct TraceRow {
     /// Index into `Trace::objects`
     pub object: u32,
     pub kind: OpKind,
+    /// The GPU of the engine that does it (0 unless the trace is split, see [`Trace::split_for_gpus`])
+    pub gpu: u8,
 }
 
 /// A trace held in memory: the rows in recorded order and the object names, each once.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Trace {
     pub rows: Vec<TraceRow>,
     pub objects: Vec<Box<str>>,
@@ -87,6 +89,42 @@ impl Trace {
         self.rows.last().map_or(0, |r| r.start)
     }
 
+    /// The trace of an engine on `parts` GPUs: every object becomes `parts` objects `name.gpuK` of
+    /// [`part_sizes`], and every operation one per GPU, on its own part. Loads, times and order stay; the parts of one
+    /// row follow each other. With one part it is the same trace.
+    pub fn split_for_gpus(&self, parts: u32) -> Result<Trace> {
+        if parts <= 1 {
+            return Ok(self.clone());
+        }
+        if parts > u32::from(u8::MAX) {
+            bail!("at most {} GPUs per engine", u8::MAX);
+        }
+        let mut objects = Vec::with_capacity(self.objects.len() * parts as usize);
+        for name in &self.objects {
+            for k in 0..parts {
+                objects.push(part_name(name, k, parts).into_boxed_str());
+            }
+        }
+        let mut rows = Vec::with_capacity(self.rows.len() * parts as usize);
+        for row in &self.rows {
+            let sizes = part_sizes(row.bytes, parts).with_context(|| format!("row {}", row.idx))?;
+            for (k, bytes) in sizes.into_iter().enumerate() {
+                rows.push(TraceRow {
+                    object: row.object * parts + k as u32,
+                    bytes,
+                    gpu: k as u8,
+                    ..*row
+                });
+            }
+        }
+        Ok(Trace {
+            rows,
+            objects,
+            origin_unix_ns: self.origin_unix_ns,
+            skipped_rows: self.skipped_rows,
+        })
+    }
+
     /// Bytes of the largest operation of one kind (for sizing buffers; 0 if there is none).
     pub fn largest(&self, kind: OpKind) -> u64 {
         self.rows
@@ -97,6 +135,37 @@ impl Trace {
             .unwrap_or(0)
     }
 }
+
+/// The name of part `k` of `parts` of an object: the name itself for one part, else `name.gpuK`.
+pub fn part_name(name: &str, k: u32, parts: u32) -> String {
+    if parts <= 1 {
+        name.to_string()
+    } else {
+        format!("{name}.gpu{k}")
+    }
+}
+
+/// The sizes of the `parts` parts of an object of `bytes`: the size divided by the number of parts, rounded up to
+/// 4 KiB, with the last part taking the rest. The same on every target, so that results stay comparable; the total is
+/// the recorded size. An object too small for that is an error (an empty one has empty parts).
+pub fn part_sizes(bytes: u64, parts: u32) -> Result<Vec<u64>> {
+    let parts = u64::from(parts.max(1));
+    if parts == 1 || bytes == 0 {
+        return Ok(vec![bytes; parts as usize]);
+    }
+    let part = bytes.div_ceil(parts).div_ceil(PART_ALIGN) * PART_ALIGN;
+    if part * (parts - 1) >= bytes {
+        bail!(
+            "an object of {bytes} bytes cannot be split into {parts} parts of whole {PART_ALIGN} bytes, the last one not empty"
+        );
+    }
+    let mut sizes = vec![part; parts as usize - 1];
+    sizes.push(bytes - part * (parts - 1));
+    Ok(sizes)
+}
+
+/// Parts of an object are whole multiples of this many bytes (but the last)
+const PART_ALIGN: u64 = 4096;
 
 /// How a trace is read.
 #[derive(Debug, Clone, Copy, Default)]
@@ -370,6 +439,7 @@ pub fn parse_trace<R: BufRead>(reader: R, options: TraceOptions) -> Result<Trace
             load: r.load,
             object: r.object,
             kind: r.kind,
+            gpu: 0,
         })
         .collect();
     Ok(Trace {
@@ -421,6 +491,55 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parts_are_equal_whole_pages_and_add_up() {
+        assert_eq!(part_sizes(0, 4).unwrap(), vec![0; 4]);
+        assert_eq!(part_sizes(5000, 1).unwrap(), vec![5000]);
+        // 32 MiB in 4: four equal parts
+        assert_eq!(part_sizes(32 << 20, 4).unwrap(), vec![8 << 20; 4]);
+        // 12,320,768 bytes in 3: 4,106,923 each, rounded up to 4,108,288; the last takes the rest
+        let sizes = part_sizes(12_320_768, 3).unwrap();
+        assert_eq!(sizes, vec![4_108_288, 4_108_288, 4_104_192]);
+        assert_eq!(sizes.iter().sum::<u64>(), 12_320_768);
+        assert!(part_sizes(8192, 4)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be split"));
+        assert_eq!(part_name("chunk-1", 2, 4), "chunk-1.gpu2");
+        assert_eq!(part_name("chunk-1", 0, 1), "chunk-1");
+    }
+
+    #[test]
+    fn a_split_trace_has_one_operation_per_gpu_on_its_part() {
+        let trace = super::test_support::trace_of(&[
+            ("PUT", 0, "a", 0, 10, 1 << 20),
+            ("GET", 1, "a", 20, 30, 1 << 20),
+            ("DELETE", 0, "a", 40, 41, 0),
+        ]);
+        let split = trace.split_for_gpus(4).unwrap();
+        assert_eq!(split.rows.len(), 12);
+        assert_eq!(split.objects.len(), 4);
+        for (i, r) in split.rows.iter().enumerate() {
+            let k = (i % 4) as u32;
+            assert_eq!(u32::from(r.gpu), k);
+            assert_eq!(split.object_name(r.object), format!("a.gpu{k}"));
+        }
+        let read: u64 = split
+            .rows
+            .iter()
+            .filter(|r| r.kind == OpKind::Read)
+            .map(|r| r.bytes)
+            .sum();
+        assert_eq!(read, 1 << 20);
+        assert!(split
+            .rows
+            .iter()
+            .filter(|r| r.kind == OpKind::Read)
+            .all(|r| r.load == 1));
+        assert_eq!(trace.split_for_gpus(1).unwrap().rows, trace.rows);
+    }
+
     use super::test_support::trace_of;
     use super::*;
 

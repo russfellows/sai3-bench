@@ -18,6 +18,8 @@ pub mod cli;
 pub mod core;
 pub mod direct;
 mod folder;
+#[cfg(test)]
+mod gpu_tests;
 pub mod moved;
 pub mod multi;
 pub mod prefill;
@@ -62,6 +64,9 @@ pub struct OpRecord {
     /// A write of a request whose load moved to another node
     #[serde(default)]
     pub of_moved: bool,
+    /// The GPU of the engine that did it (0 with one GPU)
+    #[serde(default)]
+    pub gpu: u8,
 }
 
 /// A load as it happened.

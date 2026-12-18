@@ -137,6 +137,30 @@ pub struct EngineReplayArgs {
     /// Bytes of cached data per token
     #[arg(long, value_name = "B")]
     pub kv_bytes_per_token: Option<u64>,
+
+    /// One engine on several GPUs: every object becomes this many parts `NAME.gpuK`, one per GPU, each GPU with its own
+    /// reads and writes at once (1, 2, 4 or 8) [default: 1]
+    #[arg(long, value_name = "G")]
+    pub gpus_per_engine: Option<u32>,
+    /// 1: the cache is stored once for all GPUs (a compressed cache, MLA): one object per chunk, whatever the GPUs
+    #[arg(long, value_name = "N")]
+    pub store_ranks: Option<u32>,
+}
+
+/// Parts of each object: the GPUs per engine, or 1 when the cache is stored once (`--store-ranks 1`).
+pub fn parts_per_object(gpus: Option<u32>, store_ranks: Option<u32>) -> Result<u32> {
+    let g = gpus.unwrap_or(1);
+    if ![1, 2, 4, 8].contains(&g) {
+        bail!("--gpus-per-engine must be 1, 2, 4 or 8, not {g}");
+    }
+    match store_ranks {
+        None => Ok(g),
+        Some(1) => Ok(1),
+        Some(r) if r == g => Ok(g),
+        Some(r) => {
+            bail!("--store-ranks must be 1 (stored once) or the GPUs per engine ({g}), not {r}")
+        }
+    }
 }
 
 impl EngineReplayArgs {
@@ -384,13 +408,21 @@ pub fn prepare(
     let stop = args.duration.map(|d| warmup + d);
     let stretch = the_stretch(args, warmup)?;
 
-    let trace = Arc::new(load_trace(
+    let parts = parts_per_object(args.gpus_per_engine, args.store_ranks)?;
+    let trace = load_trace(
         op_log,
         TraceOptions {
             continue_on_error,
             require_load_numbers: timing == Timing::Paced,
         },
-    )?);
+    )?;
+    let trace = Arc::new(trace.split_for_gpus(parts)?);
+    if parts > 1 {
+        println!(
+            "  {} GPUs per engine: every object in {parts} parts NAME.gpuK of the recorded size / {parts}, rounded up to 4 KiB (the same on every target)",
+            args.gpus_per_engine.unwrap_or(1)
+        );
+    }
     let setups = engine_setups(n_engines, args.start_from, args.start_to)?;
     println!(
         "Engine replay: {} rows, {} objects, {} engines, {} reads and {} writes at once per engine, timing {:?}",
@@ -487,6 +519,8 @@ pub fn report_settings(args: &EngineReplayArgs) -> Result<ReportSettings> {
             .unwrap_or(DEFAULT_REPORT_BACKLOG_SAMPLE_SECS) as i64
             * 1_000_000_000,
         stretch,
+        gpus_per_engine: args.gpus_per_engine.unwrap_or(1),
+        parts_per_object: parts_per_object(args.gpus_per_engine, args.store_ranks)?,
         moved: super::moved::MovedSettings::from_options(
             args.moved_share,
             args.moved_seed,

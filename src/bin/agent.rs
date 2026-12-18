@@ -3643,6 +3643,8 @@ async fn engine_replay_stage(
                 op_log: None,
                 writes_at_once: sai3_bench::constants::PREFILL_WRITES_AT_ONCE,
                 only,
+                gpus_per_engine: a.gpus_per_engine,
+                store_ranks: a.store_ranks,
             };
             blocking(Box::new(move || {
                 sai3_bench::engine_replay::prefill::run_cli(prefill_args)
