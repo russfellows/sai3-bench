@@ -10,11 +10,11 @@
 //! - Optional write probe: PUT → LIST → DELETE a small test object (warnings only)
 
 use super::{ErrorType, ValidationResult, ValidationSummary};
+use crate::workload::create_store_for_uri_unlogged;
 use anyhow::Result;
 use bytes;
 use futures::StreamExt;
 use rand::Rng;
-use crate::workload::create_store_for_uri_unlogged;
 
 /// Known content written during the write probe. After PUTting this, we GET it
 /// back and compare byte-for-byte to confirm read-after-write consistency.

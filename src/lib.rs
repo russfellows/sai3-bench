@@ -4,6 +4,8 @@ use regex::escape;
 
 // Protobuf-generated gRPC definitions (generated at build time)
 pub mod pb {
+    // tonic-generated code returns tonic::Status (large) in Result; not ours to change
+    #[allow(clippy::result_large_err)]
     pub mod iobench {
         include!("pb/iobench.rs");
     }
@@ -27,8 +29,8 @@ pub mod metadata_prefetch; // Async metadata pre-fetching (v0.6.9+)
 pub mod metrics; // Shared metrics infrastructure (v0.5.1+)
 pub mod multiprocess; // Multi-process scaling for parallel I/O (v0.7.3+)
 pub mod multiruntime; // Multi-runtime scaling with separate tokio runtimes (v0.7.3+)
-pub mod oplog_merge; // Op-log merging for multi-worker execution (v0.7.3+)
 pub mod object_order; // Order of operations on one object (replay)
+pub mod oplog_merge; // Op-log merging for multi-worker execution (v0.7.3+)
 pub mod oplog_session; // One op-log session per long-lived process (agent) (v0.9.0)
 pub mod perf_log; // Performance log for time-series metrics (v0.8.15+)
 pub mod populate_ledger; // Always-on prepare object count/size ledger (v0.8.90+)
