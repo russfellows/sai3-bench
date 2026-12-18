@@ -704,6 +704,8 @@ mod fake_agent {
         NoReady,
         /// READY, then the stream is closed without the agent having finished.
         ReadyThenClose,
+        /// READY, then the first step of an engine replay, then a result announced in more parts than allowed.
+        EngineReplayTooManyParts,
     }
 
     type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
@@ -763,6 +765,29 @@ mod fake_agent {
                             .filter_map(|_| None::<Result<LiveStats, Status>>),
                     ),
                 ),
+                Behaviour::EngineReplayTooManyParts => {
+                    use sai3_bench::engine_replay::multi::{encode, HostIdentity, ToController};
+                    let say = |m: ToController| LiveStats {
+                        agent_id: "agent-1".into(),
+                        status: 2,
+                        engine_replay: encode(&m),
+                        ..Default::default()
+                    };
+                    let identity = ToController::Identity(HostIdentity {
+                        agent: "agent-1".into(),
+                        trace_sha256: "0".into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                    });
+                    let part = ToController::ResultPart {
+                        index: 0,
+                        count: sai3_bench::constants::ENGINE_HOSTS_RESULT_MAX_PARTS + 1,
+                        bytes: Vec::new(),
+                    };
+                    Box::pin(
+                        tokio_stream::iter(vec![Ok(ready()), Ok(say(identity)), Ok(say(part))])
+                            .chain(tokio_stream::pending::<Result<LiveStats, Status>>()),
+                    )
+                }
                 _ => Box::pin(tokio_stream::pending::<Result<LiveStats, Status>>()),
             };
             Ok(Response::new(out))
@@ -2474,5 +2499,24 @@ mod hosts {
         let r = report(&out, &ctl_cwd(refs[0], "fails"));
         assert_eq!(r["complete"], false, "{r}");
         assert!(r["error"].as_str().unwrap().contains("agent-2"), "{r}");
+    }
+
+    /// A host whose messages make no sense ends the job at once (the controller's own way to stop a job), and the
+    /// engine replay still gets its report, which says why.
+    #[test]
+    fn a_host_that_breaks_the_rules_still_gets_a_report() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let fake = super::fake_agent::FakeAgent::start(super::fake_agent::Behaviour::EngineReplayTooManyParts);
+        let spec = vec![(format!("127.0.0.1:{}", fake.port), "agent-1".to_string())];
+        let stage = "    - {name: replay, order: 1, type: engine_replay, completion: tasks_done, op_log: t.tsv, engines: 1, simulate: recorded}\n";
+        let cfg = write_cfg_for(&work.join("job.yaml"), &spec, &work.join("data"), Barrier::None, stage, "");
+        let cwd = work.join("ctl");
+        let out = run_ctl(&["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"], &cwd, CTL_LIMIT, &[]);
+        assert!(!out.status.success());
+        let r = report(&out, &cwd);
+        assert_eq!(r["complete"], false, "{r}");
+        let why = r["error"].as_str().unwrap();
+        assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
     }
 }

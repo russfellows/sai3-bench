@@ -914,7 +914,7 @@ mod tests {
         let mut c = Coordinator::new(1);
         let part = ToController::ResultPart {
             index: 0,
-            count: u32::MAX,
+            count: ENGINE_HOSTS_RESULT_MAX_PARTS + 1,
             bytes: vec![],
         };
         assert!(c.on("a", part, 0).is_err());
