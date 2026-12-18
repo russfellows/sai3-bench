@@ -699,9 +699,8 @@ pub const SCORE_PASS_MARK: f64 = 0.90;
 pub const SCORE_WARNING_SHARE: f64 = 0.01;
 pub const SCORE_UNRELIABLE_SHARE: f64 = 0.05;
 
-/// Engine replay scores: the estimated time to the first token holds only if no more than `SCORE_LATE_SHARE` of the
-/// measured operations started more than `SCORE_LATE_START_NS` after they were due (the replay kept the schedule).
-pub const SCORE_LATE_START_NS: i64 = 2_000_000;
+/// Engine replay scores: the estimated time to the first token holds only if no more than this share of the measured
+/// operations started more than `ENGINE_LATE_START_NS` after they could (the replay kept the schedule).
 pub const SCORE_LATE_SHARE: f64 = 0.01;
 
 /// Nanoseconds per second and per millisecond, and a share as a percentage, for the text of the scores

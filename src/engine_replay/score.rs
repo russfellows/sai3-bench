@@ -22,7 +22,7 @@
 use super::report::{Dist, ReportSettings};
 use super::{EngineRun, LoadRecord, OpRecord};
 use crate::constants::{
-    REQUESTS_FIRST_ROW_LINE, SCORE_LATE_SHARE, SCORE_LATE_START_NS, SCORE_NS_PER_MS,
+    ENGINE_LATE_START_NS, REQUESTS_FIRST_ROW_LINE, SCORE_LATE_SHARE, SCORE_NS_PER_MS,
     SCORE_NS_PER_SEC, SCORE_PASS_MARK, SCORE_PERCENT, SCORE_UNRELIABLE_SHARE, SCORE_WARNING_SHARE,
 };
 use anyhow::{bail, Context, Result};
@@ -322,7 +322,7 @@ pub struct ScoreReport {
     /// The estimated time to the first token holds only while the replay keeps the recording's schedule; if not, why
     pub ttft_holds: bool,
     pub ttft_not_valid: Option<String>,
-    /// Measured operations, and those that started more than `SCORE_LATE_START_NS` after they were due
+    /// Measured operations, and those that started more than `ENGINE_LATE_START_NS` after they could
     pub measured_ops: u64,
     pub late_starts: u64,
     pub overall: Score,
@@ -605,7 +605,8 @@ pub(crate) fn score_report(
     );
     let unreliable = u1 || u2;
     let warnings: Vec<String> = [w1, w2].into_iter().flatten().collect();
-    // Did the replay keep the schedule? Late starts, not slow loads, say it did not.
+    // Did the replay keep the schedule? Late starts, not slow loads, say it did not: an operation that started later
+    // than it could (due, its object free, a slot free). Waiting for a slot is the engine behaving as recorded.
     let ops: Vec<&OpRecord> = homes
         .iter()
         .flat_map(|r| &r.ops)
@@ -613,7 +614,7 @@ pub(crate) fn score_report(
         .collect();
     let late = ops
         .iter()
-        .filter(|o| o.start_ns - o.due_ns > SCORE_LATE_START_NS)
+        .filter(|o| o.start_ns - o.could_start_ns > ENGINE_LATE_START_NS)
         .count() as u64;
     let late_share = if ops.is_empty() {
         0.0
@@ -627,10 +628,10 @@ pub(crate) fn score_report(
             .map(|c| format!("the client was the limit ({c})")))
         .or((late_share > SCORE_LATE_SHARE).then(|| {
             format!(
-                "{late} of {} measured operations ({:.1} %) started later than {:.0} ms after they were due (at most {:.0} %)",
+                "{late} of {} measured operations ({:.1} %) started more than {:.0} ms later than they could (at most {:.0} %)",
                 ops.len(),
                 late_share * SCORE_PERCENT,
-                SCORE_LATE_START_NS as f64 / SCORE_NS_PER_MS,
+                ENGINE_LATE_START_NS as f64 / SCORE_NS_PER_MS,
                 SCORE_LATE_SHARE * SCORE_PERCENT
             )
         }));

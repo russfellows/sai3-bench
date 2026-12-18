@@ -603,7 +603,8 @@ Other columns, such as where each value came from, are kept in the file and igno
 | `--decode-sessions N`, `--decode-source TEXT` | The sessions it was measured at, and where it comes from, for the report |
 | `--recompute-tokens-per-sec T`, `--recompute-source TEXT`, `--kv-bytes-per-token B` | Needed too |
 | `--requests FILE` | The requests file, if not next to the trace |
-| `--output-tokens-from FILE` | The output tokens of another recording of the same sessions: setups compare on the same work. A request matches the row with its `round` (the worker, which is the client across recordings, and the round number) and the same prompt tokens; a round twice in either file is refused, and the report counts rounds matched, with other prompt tokens, missing and extra |
+| `--output-tokens-from FILE` | The output tokens of another recording of the same sessions: setups compare on the same work. A request matches the row with its `round` (the worker, which is the client across recordings, and the round number) and the same prompt tokens (`client_id` is numbered anew in each trace, so the worker in `round` is what identifies the
+client across recordings); a round twice in either file is refused, and the report counts rounds matched, with other prompt tokens, missing and extra |
 
 An engine (one model instance, on one or more GPUs) spends GPU time on three things, each of which holds up every
 session on it: decoding, recomputing the prompt tokens nothing provided, and waiting for its loads.
@@ -622,7 +623,9 @@ session on it: decoding, recomputing the prompt tokens nothing provided, and wai
   load), never below 0. It shows no queueing or batching that slower loads would change, and is no measurement of a
   live server. It holds only while the replay keeps the recording's schedule: the report marks it not valid if the
   replay could not keep up, ended in error, was limited by the client, or more than 1 % of the measured operations
-  started more than 2 ms after they were due. Slow loads do not make it invalid: they are what it measures.
+  started more than 2 ms later than they could (due, their object free, a read or write slot free: the report's
+  "started late"). Waiting for a slot is the engine behaving as recorded, and slow loads do not make it invalid either:
+  they are what it measures.
 
 A request whose load did not end (the replay stopped) counts as recomputing that load's tokens, with the load time up
 to the stop. Of the measured requests, those without output tokens (open when the recording stopped) are left out,

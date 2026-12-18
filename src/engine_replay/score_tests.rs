@@ -407,23 +407,35 @@ fn output_tokens_from_another_run_by_round_and_prompt() {
     assert!(twice.with_output_from(&requests()).is_err());
 }
 
-/// Review point 1: the estimated time to the first token holds only while the replay keeps the schedule. With one read
-/// at a time, the second read of load 2 starts 10 ms after it was due: 1 of 5 operations late.
+/// A replay of the recording itself keeps the schedule, also when reads wait for a read slot: with one read at a time,
+/// the second read of load 2 waits 10 ms for the first, as the engine would.
 #[test]
-fn late_starts_make_the_first_token_estimate_not_valid() {
+fn a_replay_of_the_recording_is_valid() {
     let mut c = cfg();
     c.reads = 1;
     let r = run(trace(), c, &mut SimMode::Recorded);
     let sc = report(&r, &settings(Some(scoring(requests())), 1))
         .score
         .unwrap();
-    assert!(!sc.ttft_holds);
-    assert_eq!((sc.late_starts, sc.measured_ops), (1, 5));
-    assert!(sc.ttft_not_valid.unwrap().contains("later than"));
+    assert!(sc.ttft_holds, "{:?}", sc.ttft_not_valid);
+    assert_eq!((sc.late_starts, sc.measured_ops), (0, 5));
 }
 
-/// Review point 2: a load that never ended (the replay stopped 5 ms into load 2). Request 3 counts: its 20 tokens are
-/// recomputed and its load is charged up to the stop. 1 of 3 requests unfinished: unreliable, no verdict.
+/// The estimated time to the first token holds only while the replay keeps the schedule: an operation that starts
+/// more than 2 ms after it could (due, its object free, a slot free) is late. 1 of 5 here.
+#[test]
+fn late_starts_make_the_first_token_estimate_not_valid() {
+    let mut r = run(trace(), cfg(), &mut SimMode::Recorded);
+    let o = r.ops.iter_mut().find(|o| o.idx == 3).unwrap();
+    o.start_ns = o.could_start_ns + 3 * MS;
+    let sc = report(&r, &settings(Some(scoring(requests())), 1))
+        .score
+        .unwrap();
+    assert!(!sc.ttft_holds);
+    assert_eq!((sc.late_starts, sc.measured_ops), (1, 5));
+    assert!(sc.ttft_not_valid.unwrap().contains("later than they could"));
+}
+
 #[test]
 fn a_request_whose_load_did_not_end_counts_as_recomputed() {
     let mut r = run(trace(), cfg(), &mut SimMode::Recorded);
