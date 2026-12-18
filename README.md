@@ -6,6 +6,8 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
+**Unreleased:** s3dlio v0.10.4 (`AWS_S3_ADDRESSING_STYLE=virtual` now works for S3 targets).
+
 **Latest: v0.9.0** — Moves to s3dlio v0.10.0 (faster GET/PUT, stable Azure 1.x SDK); op-log fixes for prepare/cleanup, `direct://`, long-running agents and replay. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 **Next release (unreleased)** — `replay` keeps dependent operations in order, starts them on time, reports lag and its total time, and never ends early without an error; `--remap` with `round_robin` uses every target; distributed runs no longer hang. Some exit codes and settings change: see "Behaviour changes" at the top of [docs/CHANGELOG.md](docs/CHANGELOG.md).

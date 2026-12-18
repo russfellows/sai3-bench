@@ -2737,7 +2737,10 @@ impl DistributedConfig {
                 }
                 StageSpecificConfig::EngineReplay(_) => {
                     // It ends when its work is done; the default (duration) is accepted as well.
-                    if !matches!(stage.completion, CompletionCriteria::TasksDone | CompletionCriteria::Duration) {
+                    if !matches!(
+                        stage.completion,
+                        CompletionCriteria::TasksDone | CompletionCriteria::Duration
+                    ) {
                         return Err(format!(
                             "Engine replay stage '{}' should use TasksDone completion",
                             stage.name

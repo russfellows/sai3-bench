@@ -1,5 +1,7 @@
 // src/bin/agent.rs
 
+// tonic::Status (the gRPC error type) is large; boxing it would only add noise here
+#![allow(clippy::result_large_err)]
 use anyhow::{Context, Result};
 use clap::Parser;
 use dotenvy::dotenv;
@@ -26,6 +28,8 @@ use sai3_bench::cpu_monitor::{CpuMonitor, CpuUtilization};
 use sai3_bench::job_gate::gate;
 
 pub mod pb {
+    // tonic-generated code returns tonic::Status (large) in Result; not ours to change
+    #[allow(clippy::result_large_err)]
     pub mod iobench {
         include!("../pb/iobench.rs");
     }
@@ -207,7 +211,11 @@ struct AgentState {
     /// Uses NUMERIC stage index ONLY (u32) - NO string names
     barrier_release_tx: broadcast::Sender<(u32, u32)>,
     /// The controller's messages to a running engine replay stage (None when none runs)
-    engine_replay_tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<sai3_bench::engine_replay::multi::ToAgent>>>>,
+    engine_replay_tx: Arc<
+        std::sync::Mutex<
+            Option<tokio::sync::mpsc::UnboundedSender<sai3_bench::engine_replay::multi::ToAgent>>,
+        >,
+    >,
     /// Number of the job that owns `state` (0 = no job yet). Every accepted job gets the next
     /// number. It is only changed while `state` is locked, and every task that acts for a job
     /// (state change, error text, abort) checks its number under that same lock, so a task
@@ -522,7 +530,10 @@ impl AgentState {
                     .to_string(),
             );
         }
-        let job = self.job_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let job = self
+            .job_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         info!(
             "Agent state transition: {:?} → {:?} (job {} accepted)",
             *state, first, job
@@ -549,10 +560,7 @@ impl AgentState {
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
         if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) != job {
-            return Err(format!(
-                "job {} no longer owns the agent ({})",
-                job, reason
-            ));
+            return Err(format!("job {} no longer owns the agent ({})", job, reason));
         }
         Self::apply_transition(&mut state, new_state, reason)
     }
@@ -571,7 +579,10 @@ impl AgentState {
         } else {
             WorkloadState::Idle
         };
-        info!("Agent state transition: {:?} → {:?} ({})", *state, next, reason);
+        info!(
+            "Agent state transition: {:?} → {:?} ({})",
+            *state, next, reason
+        );
         *state = next;
     }
 
@@ -587,7 +598,10 @@ impl AgentState {
         self.job_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if *state == WorkloadState::Aborting {
-            info!("Agent state transition: Aborting → Idle (nothing of job {} is left)", job);
+            info!(
+                "Agent state transition: Aborting → Idle (nothing of job {} is left)",
+                job
+            );
             *state = WorkloadState::Idle;
         }
         gate().reopen();
@@ -605,7 +619,10 @@ impl AgentState {
         if self.job_is_active() {
             gate().close();
             if matches!(*state, WorkloadState::AtStage { .. }) {
-                info!("Agent state transition: {:?} → Aborting ({})", *state, reason);
+                info!(
+                    "Agent state transition: {:?} → Aborting ({})",
+                    *state, reason
+                );
                 *state = WorkloadState::Aborting;
             }
             return Some(current);
@@ -1961,10 +1978,8 @@ impl Agent for AgentSvc {
 
         // The control reader hands the job's tracker to the stats writer once it has accepted
         // the job (dropping the sender tells the writer that no job was accepted).
-        let (tx_start, rx_start) = tokio::sync::oneshot::channel::<(
-            u64,
-            Arc<sai3_bench::live_stats::LiveStatsTracker>,
-        )>();
+        let (tx_start, rx_start) =
+            tokio::sync::oneshot::channel::<(u64, Arc<sai3_bench::live_stats::LiveStatsTracker>)>();
         let mut tx_start = Some(tx_start);
 
         // Clone state for use in tasks
@@ -3363,8 +3378,7 @@ async fn validate_targets(
         // Object storage target — do a quick bucket accessibility check.
         // Pass agent_id so we validate ONLY this agent's own endpoints, not the full
         // global multi_endpoint list (which may cover all agents' buckets).
-        let obj_endpoints =
-            extract_object_storage_endpoints_from_config(config, Some(agent_id));
+        let obj_endpoints = extract_object_storage_endpoints_from_config(config, Some(agent_id));
         if !obj_endpoints.is_empty() {
             // Run a write probe only when the workload has PUT/DELETE ops.
             // Skip for GET-only workloads where write permission is irrelevant.
@@ -3469,20 +3483,30 @@ async fn engine_replay_stage(
     let fail = |what: &str, e: anyhow::Error| format!("engine replay: {what}: {e:#}");
     let total = stage.args.engines.unwrap_or(1);
     if total < hosts as u32 {
-        return Err(format!("engine replay: {total} engines for {hosts} hosts; each host needs at least one"));
+        return Err(format!(
+            "engine replay: {total} engines for {hosts} hosts; each host needs at least one"
+        ));
     }
     if stage.args.report.is_some() {
-        return Err("engine replay: `report` is written by the controller on several hosts; leave it out".to_string());
+        return Err(
+            "engine replay: `report` is written by the controller on several hosts; leave it out"
+                .to_string(),
+        );
     }
-    if stage.prefill != Prefill::None && (stage.args.simulate.is_some() || stage.present.is_none()) {
-        return Err("engine replay: `prefill` needs `present` and a target (not `simulate`)".to_string());
+    if stage.prefill != Prefill::None && (stage.args.simulate.is_some() || stage.present.is_none())
+    {
+        return Err(
+            "engine replay: `prefill` needs `present` and a target (not `simulate`)".to_string(),
+        );
     }
     let range = engine_range(total, hosts as u32, index as u32);
     // Moved returns on each node's own storage must land on another host.
     let per_node = stage.args.moved_share.unwrap_or(0.0) > 0.0
-        && stage.args.moved_storage == Some(sai3_bench::engine_replay::moved::MovedStorage::PerNode);
+        && stage.args.moved_storage
+            == Some(sai3_bench::engine_replay::moved::MovedStorage::PerNode);
     if per_node {
-        sai3_bench::engine_replay::moved::check_hosts(total, hosts as u32).map_err(|e| format!("engine replay: {e:#}"))?;
+        sai3_bench::engine_replay::moved::check_hosts(total, hosts as u32)
+            .map_err(|e| format!("engine replay: {e:#}"))?;
     }
     let to_controller = |m: &ToController| LiveStats {
         agent_id: agent_id.to_string(),
@@ -3493,7 +3517,10 @@ async fn engine_replay_stage(
 
     // The controller's messages: states of the others to a watch, steps to a queue. A stop of the job is a refusal.
     let (tx, mut from_controller) = tokio::sync::mpsc::unbounded_channel::<ToAgent>();
-    *agent_state.engine_replay_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+    *agent_state
+        .engine_replay_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let (remote_tx, remote_rx) = tokio::sync::watch::channel(Remote::Nothing);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (step_tx, step_rx) = std::sync::mpsc::channel::<ToAgent>();
@@ -3506,12 +3533,24 @@ async fn engine_replay_stage(
             };
             let Some(message) = message else { return };
             match message {
-                ToAgent::AllDone => { remote_tx.send_replace(Remote::AllDone); }
-                ToAgent::TooSlow(e) => { remote_tx.send_replace(Remote::TooSlow(e)); }
+                ToAgent::AllDone => {
+                    remote_tx.send_replace(Remote::AllDone);
+                }
+                ToAgent::TooSlow(e) => {
+                    remote_tx.send_replace(Remote::TooSlow(e));
+                }
                 // At once: the time between probe and answer is the uncertainty of this host's clock.
                 ToAgent::Probe(sent_ns) => {
-                    let echo = ToController::Echo { sent_ns, host_ns: host_clock_ns() };
-                    let stats = LiveStats { agent_id: echo_agent.clone(), status: 2, engine_replay: encode(&echo), ..Default::default() };
+                    let echo = ToController::Echo {
+                        sent_ns,
+                        host_ns: host_clock_ns(),
+                    };
+                    let stats = LiveStats {
+                        agent_id: echo_agent.clone(),
+                        status: 2,
+                        engine_replay: encode(&echo),
+                        ..Default::default()
+                    };
                     let _ = echo_stats.send(stats).await;
                 }
                 // Another host failed: the replay here stops, and so does any wait for a step.
@@ -3524,7 +3563,9 @@ async fn engine_replay_stage(
                     let _ = step_tx.send(ToAgent::Refused(why));
                     return;
                 }
-                other => { let _ = step_tx.send(other); }
+                other => {
+                    let _ = step_tx.send(other);
+                }
             }
         }
     });
@@ -3548,7 +3589,9 @@ async fn engine_replay_stage(
         }
     };
     let blocking = |f: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| async move {
-        sai3_bench::job_gate::spawn_blocking(f).await.map_err(|e| anyhow::anyhow!("{e}"))?
+        sai3_bench::job_gate::spawn_blocking(f)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
     };
 
     let result: anyhow::Result<()> = async {
@@ -3560,15 +3603,23 @@ async fn engine_replay_stage(
             trace_sha256: sha,
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        tx_stats.send(to_controller(&ToController::Identity(identity))).await?;
+        tx_stats
+            .send(to_controller(&ToController::Identity(identity)))
+            .await?;
         let next = next_step.clone();
         blocking(Box::new(move || ask(&next))).await?;
 
         // 2. The trace, and the objects present at each start.
-        let (op_log, target, args) = (stage.op_log.clone(), stage.target.clone(), stage.args.clone());
-        let prepared = tokio::task::spawn_blocking(move || prepare(&op_log, target.is_some(), false, false, &args))
-            .await??
-            .ok_or_else(|| anyhow::anyhow!("nothing to replay"))?;
+        let (op_log, target, args) = (
+            stage.op_log.clone(),
+            stage.target.clone(),
+            stage.args.clone(),
+        );
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare(&op_log, target.is_some(), false, false, &args)
+        })
+        .await??
+        .ok_or_else(|| anyhow::anyhow!("nothing to replay"))?;
         let prepared = Arc::new(prepared);
         let writes_here = match stage.prefill {
             Prefill::None => None,
@@ -3577,7 +3628,10 @@ async fn engine_replay_stage(
         };
         if let Some(only) = writes_here {
             let present = stage.present.clone().expect("checked");
-            let target = stage.target.clone().ok_or_else(|| anyhow::anyhow!("prefill needs a target"))?;
+            let target = stage
+                .target
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("prefill needs a target"))?;
             let a = &stage.args;
             let prefill_args = sai3_bench::engine_replay::prefill::PrefillArgs {
                 present,
@@ -3590,9 +3644,14 @@ async fn engine_replay_stage(
                 writes_at_once: sai3_bench::constants::PREFILL_WRITES_AT_ONCE,
                 only,
             };
-            blocking(Box::new(move || sai3_bench::engine_replay::prefill::run_cli(prefill_args))).await?;
+            blocking(Box::new(move || {
+                sai3_bench::engine_replay::prefill::run_cli(prefill_args)
+            }))
+            .await?;
         }
-        tx_stats.send(to_controller(&ToController::PrefillDone)).await?;
+        tx_stats
+            .send(to_controller(&ToController::PrefillDone))
+            .await?;
         let next = next_step.clone();
         blocking(Box::new(move || ask(&next))).await?;
 
@@ -3608,7 +3667,12 @@ async fn engine_replay_stage(
                         LocalEvent::TooSlow(engine) => ToController::TooSlow(engine),
                         LocalEvent::Failed(why) => ToController::Failed(why),
                     };
-                    let stats = LiveStats { agent_id: agent_id.clone(), status: 2, engine_replay: encode(&m), ..Default::default() };
+                    let stats = LiveStats {
+                        agent_id: agent_id.clone(),
+                        status: 2,
+                        engine_replay: encode(&m),
+                        ..Default::default()
+                    };
                     if tx_stats.send(stats).await.is_err() {
                         return;
                     }
@@ -3617,57 +3681,78 @@ async fn engine_replay_stage(
         };
         let tx_blocking = tx_stats.clone();
         let agent = agent_id.to_string();
-        let (target, args, p) = (stage.target.clone(), stage.args.clone(), Arc::clone(&prepared));
+        let (target, args, p) = (
+            stage.target.clone(),
+            stage.args.clone(),
+            Arc::clone(&prepared),
+        );
         let only = range.clone();
         let next = next_step.clone();
-        let outcome = sai3_bench::job_gate::spawn_blocking(move || -> anyhow::Result<HostResult> {
-            let say = |m: &ToController| {
-                let stats = LiveStats { agent_id: agent.clone(), status: 2, engine_replay: encode(m), ..Default::default() };
-                tx_blocking.blocking_send(stats).map_err(|_| anyhow::anyhow!("the controller is gone"))
-            };
-            let combine = |mine: StretchEnds| -> anyhow::Result<StretchEnds> {
-                say(&ToController::StretchEnds(mine))?;
-                match next()? {
-                    ToAgent::Combined(all) => Ok(all),
-                    other => anyhow::bail!("unexpected message {other:?}"),
-                }
-            };
-            let start_next = next.clone();
-            let start_say = {
-                let tx = tx_blocking.clone();
-                let agent = agent.clone();
-                move || -> anyhow::Result<i64> {
-                    let stats = LiveStats { agent_id: agent, status: 2, engine_replay: encode(&ToController::Prepared), ..Default::default() };
-                    tx.blocking_send(stats).map_err(|_| anyhow::anyhow!("the controller is gone"))?;
-                    match start_next()? {
-                        ToAgent::StartAt(at) => Ok(at),
+        let outcome =
+            sai3_bench::job_gate::spawn_blocking(move || -> anyhow::Result<HostResult> {
+                let say = |m: &ToController| {
+                    let stats = LiveStats {
+                        agent_id: agent.clone(),
+                        status: 2,
+                        engine_replay: encode(m),
+                        ..Default::default()
+                    };
+                    tx_blocking
+                        .blocking_send(stats)
+                        .map_err(|_| anyhow::anyhow!("the controller is gone"))
+                };
+                let combine = |mine: StretchEnds| -> anyhow::Result<StretchEnds> {
+                    say(&ToController::StretchEnds(mine))?;
+                    match next()? {
+                        ToAgent::Combined(all) => Ok(all),
                         other => anyhow::bail!("unexpected message {other:?}"),
                     }
-                }
-            };
-            let hosts = Hosts::Several {
-                link: HostLink { to_others: local_tx, from_others: remote_rx },
-                combine: &combine,
-                interrupt: stop_rx,
-                start: Box::new(start_say),
-            };
-            let (runs, ending, _) = run_engines(&p, only.clone(), target, &args, hosts)?;
-            Ok(HostResult {
-                agent: agent.clone(),
-                first_engine: *only.start(),
-                last_engine: *only.end(),
-                runs,
-                error: ending.error,
-                direct_io: ending.direct_io,
-                cannot_keep_up: ending.cannot_keep_up,
-                started_at_ns: ending.started_at_ns,
-                skipped_rows: p.trace.skipped_rows,
-                clock_offset_ns: None,
-                clock_uncertainty_ns: None,
+                };
+                let start_next = next.clone();
+                let start_say = {
+                    let tx = tx_blocking.clone();
+                    let agent = agent.clone();
+                    move || -> anyhow::Result<i64> {
+                        let stats = LiveStats {
+                            agent_id: agent,
+                            status: 2,
+                            engine_replay: encode(&ToController::Prepared),
+                            ..Default::default()
+                        };
+                        tx.blocking_send(stats)
+                            .map_err(|_| anyhow::anyhow!("the controller is gone"))?;
+                        match start_next()? {
+                            ToAgent::StartAt(at) => Ok(at),
+                            other => anyhow::bail!("unexpected message {other:?}"),
+                        }
+                    }
+                };
+                let hosts = Hosts::Several {
+                    link: HostLink {
+                        to_others: local_tx,
+                        from_others: remote_rx,
+                    },
+                    combine: &combine,
+                    interrupt: stop_rx,
+                    start: Box::new(start_say),
+                };
+                let (runs, ending, _) = run_engines(&p, only.clone(), target, &args, hosts)?;
+                Ok(HostResult {
+                    agent: agent.clone(),
+                    first_engine: *only.start(),
+                    last_engine: *only.end(),
+                    runs,
+                    error: ending.error,
+                    direct_io: ending.direct_io,
+                    cannot_keep_up: ending.cannot_keep_up,
+                    started_at_ns: ending.started_at_ns,
+                    skipped_rows: p.trace.skipped_rows,
+                    clock_offset_ns: None,
+                    clock_uncertainty_ns: None,
+                })
             })
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("the replay crashed: {e}"))??;
+            .await
+            .map_err(|e| anyhow::anyhow!("the replay crashed: {e}"))??;
         // The replay has dropped its end of the channel: what it said last (too slow, failed) is passed on before the
         // forwarder ends.
         let _ = forward.await;
@@ -3683,10 +3768,15 @@ async fn engine_replay_stage(
     if let Err(e) = &result {
         let why = format!("{e:#}");
         if !why.contains("another host failed") && !why.starts_with("refused:") {
-            let _ = tx_stats.send(to_controller(&ToController::Failed(why))).await;
+            let _ = tx_stats
+                .send(to_controller(&ToController::Failed(why)))
+                .await;
         }
     }
-    *agent_state.engine_replay_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *agent_state
+        .engine_replay_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     dispatcher.abort();
     drop(tx);
     result.map_err(|e| fail("this host", e))
@@ -4043,12 +4133,9 @@ async fn execute_stages_workflow(
                 // Execute custom command
                 let mut own = tokio::process::Command::new(command);
                 own.args(args);
-                let output = gate()
-                    .run_command(own)
-                    .await
-                    .map_err(|e| {
-                        format!("Custom command '{}' failed to execute: {}", command, e)
-                    })?;
+                let output = gate().run_command(own).await.map_err(|e| {
+                    format!("Custom command '{}' failed to execute: {}", command, e)
+                })?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4098,7 +4185,15 @@ async fn execute_stages_workflow(
 
             sai3_bench::config::StageSpecificConfig::EngineReplay(replay) => {
                 info!("Executing ENGINE REPLAY stage: {}", stage.name);
-                engine_replay_stage(replay, &agent_id, agent_index, num_agents, &tx_stats, &agent_state).await?;
+                engine_replay_stage(
+                    replay,
+                    &agent_id,
+                    agent_index,
+                    num_agents,
+                    &tx_stats,
+                    &agent_state,
+                )
+                .await?;
                 info!("Engine replay stage complete");
             }
 
@@ -4212,7 +4307,8 @@ async fn execute_stages_workflow(
         };
 
         if let Err(e) = agent_state
-            .transition_for(job, 
+            .transition_for(
+                job,
                 ready_state,
                 &format!("stage {} complete, at barrier", stage.name),
             )

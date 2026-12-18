@@ -1,5 +1,7 @@
 // src/bin/controller.rs
 //
+// tonic::Status (the gRPC error type) is large; boxing it would only add noise here
+#![allow(clippy::result_large_err)]
 // Distributed workload controller with bidirectional streaming (v0.8.4+)
 //
 // Uses execute_workload RPC with separate control/stats channels to eliminate
@@ -30,6 +32,8 @@ use sai3_bench::live_stats::WorkloadStage as LiveWorkloadStage;
 use sai3_bench::perf_log::{PerfLogDeltaTracker, PerfLogWriter};
 
 pub mod pb {
+    // tonic-generated code returns tonic::Status (large) in Result; not ours to change
+    #[allow(clippy::result_large_err)]
     pub mod iobench {
         include!("../pb/iobench.rs");
     }
@@ -1499,7 +1503,7 @@ fn agent_failure_stats(agent_id: &str, message: String) -> LiveStats {
 fn release_barrier_msg(agent_id: &str, barrier_index: u32) -> ControlMessage {
     ControlMessage {
         command: control_message::Command::ReleaseBarrier as i32,
-        agent_id: agent_id.to_string(), // only this agent forwards it
+        agent_id: agent_id.to_string(),  // only this agent forwards it
         barrier_sequence: barrier_index, // stage index (0, 1, 2...)
         ..Default::default()
     }
@@ -2863,7 +2867,7 @@ impl BarrierManager {
 
         // Reset heartbeats
         let now = Instant::now();
-        for (_, hb) in self.agents.iter_mut() {
+        for hb in self.agents.values_mut() {
             hb.last_heartbeat = now;
             hb.last_progress = None;
             hb.missed_count = 0;
@@ -2890,7 +2894,12 @@ fn engine_replay_report(
     if !coord.in_use() {
         return Ok(None);
     }
-    let stages = config.distributed.as_ref().map(|d| d.get_sorted_stages()).transpose().map_err(|e| anyhow::anyhow!(e))?;
+    let stages = config
+        .distributed
+        .as_ref()
+        .map(|d| d.get_sorted_stages())
+        .transpose()
+        .map_err(|e| anyhow::anyhow!(e))?;
     let Some(stage) = stages.into_iter().flatten().find_map(|s| match s.config {
         sai3_bench::config::StageSpecificConfig::EngineReplay(r) => Some(r),
         _ => None,
@@ -2898,14 +2907,21 @@ fn engine_replay_report(
         return Ok(None);
     };
     let settings = report_settings(&stage.args)?;
-    let report = merge(coord.results.values().cloned().collect(), &coord.problems(), &settings);
+    let report = merge(
+        coord.results.values().cloned().collect(),
+        &coord.problems(),
+        &settings,
+    );
     let text = report::render_text(&report);
     println!("{text}");
     std::fs::write(dir.join("engine_replay_report.txt"), &text)?;
     let mut json = std::fs::File::create(dir.join("engine_replay_report.json"))?;
     report::write_json(&report, &mut json)?;
     let too_slow = report.stretch.as_ref().is_some_and(|s| s.cannot_keep_up)
-        && report.error.as_deref().is_some_and(|e| e.starts_with("cannot keep up"));
+        && report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("cannot keep up"));
     Ok(if too_slow {
         Some(sai3_bench::constants::EXIT_CANNOT_KEEP_UP)
     } else if report.error.is_some() {
@@ -3512,9 +3528,9 @@ async fn run_distributed_workload(
         let tx_failure = tx.clone();
         let agent_id_failure = agent_id.clone();
         let handle = tokio::spawn(async move {
-          // Whatever stops this agent's task early is reported to the main loop WITH the
-          // reason and the agent's name, so the run ends at once with a clear message.
-          let outcome: Result<(), anyhow::Error> = async {
+            // Whatever stops this agent's task early is reported to the main loop WITH the
+            // reason and the agent's name, so the run ends at once with a clear message.
+            let outcome: Result<(), anyhow::Error> = async {
             debug!("Connecting to agent at {}", addr);
 
             // Connect to agent
@@ -3839,11 +3855,11 @@ async fn run_distributed_workload(
             Ok::<(), anyhow::Error>(())
           }
           .await;
-          if let Err(ref e) = outcome {
-              error!("Agent {}: {:#}", agent_id_failure, e);
-              let _ = tx_failure.send(agent_failure_stats(&agent_id_failure, format!("{:#}", e)));
-          }
-          outcome
+            if let Err(ref e) = outcome {
+                error!("Agent {}: {:#}", agent_id_failure, e);
+                let _ = tx_failure.send(agent_failure_stats(&agent_id_failure, format!("{:#}", e)));
+            }
+            outcome
         });
 
         stream_handles.push(handle);
@@ -4109,8 +4125,8 @@ async fn run_distributed_workload(
                 .any(|s| s.barrier.is_some());
             if distributed_config.barrier_sync.enabled || has_stage_barriers {
                 let agent_ids: Vec<String> = ids.clone(); // the ids agents report under
-                // Use default phase config (prepare) for initialization
-                // Specific phase configs will be used in wait_for_barrier() calls
+                                                          // Use default phase config (prepare) for initialization
+                                                          // Specific phase configs will be used in wait_for_barrier() calls
                 let default_config = distributed_config.barrier_sync.get_phase_config("prepare");
                 if distributed_config.barrier_sync.enabled {
                     eprintln!(
@@ -4592,10 +4608,8 @@ async fn run_distributed_workload(
                                     let _ = tracker.transition_to(ControllerAgentState::Running, "workload started (no prepare)");
                                 }
                             }
-                            WorkloadStage::StageCleanup => {
-                                if tracker.state == ControllerAgentState::Running {
-                                    let _ = tracker.transition_to(ControllerAgentState::Cleaning, "cleanup phase started");
-                                }
+                            WorkloadStage::StageCleanup if tracker.state == ControllerAgentState::Running => {
+                                let _ = tracker.transition_to(ControllerAgentState::Cleaning, "cleanup phase started");
                             }
                             _ => {}  // Unknown or Custom stages don't trigger state changes
                         }
@@ -6320,7 +6334,7 @@ fn create_consolidated_prepare_tsv(
             let max_us = all_hist.max();
             let count = all_hist.len();
 
-            let avg_bytes = total_bytes / total_ops;
+            let avg_bytes = total_bytes.checked_div(total_ops).unwrap_or(0);
             let ops_per_sec = count as f64 / total_wall_seconds;
             let throughput_mibps =
                 (count as f64 * avg_bytes as f64) / total_wall_seconds / 1024.0 / 1024.0;
@@ -7127,7 +7141,10 @@ mod tests {
             let (any, reason) = check_agent_silence(&mut trackers, 60.0, 600.0);
             assert!(any, "{state:?}");
             let reason = reason.expect("a reason");
-            assert!(reason.contains("Agent a1") && !reason.contains("a2"), "{reason}");
+            assert!(
+                reason.contains("Agent a1") && !reason.contains("a2"),
+                "{reason}"
+            );
             assert_eq!(trackers["a1"].state, ControllerAgentState::Disconnected);
             assert_eq!(trackers["a2"].state, ControllerAgentState::Running);
         }

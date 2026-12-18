@@ -1461,7 +1461,9 @@ impl EndpointCache {
         let cache_location = self.cache_location.clone();
         timeout(
             Duration::from_secs(5),
-            crate::job_gate::spawn_blocking(move || Self::verify_database_files_sync(&cache_location)),
+            crate::job_gate::spawn_blocking(move || {
+                Self::verify_database_files_sync(&cache_location)
+            }),
         )
         .await
         .context(

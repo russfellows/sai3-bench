@@ -793,6 +793,10 @@ sai3-bench util ls gs://bucket/
 
 When `AWS_ENDPOINT_URL` is set, S3 requests automatically use path-style addressing (`endpoint/bucket/key`) instead of virtual-hosted style (`bucket.endpoint/key`). This is required for most S3-compatible storage systems.
 
+To use virtual-hosted style, set `AWS_S3_ADDRESSING_STYLE=virtual` (or `auto`); the default is `path`. The setting applies
+to every S3 request, and any other value is an error at the first S3 operation. For distributed runs, set it on the
+controller: it forwards every `AWS_*` variable to the agents.
+
 Build all binaries:
 
 ```bash

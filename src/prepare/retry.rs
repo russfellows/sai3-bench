@@ -198,7 +198,7 @@ pub(crate) async fn retry_failed_objects(
             let uri_for_retry = failure.uri.clone();
 
             let put_result =
-                retry_with_backoff(&format!("RETRY {}", &failure.uri), &retry_cfg, || {
+                retry_with_backoff(&format!("RETRY {}", failure.uri), &retry_cfg, || {
                     let store_ref = store.clone();
                     let uri_ref = uri_for_retry.clone();
                     let data_ref = data.clone();
