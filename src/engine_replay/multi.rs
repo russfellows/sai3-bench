@@ -248,6 +248,9 @@ pub struct HostIdentity {
     pub agent: String,
     pub trace_sha256: String,
     pub version: String,
+    /// The exact build (`crate::constants::BUILD_ID`)
+    #[serde(default)]
+    pub build: String,
 }
 
 /// An error naming every host that differs from the first one, or nothing if all agree.
@@ -267,6 +270,12 @@ pub fn check_identical(hosts: &[HostIdentity]) -> Result<()> {
             wrong.push(format!(
                 "{} runs version {}, {} runs {}",
                 h.agent, h.version, first.agent, first.version
+            ));
+        }
+        if h.build != first.build {
+            wrong.push(format!(
+                "{} runs build {}, {} runs {}",
+                h.agent, h.build, first.agent, first.build
             ));
         }
     }
@@ -363,6 +372,8 @@ pub enum To {
 #[derive(Debug, Default)]
 pub struct Coordinator {
     expected: usize,
+    /// The controller's own build: hosts of another are refused
+    build: Option<String>,
     identities: BTreeMap<String, HostIdentity>,
     prefilled: BTreeSet<String>,
     prepared: BTreeSet<String>,
@@ -387,6 +398,14 @@ impl Coordinator {
         Self {
             expected: hosts,
             ..Default::default()
+        }
+    }
+
+    /// The same, refusing every host whose build is not `build` (the controller's own).
+    pub fn with_build(hosts: usize, build: &str) -> Self {
+        Self {
+            build: Some(build.to_string()),
+            ..Self::new(hosts)
         }
     }
 
@@ -445,6 +464,17 @@ impl Coordinator {
         let all = |m: ToAgent| vec![(To::All, m)];
         Ok(match message {
             ToController::Identity(id) => {
+                // Another build than the controller's: refused at once, before anything else. An error ends the
+                // job without waiting for the host, whose build may not know what to do.
+                if let Some(build) = self.build.as_ref().filter(|b| **b != id.build) {
+                    let why = format!(
+                        "the hosts do not run the controller's build: {agent} runs build {}; the controller runs build {build}",
+                        id.build
+                    );
+                    self.identities.insert(agent.clone(), id);
+                    self.refused = Some(why.clone());
+                    bail!(why);
+                }
                 self.identities.insert(agent.clone(), id);
                 // Its clock first.
                 vec![(To::Agent(agent), ToAgent::Probe(now_ns))]
@@ -895,6 +925,11 @@ mod tests {
             agent: agent.into(),
             trace_sha256: sha.into(),
             version: "v".into(),
+            build: if agent == "old" {
+                "b0".into()
+            } else {
+                "b1".into()
+            },
         });
         let mut answers = c.on(agent, id, 0).unwrap();
         for _ in 0..100 {
@@ -1000,6 +1035,7 @@ mod tests {
             agent: "a".into(),
             trace_sha256: "s".into(),
             version: "v".into(),
+            build: "b1".into(),
         });
         assert_eq!(
             c.on("a", id, 1000).unwrap(),
@@ -1111,6 +1147,7 @@ mod tests {
             agent: agent.into(),
             trace_sha256: sha.into(),
             version: version.into(),
+            build: "b1".into(),
         };
         assert!(check_identical(&[host("a", "1", "v"), host("b", "1", "v")]).is_ok());
         let e = check_identical(&[
@@ -1123,6 +1160,55 @@ mod tests {
         assert!(
             e.contains("b has another trace") && e.contains("c runs version w"),
             "{e}"
+        );
+    }
+
+    /// B-002: an agent of another build is refused, even with the same version number, and the message names both
+    /// builds.
+    #[test]
+    fn an_agent_of_another_build_is_refused() {
+        let mut c = Coordinator::with_build(2, "b1");
+        identify(&mut c, "a", "1", 0, 10);
+        let old = ToController::Identity(HostIdentity {
+            agent: "old".into(),
+            trace_sha256: "1".into(),
+            version: "v".into(),
+            build: "b0".into(),
+        });
+        let why = c.on("old", old, 0).unwrap_err().to_string();
+        assert!(
+            why.contains("old runs build b0") && why.contains("the controller runs build b1"),
+            "{why}"
+        );
+        assert!(c.problems()[0].contains("old runs build b0"));
+        // The same build everywhere goes on.
+        let mut c = Coordinator::with_build(2, "b1");
+        identify(&mut c, "a", "1", 0, 10);
+        let answer = identify(&mut c, "b", "1", 0, 10);
+        assert!(
+            matches!(&answer[..], [(To::All, ToAgent::Proceed)]),
+            "{answer:?}"
+        );
+        // Agents of two builds are named, also without the controller's.
+        let host = |agent: &str, build: &str| HostIdentity {
+            agent: agent.into(),
+            trace_sha256: "1".into(),
+            version: "v".into(),
+            build: build.into(),
+        };
+        let e = check_identical(&[host("a", "b1"), host("c", "b2")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("c runs build b2, a runs b1"), "{e}");
+    }
+
+    /// The build id of this program: the commit, and a mark of changes not committed.
+    #[test]
+    fn the_build_id_names_the_commit() {
+        let id = crate::constants::BUILD_ID;
+        assert!(
+            id == "unknown" || (id.len() >= 12 && id[..12].chars().all(|c| c.is_ascii_hexdigit())),
+            "{id}"
         );
     }
 

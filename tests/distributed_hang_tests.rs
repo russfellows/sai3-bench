@@ -769,6 +769,8 @@ mod fake_agent {
         ReadyThenClose,
         /// READY, then the first step of an engine replay, then a result announced in more parts than allowed.
         EngineReplayTooManyParts,
+        /// An engine replay host of another build
+        EngineReplayOtherBuild,
     }
 
     type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
@@ -828,6 +830,25 @@ mod fake_agent {
                             .filter_map(|_| None::<Result<LiveStats, Status>>),
                     ),
                 ),
+                Behaviour::EngineReplayOtherBuild => {
+                    use sai3_bench::engine_replay::multi::{encode, HostIdentity, ToController};
+                    let identity = ToController::Identity(HostIdentity {
+                        agent: "agent-1".into(),
+                        trace_sha256: "0".into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        build: "0000000000000000000000000000000000000000".into(),
+                    });
+                    let say = LiveStats {
+                        agent_id: "agent-1".into(),
+                        status: 2,
+                        engine_replay: encode(&identity),
+                        ..Default::default()
+                    };
+                    Box::pin(
+                        tokio_stream::iter(vec![Ok(ready()), Ok(say)])
+                            .chain(tokio_stream::pending::<Result<LiveStats, Status>>()),
+                    )
+                }
                 Behaviour::EngineReplayTooManyParts => {
                     use sai3_bench::engine_replay::multi::{encode, HostIdentity, ToController};
                     let say = |m: ToController| LiveStats {
@@ -840,6 +861,7 @@ mod fake_agent {
                         agent: "agent-1".into(),
                         trace_sha256: "0".into(),
                         version: env!("CARGO_PKG_VERSION").into(),
+                        build: sai3_bench::constants::BUILD_ID.into(),
                     });
                     let part = ToController::ResultPart {
                         index: 0,
@@ -3018,6 +3040,51 @@ mod hosts {
         assert_eq!(r["complete"], false, "{r}");
         let why = r["error"].as_str().unwrap();
         assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
+    }
+
+    /// B-002: a host of another build than the controller's is refused, and the report names both builds, although
+    /// both report the same version number.
+    #[test]
+    fn a_host_of_another_build_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let fake = super::fake_agent::FakeAgent::start(
+            super::fake_agent::Behaviour::EngineReplayOtherBuild,
+        );
+        let spec = vec![(format!("127.0.0.1:{}", fake.port), "agent-1".to_string())];
+        let stage = "    - {name: replay, order: 1, type: engine_replay, completion: tasks_done, op_log: t.tsv, engines: 1, simulate: recorded}\n";
+        let cfg = write_cfg_for(
+            &work.join("job.yaml"),
+            &spec,
+            &work.join("data"),
+            Barrier::None,
+            stage,
+            "",
+        );
+        let cwd = work.join("ctl");
+        let out = run_ctl(
+            &[
+                "run",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--start-delay",
+                "0",
+            ],
+            &cwd,
+            CTL_LIMIT,
+            &[],
+        );
+        assert!(!out.status.success());
+        let r = report(&out, &cwd);
+        let why = r["error"].as_str().unwrap();
+        assert!(
+            why.contains("agent-1 runs build 0000000000000000000000000000000000000000")
+                && why.contains(&format!(
+                    "the controller runs build {}",
+                    sai3_bench::constants::BUILD_ID
+                )),
+            "{why}"
+        );
     }
 
     /// A host may begin its part while the controller still waits for another host to be ready (here the first one

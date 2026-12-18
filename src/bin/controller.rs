@@ -4313,7 +4313,10 @@ async fn run_distributed_workload(
     // Set when the run cannot go on (an agent is gone for good): handled after the loop.
     let mut fatal_agent_failure: Option<String> = None;
     // An engine replay stage: the controller joins the hosts (see sai3_bench::engine_replay::multi)
-    let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::new(expected_agents);
+    let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::with_build(
+        expected_agents,
+        sai3_bench::constants::BUILD_ID,
+    );
     // Messages the startup wait set aside are handled before anything new.
     let mut pending_stats = startup_backlog;
 

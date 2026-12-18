@@ -691,6 +691,10 @@ pub const ENGINE_HOSTS_RESULT_MAX_PARTS: u32 = 1 << 16;
 /// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
 pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
 
+/// The exact build of this program: its git commit, with `+changes-` and a hash when the tree had changes not
+/// committed ("unknown" outside a git tree). Hosts of a replay on several hosts must all run the controller's build.
+pub const BUILD_ID: &str = env!("SAI3_BUILD_ID");
+
 /// Engine replay: how often (seconds) each host prints, and sends to the controller, how far its engines have come
 /// (`--progress-secs`; 0: never)
 pub const ENGINE_PROGRESS_INTERVAL_SECS: u64 = 60;

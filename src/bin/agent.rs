@@ -3602,6 +3602,7 @@ async fn engine_replay_stage(
             agent: agent_id.to_string(),
             trace_sha256: sha,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            build: sai3_bench::constants::BUILD_ID.to_string(),
         };
         tx_stats
             .send(to_controller(&ToController::Identity(identity)))

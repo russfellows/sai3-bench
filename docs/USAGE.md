@@ -505,8 +505,10 @@ except `report`: the controller writes the report.
 
 What happens, in order:
 
-1. Every agent sends the SHA-256 of its trace and its program version. If any differ, the job is refused before any storage
-   is touched, naming the hosts that differ.
+1. Every agent sends the SHA-256 of its trace, its program version and its exact build: the git commit it was built
+   from, with `+changes-` and a hash when the tree had changes not committed. A host whose build is not the
+   controller's is refused at once, with both builds named; the same version number is not enough. If the hosts'
+   traces, versions or builds differ, the job is refused before any storage is touched, naming the hosts that differ.
 2. `prefill: per_host` makes each agent write the objects present at its own engines' starting points (for storage on each
    host); `one_host` makes the first agent write them for all engines (for shared storage). Every agent then checks its
    own engines' folders, as `replay --engines` does.

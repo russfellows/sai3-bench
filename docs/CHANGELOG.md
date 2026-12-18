@@ -66,6 +66,8 @@ All notable changes to sai3-bench are documented in this file.
   recomputed (no reads; no load or read of that engine starts during the recompute, its writes and deletes go on) and the receiving node writes what the request wrote into
   `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
   GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
+- **Exact builds on several hosts**: every host of an engine replay must run the controller's exact build (the git
+  commit, and a hash of changes not committed); another is refused at once with both builds named.
 - **Progress of an engine replay** while it runs: every 60 s (`--progress-secs`) a line for each engine with the share
   of its operations done and how far it is behind the recording, and a warning as soon as an engine is projected to
   miss the limit of its stretch. On several hosts the controller prints every host's lines. See "Progress" in
