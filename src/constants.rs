@@ -682,6 +682,13 @@ pub const ENGINE_HOSTS_MAX_START_SPREAD_NS: i64 = 10_000_000;
 /// so that the word reaches every host in time
 pub const ENGINE_HOSTS_START_LEAD_NS: i64 = 500_000_000;
 
+/// Engine replay on several hosts: the controller measures each host's clock with this many probes and keeps the one
+/// with the shortest round trip
+pub const ENGINE_HOSTS_CLOCK_PROBES: u32 = 5;
+
+/// Engine replay on several hosts: a host's result may come in at most this many parts (64 GiB)
+pub const ENGINE_HOSTS_RESULT_MAX_PARTS: u32 = 1 << 16;
+
 /// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
 pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
 

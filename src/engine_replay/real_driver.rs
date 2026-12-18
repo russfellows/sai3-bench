@@ -323,6 +323,8 @@ struct Shared {
     abort_tx: watch::Sender<bool>,
     first_error: Mutex<Option<String>>,
     collector: Mutex<std::sync::mpsc::Sender<OpRecord>>,
+    /// On several hosts: a failure here stops the others too
+    to_others: Option<mpsc::UnboundedSender<LocalEvent>>,
 }
 
 impl Shared {
@@ -331,8 +333,20 @@ impl Shared {
     }
 
     fn fail(&self, message: String) {
+        self.stop_with(message, true);
+    }
+
+    /// Another host failed: stop, and do not tell them.
+    fn fail_from_others(&self, message: String) {
+        self.stop_with(message, false);
+    }
+
+    fn stop_with(&self, message: String, tell_others: bool) {
         let mut slot = self.first_error.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
+            if let (true, Some(others)) = (tell_others, &self.to_others) {
+                let _ = others.send(LocalEvent::Failed(message.clone()));
+            }
             *slot = Some(message);
         }
         self.abort.store(true, Ordering::SeqCst);
@@ -343,12 +357,17 @@ impl Shared {
 /// The other hosts decide with ours: when all their engines have finished their stretch too, ours stop issuing; when an
 /// engine of theirs is too slow, ours give up.
 async fn listen_to_others(mut from_others: watch::Receiver<Remote>, shared: Arc<Shared>) {
-    let Some(together) = shared.together.as_ref() else {
-        return;
-    };
     while from_others.changed().await.is_ok() {
-        match *from_others.borrow_and_update() {
-            Remote::Nothing => {}
+        let remote = from_others.borrow_and_update().clone();
+        if let Remote::Failed(why) = remote {
+            shared.fail_from_others(format!("another host failed: {why}"));
+            continue;
+        }
+        let Some(together) = shared.together.as_ref() else {
+            continue;
+        };
+        match remote {
+            Remote::Nothing | Remote::Failed(_) => {}
             Remote::AllDone => {
                 together.stop.send_replace(AllStop::Finished(shared.now_ns()));
             }
@@ -477,6 +496,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         abort_tx: watch::channel(false).0,
         first_error: Mutex::new(None),
         collector: Mutex::new(ctx),
+        to_others: params.link.as_ref().map(|l| l.to_others.clone()),
     });
 
     let watcher = params.interrupt.take().map(|mut stop| {

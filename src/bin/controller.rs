@@ -2898,7 +2898,7 @@ fn engine_replay_report(
         return Ok(None);
     };
     let settings = report_settings(&stage.args)?;
-    let report = merge(coord.results.values().cloned().collect(), &coord.missing(), &settings);
+    let report = merge(coord.results.values().cloned().collect(), &coord.problems(), &settings);
     let text = report::render_text(&report);
     println!("{text}");
     std::fs::write(dir.join("engine_replay_report.txt"), &text)?;
@@ -2915,6 +2915,21 @@ fn engine_replay_report(
     } else {
         None
     })
+}
+
+/// A job that ends early still gets the report of its engine replay, which says that it is not valid and why.
+fn engine_replay_report_of_failure(
+    config: &sai3_bench::config::Config,
+    coord: &mut sai3_bench::engine_replay::multi::Coordinator,
+    dir: &std::path::Path,
+    problem: &str,
+) {
+    coord.problems.push(problem.to_string());
+    match engine_replay_report(config, coord, dir) {
+        Ok(Some(_)) => println!("Results saved to: {}", dir.display()),
+        Ok(None) => {}
+        Err(e) => error!("Failed to write the engine replay report: {e:#}"),
+    }
 }
 
 /// Execute a distributed workload across multiple agents
@@ -4326,13 +4341,12 @@ async fn run_distributed_workload(
                         // A step of an engine replay: the message carries nothing else.
                         if !stats.engine_replay.is_empty() {
                             use sai3_bench::engine_replay::multi::{decode, encode, To, ToController};
-                            let offset = tracker.clock_offset_ns.unwrap_or(0);
                             let now_ns = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_nanos() as i64;
                             let answers = decode::<ToController>(&stats.engine_replay)
-                                .and_then(|m| engine_coord.on(&stats.agent_id, offset, m, now_ns));
+                                .and_then(|m| engine_coord.on(&stats.agent_id, m, now_ns));
                             match answers {
                                 Ok(answers) => {
                                     for (to, message) in answers {
@@ -4729,6 +4743,13 @@ async fn run_distributed_workload(
                             let partial_msg = format!("Partial results saved to: {}", results_dir.path().display());
                             eprintln!("{}", partial_msg);
 
+                            engine_replay_report_of_failure(
+                                &config,
+                                &mut engine_coord,
+                                results_dir.path(),
+                                &format!("{} failed: {}", stats.agent_id, error_msg),
+                            );
+
                             // Abort all agents and exit
                             abort_all_agents(agent_addrs, &mut agent_trackers, insecure, agent_ca, agent_domain).await;
                             anyhow::bail!("Agent {} workload execution failed: {}", stats.agent_id, error_msg);
@@ -5044,6 +5065,7 @@ async fn run_distributed_workload(
     // finishing): keep what was measured, stop the other agents and exit with the reason.
     if let Some(reason) = fatal_agent_failure {
         progress_bar.finish_with_message(format!("❌ {}", reason));
+        engine_replay_report_of_failure(&config, &mut engine_coord, results_dir.path(), &reason);
         if let Err(e) = results_dir.finalize(run_wall_start.elapsed().as_secs_f64()) {
             error!("Failed to finalize results directory: {}", e);
         }

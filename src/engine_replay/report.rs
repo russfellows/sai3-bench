@@ -348,8 +348,13 @@ pub struct HostReport {
     pub agent: String,
     pub first_engine: u32,
     pub last_engine: u32,
-    /// How much later than the first host its engines' clocks started, on the controller's clock
+    /// How much later than the first host its engines' clocks started, on the controller's clock. This shows how exactly
+    /// each host kept the start it was given; that the hosts' clocks agree is known only to within the uncertainty below.
     pub start_offset_ns: i64,
+    /// How far the host's clock is ahead of the controller's, as measured before the start
+    pub clock_offset_ns: Option<i64>,
+    /// The uncertainty of that measurement: half the round trip of the best of several probes
+    pub clock_uncertainty_ns: Option<i64>,
     /// Its engines together
     pub overall: EngineReport,
     pub client_limited: Option<String>,
@@ -1079,11 +1084,13 @@ pub fn render_text(report: &Report) -> String {
         for h in &report.hosts {
             let _ = writeln!(
                 out,
-                "  {}: engines {:04} to {:04}, started {:.3} ms after the first{}{}",
+                "  {}: engines {:04} to {:04}, started {:.3} ms after the first, clock {:+.3} ms ± {:.3} ms{}{}",
                 h.agent,
                 h.first_engine,
                 h.last_engine,
                 h.start_offset_ns as f64 / 1e6,
+                h.clock_offset_ns.unwrap_or(0) as f64 / 1e6,
+                h.clock_uncertainty_ns.unwrap_or(0) as f64 / 1e6,
                 h.client_limited.as_ref().map_or(String::new(), |c| format!(", LIMITED BY THE CLIENT: {c}")),
                 h.error.as_ref().map_or(String::new(), |e| format!(", NOT VALID: {e}")),
             );

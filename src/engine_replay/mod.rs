@@ -157,7 +157,7 @@ impl Stretch {
 
 /// The storage was too slow: an engine did not come to the end of its stretch in time. A result, but not a measurement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CannotKeepUp(pub String);
+pub struct CannotKeepUp(pub String, pub u32);
 
 impl std::fmt::Display for CannotKeepUp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -181,11 +181,17 @@ impl std::error::Error for ClientLimited {}
 
 impl CannotKeepUp {
     fn new(engine: u32, s: &Stretch) -> Self {
-        Self(format!(
+        let message = format!(
             "engine {engine:04} did not finish its {:.1} s of recorded time (warm-up included) in {} times that time",
             (s.warmup_ns + s.length_ns) as f64 / 1e9,
             s.max_slowdown
-        ))
+        );
+        Self(message, engine)
+    }
+
+    /// The engine that was too slow
+    pub fn engine(&self) -> u32 {
+        self.1
     }
 }
 

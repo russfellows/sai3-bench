@@ -41,8 +41,10 @@ All notable changes to sai3-bench are documented in this file.
   hosts. Agents with another trace (SHA-256) or program version are refused before any I/O. Prefill per host or by one
   host for all. All hosts start at one moment, corrected for their clocks (more than 10 ms apart makes the result
   invalid). With `recorded_duration` all engines on all hosts go on until all have finished, and one host that is too
-  slow stops all (exit status 3). The controller makes one report from everything the engines did, with each host's part
-  and the worst host, and writes `engine_replay_report.json`. See "Engine replay on several hosts" in docs/USAGE.md.
+  slow stops all (exit status 3); a host that fails or is lost stops all at once, and the report still says why. Each
+  host's clock is measured with probes and reported with its uncertainty. One `engine_replay` stage per job. The
+  controller makes one report from everything the engines did, with each host's part and the worst host, and writes
+  `engine_replay_report.json`. See "Engine replay on several hosts" in docs/USAGE.md.
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
   trace the way an inference engine that loads cached data before it computes would issue it: a
   *load* (all the GETs with one load number, the `thread` column of a GET) is read with a few reads at

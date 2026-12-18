@@ -2662,6 +2662,15 @@ impl DistributedConfig {
         if stages.is_empty() {
             return Err("stages list cannot be empty".to_string());
         }
+        let engine_replays = stages
+            .iter()
+            .filter(|s| matches!(s.config, StageSpecificConfig::EngineReplay(_)))
+            .count();
+        if engine_replays > 1 {
+            return Err(format!(
+                "a job can have only one engine_replay stage, this one has {engine_replays}: run them as separate jobs"
+            ));
+        }
 
         // Check for unique stage names
         let mut names = std::collections::HashSet::new();

@@ -3491,6 +3491,7 @@ async fn engine_replay_stage(
     let (remote_tx, remote_rx) = tokio::sync::watch::channel(Remote::Nothing);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (step_tx, step_rx) = std::sync::mpsc::channel::<ToAgent>();
+    let (echo_stats, echo_agent) = (tx_stats.clone(), agent_id.to_string());
     let dispatcher = tokio::spawn(async move {
         loop {
             let message = tokio::select! {
@@ -3501,6 +3502,17 @@ async fn engine_replay_stage(
             match message {
                 ToAgent::AllDone => { remote_tx.send_replace(Remote::AllDone); }
                 ToAgent::TooSlow(e) => { remote_tx.send_replace(Remote::TooSlow(e)); }
+                // At once: the time between probe and answer is the uncertainty of this host's clock.
+                ToAgent::Probe(sent_ns) => {
+                    let echo = ToController::Echo { sent_ns, host_ns: host_clock_ns() };
+                    let stats = LiveStats { agent_id: echo_agent.clone(), status: 2, engine_replay: encode(&echo), ..Default::default() };
+                    let _ = echo_stats.send(stats).await;
+                }
+                // Another host failed: the replay here stops, and so does any wait for a step.
+                ToAgent::Failed(why) => {
+                    remote_tx.send_replace(Remote::Failed(why.clone()));
+                    let _ = step_tx.send(ToAgent::Refused(format!("another host failed: {why}")));
+                }
                 ToAgent::Refused(why) => {
                     stop_tx.send_replace(true);
                     let _ = step_tx.send(ToAgent::Refused(why));
@@ -3588,6 +3600,7 @@ async fn engine_replay_stage(
                     let m = match e {
                         LocalEvent::StretchDone => ToController::StretchDone,
                         LocalEvent::TooSlow(engine) => ToController::TooSlow(engine),
+                        LocalEvent::Failed(why) => ToController::Failed(why),
                     };
                     let stats = LiveStats { agent_id: agent_id.clone(), status: 2, engine_replay: encode(&m), ..Default::default() };
                     if tx_stats.send(stats).await.is_err() {
@@ -3643,11 +3656,15 @@ async fn engine_replay_stage(
                 cannot_keep_up: ending.cannot_keep_up,
                 started_at_ns: ending.started_at_ns,
                 skipped_rows: p.trace.skipped_rows,
+                clock_offset_ns: None,
+                clock_uncertainty_ns: None,
             })
         })
         .await
         .map_err(|e| anyhow::anyhow!("the replay crashed: {e}"))??;
-        forward.abort();
+        // The replay has dropped its end of the channel: what it said last (too slow, failed) is passed on before the
+        // forwarder ends.
+        let _ = forward.await;
 
         // 4. Everything the engines did, to the controller.
         for part in result_parts(&outcome)? {
@@ -3656,6 +3673,13 @@ async fn engine_replay_stage(
         Ok(())
     }
     .await;
+    // A failure here (not one of another host, nor a refusal) stops the others too.
+    if let Err(e) = &result {
+        let why = format!("{e:#}");
+        if !why.contains("another host failed") && !why.starts_with("refused:") {
+            let _ = tx_stats.send(to_controller(&ToController::Failed(why))).await;
+        }
+    }
     *agent_state.engine_replay_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
     dispatcher.abort();
     drop(tx);

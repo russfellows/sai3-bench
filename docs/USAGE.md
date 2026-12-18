@@ -499,9 +499,13 @@ What happens, in order:
 2. `prefill: per_host` makes each agent write the objects present at its own engines' starting points (for storage on each
    host); `one_host` makes the first agent write them for all engines (for shared storage). Every agent then checks its
    own engines' folders, as `replay --engines` does.
-3. When all are ready, the controller sets one start, half a second ahead, and sends it to each agent on that agent's own
-   clock (corrected by the offset the controller measured when the job began). Each agent logs when its engines' clocks
-   started. If the hosts started more than 10 ms apart, the result is not valid.
+3. Before that, the controller measures each agent's clock with five probes and keeps the one with the shortest round
+   trip: the offset of the agent's clock, give or take half that round trip. When all are ready, it sets one start,
+   half a second ahead, and sends it to each agent on that agent's own clock. Each agent logs when its engines' clocks
+   started (on its real clock). The report gives each host's start after the first one, its clock offset and the
+   uncertainty of that offset. The start times show how exactly each host kept the start it was given (more than 10 ms
+   apart makes the result invalid); that the hosts' clocks agree is known only to within the stated uncertainty,
+   typically well under a millisecond in one rack. Engines start minutes apart in the recording anyway.
 4. With `recorded_duration`, every engine on every host goes on until all have finished their stretch, as on one host. An
    engine that is too slow on any host stops all of them, and the controller exits with status 3.
 5. Each agent sends everything its engines did to the controller, which makes one report from all of it, exactly as one
@@ -509,8 +513,10 @@ What happens, in order:
    host for each measure. It is printed and written to `engine_replay_report.json` and `.txt` in the results directory.
    The exit status is that of `replay --engines`: 3 cannot keep up, 4 limited by the client, 1 anything else wrong.
 
-A host that is lost, a stop of the job, or a refusal ends the replay on every host; no host accepts another job before
-every operation of its part has ended. With `simulate`, the hosts give the same report as one host would.
+A host that fails (a storage error, an interrupt) or is lost, a stop of the job, or a refusal ends the replay on every host
+at once; the report is still written, says that the run is not valid, and names the host. No host accepts another job
+before every operation of its part has ended. A job can have one `engine_replay` stage. With `simulate`, the hosts give
+the same report as one host would.
 
 ## Controller Autotune (v0.8.70+)
 

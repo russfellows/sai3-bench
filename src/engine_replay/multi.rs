@@ -14,7 +14,8 @@ use super::report::{
 use super::virtual_driver::StretchEnds;
 use super::{CannotKeepUp, EngineRun};
 use crate::constants::{
-    ENGINE_HOSTS_MAX_START_SPREAD_NS, ENGINE_HOSTS_RESULT_PART_BYTES, ENGINE_HOSTS_START_LEAD_NS,
+    ENGINE_HOSTS_CLOCK_PROBES as CLOCK_PROBES, ENGINE_HOSTS_MAX_START_SPREAD_NS,
+    ENGINE_HOSTS_RESULT_MAX_PARTS, ENGINE_HOSTS_RESULT_PART_BYTES, ENGINE_HOSTS_START_LEAD_NS,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -33,16 +34,18 @@ pub fn engine_range(total: u32, hosts: u32, index: u32) -> RangeInclusive<u32> {
 }
 
 /// What the engines of this host tell the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalEvent {
     /// Every engine of this host has finished its stretch of the recording
     StretchDone,
     /// This engine went past its limit: all hosts give up
     TooSlow(u32),
+    /// The replay of this host failed: all hosts stop
+    Failed(String),
 }
 
 /// What the other hosts have said, as one state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Remote {
     #[default]
     Nothing,
@@ -50,6 +53,8 @@ pub enum Remote {
     AllDone,
     /// An engine somewhere went past its limit
     TooSlow(u32),
+    /// Another host failed: stop
+    Failed(String),
 }
 
 /// How the engines of one host hear from and speak to the others (through the controller).
@@ -103,6 +108,10 @@ pub struct HostResult {
     pub cannot_keep_up: Option<CannotKeepUp>,
     /// When the engines' clocks started, ns since the Unix epoch, on the clock of the controller (None in a simulation)
     pub started_at_ns: Option<i64>,
+    /// How far this host's clock is ahead of the controller's, as measured before the start, and the uncertainty of that
+    /// measurement (half the round trip of the best probe). Set by the controller.
+    pub clock_offset_ns: Option<i64>,
+    pub clock_uncertainty_ns: Option<i64>,
     /// Rows of the trace that were not GET, PUT or DELETE and were skipped
     pub skipped_rows: u64,
 }
@@ -124,18 +133,15 @@ impl HostResult {
 const RESULT_ZSTD_LEVEL: i32 = 3;
 
 /// The report of a replay on several hosts, from everything every host did: the same report as one host would make
-/// for all engines, and each host's part. `missing` names hosts whose result never came.
-pub fn merge(hosts: Vec<HostResult>, missing: &[String], settings: &ReportSettings) -> Report {
+/// for all engines, and each host's part. `problems` are what the controller knows besides (see [`Coordinator::problems`]).
+pub fn merge(hosts: Vec<HostResult>, problems: &[String], settings: &ReportSettings) -> Report {
     let skipped_rows = hosts.first().map_or(0, |h| h.skipped_rows);
     let mut hosts = hosts;
     hosts.sort_by_key(|h| h.first_engine);
     let starts = || hosts.iter().filter_map(|h| h.started_at_ns);
     let first_start = starts().min().unwrap_or(0);
     let spread = starts().max().unwrap_or(0) - first_start;
-    let mut wrong: Vec<String> = missing
-        .iter()
-        .map(|a| format!("no result from {a}"))
-        .collect();
+    let mut wrong: Vec<String> = problems.to_vec();
     wrong.extend(
         hosts
             .iter()
@@ -157,7 +163,11 @@ pub fn merge(hosts: Vec<HostResult>, missing: &[String], settings: &ReportSettin
             buffered_reads: a.buffered_reads + b.buffered_reads,
             buffered_writes: a.buffered_writes + b.buffered_writes,
         });
-    let cannot_keep_up = hosts.iter().find_map(|h| h.cannot_keep_up.clone());
+    // The same on any order of the hosts: the lowest engine that was too slow
+    let cannot_keep_up = hosts
+        .iter()
+        .filter_map(|h| h.cannot_keep_up.clone())
+        .min_by_key(|c| c.engine());
     let parts: Vec<HostReport> = hosts
         .iter()
         .map(|h| {
@@ -172,6 +182,8 @@ pub fn merge(hosts: Vec<HostResult>, missing: &[String], settings: &ReportSettin
                 first_engine: h.first_engine,
                 last_engine: h.last_engine,
                 start_offset_ns: h.started_at_ns.map_or(0, |s| s - first_start),
+                clock_offset_ns: h.clock_offset_ns,
+                clock_uncertainty_ns: h.clock_uncertainty_ns,
                 client_limited: client_limited(&engines, &overall),
                 overall,
                 error: h.error.clone(),
@@ -279,6 +291,10 @@ pub enum ToController {
         count: u32,
         bytes: Vec<u8>,
     },
+    /// The answer to [`ToAgent::Probe`]: the controller's time it carried, and this host's time when it came
+    Echo { sent_ns: i64, host_ns: i64 },
+    /// The replay of this host failed
+    Failed(String),
 }
 
 /// A message of the controller to an agent's engine replay.
@@ -296,6 +312,10 @@ pub enum ToAgent {
     TooSlow(u32),
     /// The replay may not go on
     Refused(String),
+    /// Answer at once with [`ToController::Echo`]: the controller's time now, to measure the host's clock
+    Probe(i64),
+    /// A host failed: all stop
+    Failed(String),
 }
 
 /// Encode a message for the `engine_replay` field of the protocol.
@@ -323,7 +343,12 @@ pub struct Coordinator {
     identities: BTreeMap<String, HostIdentity>,
     prefilled: BTreeSet<String>,
     prepared: BTreeSet<String>,
-    offsets: BTreeMap<String, i64>,
+    /// Per host: (offset, uncertainty) of its clock from the best probe so far, and the number of probes answered
+    clocks: BTreeMap<String, ((i64, i64), u32)>,
+    /// Hosts that failed, and why
+    pub failures: BTreeMap<String, String>,
+    /// Anything else that makes the replay invalid, said by the controller (a lost host)
+    pub problems: Vec<String>,
     ends: BTreeMap<String, StretchEnds>,
     done: BTreeSet<String>,
     too_slow_told: bool,
@@ -347,21 +372,49 @@ impl Coordinator {
         !self.identities.is_empty()
     }
 
-    /// Hosts that took part but whose result has not come
-    pub fn missing(&self) -> Vec<String> {
-        self.identities
-            .keys()
-            .filter(|a| !self.results.contains_key(*a))
-            .cloned()
-            .collect()
+    /// Everything that makes the replay invalid besides what the hosts' results say: a refusal, failed and lost hosts,
+    /// results that never came.
+    pub fn problems(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.refused.iter().cloned().collect();
+        all.extend(
+            self.failures
+                .iter()
+                .map(|(a, why)| format!("{a} failed: {why}")),
+        );
+        all.extend(self.problems.iter().cloned());
+        all.extend(
+            self.identities
+                .keys()
+                .filter(|a| !self.results.contains_key(*a))
+                .map(|a| format!("no result from {a}")),
+        );
+        all
     }
 
-    /// A message of `agent`, whose clock is `offset_ns` ahead of the controller's; `now_ns` is the controller's time.
-    /// Returns the answers to send.
+    /// Identities of all hosts are in and every clock is measured: on to the next step, or refuse.
+    fn identified(&mut self) -> Vec<(To, ToAgent)> {
+        let measured = self
+            .clocks
+            .values()
+            .filter(|(_, n)| *n >= CLOCK_PROBES)
+            .count();
+        if self.identities.len() < self.expected || measured < self.expected {
+            return vec![];
+        }
+        let ids: Vec<HostIdentity> = self.identities.values().cloned().collect();
+        match check_identical(&ids) {
+            Ok(()) => vec![(To::All, ToAgent::Proceed)],
+            Err(e) => {
+                self.refused = Some(e.to_string());
+                vec![(To::All, ToAgent::Refused(e.to_string()))]
+            }
+        }
+    }
+
+    /// A message of `agent`; `now_ns` is the controller's time. Returns the answers to send.
     pub fn on(
         &mut self,
         agent: &str,
-        offset_ns: i64,
         message: ToController,
         now_ns: i64,
     ) -> Result<Vec<(To, ToAgent)>> {
@@ -370,17 +423,34 @@ impl Coordinator {
         Ok(match message {
             ToController::Identity(id) => {
                 self.identities.insert(agent.clone(), id);
-                self.offsets.insert(agent, offset_ns);
-                if self.identities.len() < self.expected {
-                    vec![]
+                // Its clock first.
+                vec![(To::Agent(agent), ToAgent::Probe(now_ns))]
+            }
+            ToController::Echo { sent_ns, host_ns } => {
+                // The host read its clock somewhere in the round trip: in the middle, give or take half of it.
+                let half = (now_ns - sent_ns).max(0) / 2;
+                let offset = host_ns - (sent_ns + half);
+                let entry = self
+                    .clocks
+                    .entry(agent.clone())
+                    .or_insert(((offset, half), 0));
+                if half <= entry.0 .1 {
+                    entry.0 = (offset, half);
+                }
+                entry.1 += 1;
+                if entry.1 < CLOCK_PROBES {
+                    vec![(To::Agent(agent), ToAgent::Probe(now_ns))]
                 } else {
-                    let ids: Vec<HostIdentity> = self.identities.values().cloned().collect();
-                    match check_identical(&ids) {
-                        Ok(()) => all(ToAgent::Proceed),
-                        Err(e) => {
-                            self.refused = Some(e.to_string());
-                            all(ToAgent::Refused(e.to_string()))
-                        }
+                    self.identified()
+                }
+            }
+            ToController::Failed(why) => {
+                let message = format!("{agent}: {why}");
+                match self.failures.entry(agent) {
+                    std::collections::btree_map::Entry::Occupied(_) => vec![],
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(why);
+                        all(ToAgent::Failed(message))
                     }
                 }
             }
@@ -399,9 +469,11 @@ impl Coordinator {
                 } else {
                     // One moment for all, on each agent's own clock.
                     let start = now_ns + ENGINE_HOSTS_START_LEAD_NS;
-                    self.offsets
+                    self.clocks
                         .iter()
-                        .map(|(a, offset)| (To::Agent(a.clone()), ToAgent::StartAt(start + offset)))
+                        .map(|(a, ((offset, _), _))| {
+                            (To::Agent(a.clone()), ToAgent::StartAt(start + offset))
+                        })
                         .collect()
                 }
             }
@@ -439,6 +511,9 @@ impl Coordinator {
                 count,
                 bytes,
             } => {
+                if count == 0 || count > ENGINE_HOSTS_RESULT_MAX_PARTS {
+                    bail!("{agent} announced a result in {count} parts (at most {ENGINE_HOSTS_RESULT_MAX_PARTS})");
+                }
                 let parts = self
                     .parts
                     .entry(agent.clone())
@@ -448,6 +523,10 @@ impl Coordinator {
                 }
                 parts[index as usize] = Some(bytes);
                 if parts.iter().all(Option::is_some) {
+                    println!(
+                        "Engine replay: the result of {agent} came in {count} parts, {} bytes",
+                        parts.iter().flatten().map(Vec::len).sum::<usize>()
+                    );
                     let bytes: Vec<u8> = self
                         .parts
                         .remove(&agent)
@@ -458,8 +537,13 @@ impl Coordinator {
                         .collect();
                     let mut result = HostResult::decode(&bytes)?;
                     // On the controller's clock
-                    let offset = self.offsets.get(&agent).copied().unwrap_or(0);
+                    let clock = self.clocks.get(&agent).map(|c| c.0);
+                    let Some((offset, uncertainty)) = clock else {
+                        bail!("{agent} sent a result, but its clock was never measured");
+                    };
                     result.started_at_ns = result.started_at_ns.map(|s| s - offset);
+                    result.clock_offset_ns = Some(offset);
+                    result.clock_uncertainty_ns = Some(uncertainty);
                     self.results.insert(agent, result);
                 }
                 vec![]
@@ -652,6 +736,8 @@ mod tests {
                             cannot_keep_up: ending.cannot_keep_up,
                             started_at_ns: None,
                             skipped_rows: 0,
+                            clock_offset_ns: None,
+                            clock_uncertainty_ns: None,
                         }
                     })
                     .collect();
@@ -667,34 +753,53 @@ mod tests {
         }
     }
 
+    /// Identity and clock probes of `agent`, whose clock is `offset` ahead and whose answers take `trip` ns.
+    fn identify(
+        c: &mut Coordinator,
+        agent: &str,
+        sha: &str,
+        offset: i64,
+        trip: i64,
+    ) -> Vec<(To, ToAgent)> {
+        let id = ToController::Identity(HostIdentity {
+            agent: agent.into(),
+            trace_sha256: sha.into(),
+            version: "v".into(),
+        });
+        let mut answers = c.on(agent, id, 0).unwrap();
+        for _ in 0..100 {
+            match answers.as_slice() {
+                [(To::Agent(a), ToAgent::Probe(sent))] if a == agent => {
+                    let echo = ToController::Echo {
+                        sent_ns: *sent,
+                        host_ns: sent + trip / 2 + offset,
+                    };
+                    answers = c.on(agent, echo, sent + trip).unwrap();
+                }
+                _ => return answers,
+            }
+        }
+        panic!("the probes never end")
+    }
+
     #[test]
     fn the_controller_answers_each_step_when_all_hosts_have_reached_it() {
-        let id = |agent: &str| {
-            ToController::Identity(HostIdentity {
-                agent: agent.into(),
-                trace_sha256: "s".into(),
-                version: "v".into(),
-            })
-        };
         let mut c = Coordinator::new(2);
-        assert!(c.on("a", 100, id("a"), 0).unwrap().is_empty());
+        assert!(identify(&mut c, "a", "s", 100, 10).is_empty());
         assert_eq!(
-            c.on("b", -50, id("b"), 0).unwrap(),
+            identify(&mut c, "b", "s", -50, 10),
             vec![(To::All, ToAgent::Proceed)]
         );
-        assert!(c
-            .on("a", 0, ToController::PrefillDone, 0)
-            .unwrap()
-            .is_empty());
+        assert!(c.on("a", ToController::PrefillDone, 0).unwrap().is_empty());
         assert_eq!(
-            c.on("b", 0, ToController::PrefillDone, 0).unwrap(),
+            c.on("b", ToController::PrefillDone, 0).unwrap(),
             vec![(To::All, ToAgent::Proceed)]
         );
-        assert!(c.on("b", 0, ToController::Prepared, 7).unwrap().is_empty());
+        assert!(c.on("b", ToController::Prepared, 7).unwrap().is_empty());
         // Each agent gets the same moment on its own clock.
         let start = 1000 + ENGINE_HOSTS_START_LEAD_NS;
         assert_eq!(
-            c.on("a", 0, ToController::Prepared, 1000).unwrap(),
+            c.on("a", ToController::Prepared, 1000).unwrap(),
             vec![
                 (To::Agent("a".into()), ToAgent::StartAt(start + 100)),
                 (To::Agent("b".into()), ToAgent::StartAt(start - 50))
@@ -702,9 +807,9 @@ mod tests {
         );
         let ends =
             |last_end, too_slow| ToController::StretchEnds(StretchEnds { last_end, too_slow });
-        assert!(c.on("a", 0, ends(5, None), 0).unwrap().is_empty());
+        assert!(c.on("a", ends(5, None), 0).unwrap().is_empty());
         assert_eq!(
-            c.on("b", 0, ends(9, Some((3, 7))), 0).unwrap(),
+            c.on("b", ends(9, Some((3, 7))), 0).unwrap(),
             vec![(
                 To::All,
                 ToAgent::Combined(StretchEnds {
@@ -714,24 +819,19 @@ mod tests {
             )]
         );
         assert_eq!(
-            c.on("a", 0, ToController::TooSlow(4), 0).unwrap(),
+            c.on("a", ToController::TooSlow(4), 0).unwrap(),
             vec![(To::All, ToAgent::TooSlow(4))]
         );
         assert!(
-            c.on("b", 0, ToController::TooSlow(6), 0)
-                .unwrap()
-                .is_empty(),
+            c.on("b", ToController::TooSlow(6), 0).unwrap().is_empty(),
             "said once"
         );
-        assert!(c
-            .on("a", 0, ToController::StretchDone, 0)
-            .unwrap()
-            .is_empty());
+        assert!(c.on("a", ToController::StretchDone, 0).unwrap().is_empty());
         assert_eq!(
-            c.on("b", 0, ToController::StretchDone, 0).unwrap(),
+            c.on("b", ToController::StretchDone, 0).unwrap(),
             vec![(To::All, ToAgent::AllDone)]
         );
-        // A result in several parts, its start on the controller's clock.
+        // A result in several parts, its start on the controller's clock, with the clock it was measured by.
         let result = HostResult {
             agent: "a".into(),
             first_engine: 1,
@@ -748,31 +848,126 @@ mod tests {
             cannot_keep_up: None,
             started_at_ns: Some(5000),
             skipped_rows: 0,
+            clock_offset_ns: None,
+            clock_uncertainty_ns: None,
         };
-        let parts = result_parts(&result).unwrap();
-        for p in parts.into_iter().rev() {
-            c.on("a", 0, p, 0).unwrap();
+        for p in result_parts(&result).unwrap().into_iter().rev() {
+            c.on("a", p, 0).unwrap();
         }
-        assert_eq!(c.results["a"].started_at_ns, Some(5000 - 100));
-        assert_eq!(c.missing(), vec!["b".to_string()]);
+        let a = &c.results["a"];
+        assert_eq!(
+            (a.started_at_ns, a.clock_offset_ns, a.clock_uncertainty_ns),
+            (Some(5000 - 100), Some(100), Some(5))
+        );
+        assert_eq!(c.problems(), vec!["no result from b".to_string()]);
+    }
+
+    /// The best of the probes counts: the one with the shortest round trip, whose half is the uncertainty.
+    #[test]
+    fn a_clock_is_measured_by_its_quickest_probe() {
+        let mut c = Coordinator::new(1);
+        let id = ToController::Identity(HostIdentity {
+            agent: "a".into(),
+            trace_sha256: "s".into(),
+            version: "v".into(),
+        });
+        assert_eq!(
+            c.on("a", id, 1000).unwrap(),
+            vec![(To::Agent("a".into()), ToAgent::Probe(1000))]
+        );
+        // Trips of 400, 20, 300, 100 and 200 ns; the host's clock is 7000 ns ahead.
+        let mut sent = 1000;
+        let mut last = vec![];
+        for trip in [400, 20, 300, 100, 200] {
+            last = c
+                .on(
+                    "a",
+                    ToController::Echo {
+                        sent_ns: sent,
+                        host_ns: sent + trip / 2 + 7000,
+                    },
+                    sent + trip,
+                )
+                .unwrap();
+            if let [(_, ToAgent::Probe(next))] = last.as_slice() {
+                sent = *next;
+            }
+        }
+        assert_eq!(last, vec![(To::All, ToAgent::Proceed)]);
+        assert_eq!(c.clocks["a"].0, (7000, 10));
+    }
+
+    #[test]
+    fn a_failure_is_told_to_all_once_and_counts() {
+        let mut c = Coordinator::new(2);
+        let failed = || ToController::Failed("disk".into());
+        assert_eq!(
+            c.on("b", failed(), 0).unwrap(),
+            vec![(To::All, ToAgent::Failed("b: disk".into()))]
+        );
+        assert!(c.on("b", failed(), 0).unwrap().is_empty());
+        assert!(c.problems().contains(&"b failed: disk".to_string()));
+    }
+
+    #[test]
+    fn a_result_in_too_many_parts_is_refused() {
+        let mut c = Coordinator::new(1);
+        let part = ToController::ResultPart {
+            index: 0,
+            count: u32::MAX,
+            bytes: vec![],
+        };
+        assert!(c.on("a", part, 0).is_err());
+    }
+
+    /// With several engines too slow, the lowest is named, in whatever order the hosts come.
+    #[test]
+    fn the_lowest_engine_too_slow_is_named() {
+        let stretch = super::super::Stretch {
+            warmup_ns: 0,
+            length_ns: 1,
+            max_slowdown: 1.0,
+        };
+        let host = |agent: &str, engine: u32| HostResult {
+            agent: agent.into(),
+            first_engine: engine,
+            last_engine: engine,
+            runs: vec![],
+            error: None,
+            direct_io: None,
+            cannot_keep_up: Some(CannotKeepUp::new(engine, &stretch)),
+            started_at_ns: None,
+            skipped_rows: 0,
+            clock_offset_ns: None,
+            clock_uncertainty_ns: None,
+        };
+        let settings = ReportSettings {
+            warmup_ns: 0,
+            duration_ns: None,
+            large_load_reads: 100,
+            slow_load_secs: vec![],
+            backlog_sample_ns: 1,
+            stretch: Some(stretch),
+        };
+        for hosts in [
+            vec![host("a", 3), host("b", 1)],
+            vec![host("b", 1), host("a", 3)],
+        ] {
+            let report = merge(hosts, &[], &settings);
+            assert!(report.error.unwrap().contains("engine 0001"));
+        }
     }
 
     #[test]
     fn different_hosts_are_refused() {
         let mut c = Coordinator::new(2);
-        let id = |agent: &str, sha: &str| {
-            ToController::Identity(HostIdentity {
-                agent: agent.into(),
-                trace_sha256: sha.into(),
-                version: "v".into(),
-            })
-        };
-        c.on("a", 0, id("a", "1"), 0).unwrap();
-        let answer = c.on("b", 0, id("b", "2"), 0).unwrap();
+        identify(&mut c, "a", "1", 0, 10);
+        let answer = identify(&mut c, "b", "2", 0, 10);
         assert!(
             matches!(&answer[..], [(To::All, ToAgent::Refused(why))] if why.contains("b has another trace")),
             "{answer:?}"
         );
+        assert!(c.problems()[0].contains("b has another trace"));
     }
 
     #[test]
@@ -811,6 +1006,8 @@ mod tests {
             cannot_keep_up: None,
             started_at_ns: Some(42),
             skipped_rows: 1,
+            clock_offset_ns: Some(3),
+            clock_uncertainty_ns: Some(4),
         };
         assert_eq!(
             HostResult::decode(&result.encode().unwrap()).unwrap(),

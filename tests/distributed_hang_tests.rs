@@ -2325,6 +2325,8 @@ mod hosts {
         let text = text_of(&out, &refs);
         assert!(text.contains("has another trace"), "{text}");
         assert!(!target.exists(), "nothing may be written");
+        let r = report(&out, &ctl_cwd(refs[0], "refused"));
+        assert!(r["error"].as_str().unwrap().contains("has another trace"), "{r}");
     }
 
     /// Tests 3, and the real driver on several hosts: a host whose clock is 400 ms ahead starts with the others.
@@ -2357,6 +2359,13 @@ mod hosts {
         let spread = (real[0] - real[1]).abs();
         assert!(spread < 10_000_000, "the hosts really started {spread} ns apart; reported {offsets:?}");
         assert!(offsets.iter().all(|o| *o < 10_000_000), "{offsets:?}");
+        // Each host's clock offset is reported with its uncertainty: the second runs 400 ms ahead.
+        let hosts = r["hosts"].as_array().unwrap();
+        let offset = |i: usize| hosts[i]["clock_offset_ns"].as_i64().unwrap_or_else(|| panic!("{r}"));
+        let uncertainty = |i: usize| hosts[i]["clock_uncertainty_ns"].as_i64().unwrap_or_else(|| panic!("{r}"));
+        assert!(offset(0).abs() < 50_000_000, "{r}");
+        assert!((offset(1) - 400_000_000).abs() < 50_000_000, "{r}");
+        assert!(uncertainty(0) > 0 && uncertainty(0) < 50_000_000 && uncertainty(1) < 50_000_000, "{r}");
         for engine in 1..=4 {
             assert!(target.join(format!("engine-{engine:04}/chunk-0000")).exists(), "prefill of engine {engine}");
         }
@@ -2422,11 +2431,48 @@ mod hosts {
         assert!(!out.status.success());
         let text = text_of(&out, &refs);
         assert!(text.contains("agent-2"), "{text}");
+        // The report says the run is not valid, and why.
+        let r = report(&out, &ctl_cwd(refs[0], "lost"));
+        assert_eq!(r["complete"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("agent-2"), "{r}");
         // The first host stopped its replay and is free again.
         let t0 = Instant::now();
         while !a[0].agent_log().contains("nothing of job 1 is left") {
             assert!(t0.elapsed() < Duration::from_secs(30), "{}", a[0].agent_log());
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A host that fails (here a read of an object that is gone) stops every host at once; the run is not valid and
+    /// names it.
+    #[test]
+    fn a_failing_host_stops_all() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(work, 2, &trace_text(0), &[]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 90s\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &ctl_cwd(refs[0], "fails"));
+        let t0 = Instant::now();
+        while !refs[1].agent_log().contains("engine clocks started at") {
+            assert!(t0.elapsed() < Duration::from_secs(60), "{}", refs[1].agent_log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Every chunk of engine 3 (on the second host) disappears: its next read fails.
+        for c in 0..CHUNKS {
+            let _ = std::fs::remove_file(target.join(format!("engine-0003/chunk-{c:04}")));
+        }
+        let stopped = Instant::now();
+        let out = ctl.finish(CTL_LIMIT, || agent_logs(&refs));
+        assert!(stopped.elapsed() < Duration::from_secs(30), "the first host went on: {:?}", stopped.elapsed());
+        assert!(!out.status.success(), "{}", text_of(&out, &refs));
+        let r = report(&out, &ctl_cwd(refs[0], "fails"));
+        assert_eq!(r["complete"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("agent-2"), "{r}");
     }
 }
