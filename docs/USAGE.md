@@ -603,24 +603,31 @@ Other columns, such as where each value came from, are kept in the file and igno
 | `--decode-sessions N`, `--decode-source TEXT` | The sessions it was measured at, and where it comes from, for the report |
 | `--recompute-tokens-per-sec T`, `--recompute-source TEXT`, `--kv-bytes-per-token B` | Needed too |
 | `--requests FILE` | The requests file, if not next to the trace |
-| `--output-tokens-from FILE` | The output tokens of another recording of the same sessions, matched by `round`: setups compare on the same work |
+| `--output-tokens-from FILE` | The output tokens of another recording of the same sessions: setups compare on the same work. A request matches the row with its `round` (the worker, which is the client across recordings, and the round number) and the same prompt tokens; a round twice in either file is refused, and the report counts rounds matched, with other prompt tokens, missing and extra |
 
 An engine (one model instance, on one or more GPUs) spends GPU time on three things, each of which holds up every
 session on it: decoding, recomputing the prompt tokens nothing provided, and waiting for its loads.
 
 * **GPU time** = output tokens / decode speed + tokens recomputed / recompute speed + load time, over the measured
-  requests (a request counts when its first load is measured, or, without loads, its first operation).
+  requests (a request counts when its first load is measured, or, without loads, its first operation). The load time
+  is the time the engine had any load under way (the union of its loads' intervals): an engine cannot be held twice
+  in the same instant. Recompute is a sum, since GPU compute is done one after the other. The tokens a request loads
+  count up to the prompt tokens the engine did not already have.
 * **Output tokens per second** = output tokens / GPU time, also for **no storage cache** (every prompt token
   recomputed) and **perfect storage** (every loaded token free), with where the result lies between them.
 * **GPU time saved** = (recompute time the loads avoided − load time) / (recompute time of all loaded tokens): 0 is no
   better than recomputing, 100 % is instant storage, below 0 worse than no cache. Provisional pass mark: 90 %. A load
   recomputed on another node (per-node storage) avoids nothing.
 * **Estimated time to the first token** = the recorded one + the extra load time (or the recompute that replaced a
-  load). It holds only while storage keeps up, shows no queueing or batching that slower loads would change, and is no
-  measurement of a live server; the report marks it not valid when the replay could not keep up.
+  load), never below 0. It shows no queueing or batching that slower loads would change, and is no measurement of a
+  live server. It holds only while the replay keeps the recording's schedule: the report marks it not valid if the
+  replay could not keep up, ended in error, was limited by the client, or more than 1 % of the measured operations
+  started more than 2 ms after they were due. Slow loads do not make it invalid: they are what it measures.
 
-Requests without a first operation or without output tokens (open when the recording stopped) are left out and
-counted: above 1 % of the requests the report warns, above 5 % it marks the scores unreliable. The decode speed holds
+A request whose load did not end (the replay stopped) counts as recomputing that load's tokens, with the load time up
+to the stop. Of the measured requests, those without output tokens (open when the recording stopped) are left out,
+and both kinds are counted: above 1 % the report warns, above 5 % it marks the scores unreliable and gives no pass or
+fail. Requests without any operation cannot be placed in time and are counted apart. The decode speed holds
 for the number of sessions it was measured at; the report says so and gives the recording's number of clients. Each
 engine is scored on its own; a host and the whole replay are sums, so several hosts give the scores of one, and each
 host's part is given too. With G GPUs per engine the speeds are an engine's, and output tokens per second per GPU are

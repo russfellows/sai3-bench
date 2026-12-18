@@ -70,7 +70,8 @@ All notable changes to sai3-bench are documented in this file.
   `--kv-bytes-per-token` and a requests file next to the trace): GPU time saved as a share of the possible saving
   (provisional pass mark 90 %), output tokens per second against no storage cache and perfect storage, and an estimated
   time to the first token, per engine, per host and overall. GPU time = output tokens / decode speed + tokens
-  recomputed / recompute speed + load time. `--output-tokens-from` uses another recording's output tokens, so that
+  recomputed / recompute speed + the time the engine had loads under way. The time to the first token is valid only
+  while the replay keeps the recording's schedule. `--output-tokens-from` uses another recording's output tokens, so that
   setups compare on the same work. See "Scores" in docs/USAGE.md.
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
   trace the way an inference engine that loads cached data before it computes would issue it: a

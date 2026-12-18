@@ -691,6 +691,27 @@ pub const ENGINE_HOSTS_RESULT_MAX_PARTS: u32 = 1 << 16;
 /// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
 pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
 
+/// Engine replay scores: provisional pass mark of the GPU time saved (a share of the possible saving)
+pub const SCORE_PASS_MARK: f64 = 0.90;
+
+/// Engine replay scores: above this share of the measured requests left out (no output tokens) or unfinished (a load
+/// that did not end), the report warns; above the second, its scores are unreliable and give no verdict.
+pub const SCORE_WARNING_SHARE: f64 = 0.01;
+pub const SCORE_UNRELIABLE_SHARE: f64 = 0.05;
+
+/// Engine replay scores: the estimated time to the first token holds only if no more than `SCORE_LATE_SHARE` of the
+/// measured operations started more than `SCORE_LATE_START_NS` after they were due (the replay kept the schedule).
+pub const SCORE_LATE_START_NS: i64 = 2_000_000;
+pub const SCORE_LATE_SHARE: f64 = 0.01;
+
+/// Nanoseconds per second and per millisecond, and a share as a percentage, for the text of the scores
+pub const SCORE_NS_PER_SEC: f64 = 1e9;
+pub const SCORE_NS_PER_MS: f64 = 1e6;
+pub const SCORE_PERCENT: f64 = 100.0;
+
+/// Requests file: its header is line 1, so data row `n` (from 0) is on this line plus `n`
+pub const REQUESTS_FIRST_ROW_LINE: usize = 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;

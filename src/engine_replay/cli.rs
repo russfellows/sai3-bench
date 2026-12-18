@@ -199,8 +199,11 @@ fn score_settings(
         .clone()
         .unwrap_or_else(|| default_requests_path(trace));
     let mut requests = Requests::read(&path)?;
+    let mut output_match = None;
     if let Some(other) = &args.output_tokens_from {
-        requests = requests.with_output_from(&Requests::read(other)?);
+        let (mixed, m) = requests.with_output_from(&Requests::read(other)?)?;
+        requests = mixed;
+        output_match = Some(m);
     }
     Ok(Some(ScoreSettings {
         requests: Arc::new(requests),
@@ -208,6 +211,7 @@ fn score_settings(
             .output_tokens_from
             .as_ref()
             .map(|p| p.display().to_string()),
+        output_match,
         decode_tokens_per_sec: decode,
         decode_sessions: args.decode_sessions,
         decode_source: args.decode_source.clone(),

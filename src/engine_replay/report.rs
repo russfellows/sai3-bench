@@ -491,13 +491,24 @@ pub fn build_report(
     let keeps_up = ending.cannot_keep_up.is_none();
     let measured = engines_measured(homes, settings);
     let score = settings.score.as_ref().map(|s| {
+        let broken = ending
+            .cannot_keep_up
+            .as_ref()
+            .map(|c| format!("the replay could not keep up ({c})"))
+            .or(ending
+                .error
+                .as_ref()
+                .map(|e| format!("the replay ended with an error ({e})")));
         super::score::score_report(
             s,
             homes,
             settings,
             &measured,
             &op_window(homes, settings),
-            keeps_up && ending.error.is_none(),
+            super::score::Schedule {
+                broken,
+                client_limited: client_limited.clone(),
+            },
         )
     });
     Report {
