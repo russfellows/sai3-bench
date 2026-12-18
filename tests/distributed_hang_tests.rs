@@ -23,9 +23,54 @@ use tempfile::TempDir;
 /// A healthy run here takes well under 30 s; the limit only has to catch a hang.
 const CTL_LIMIT: Duration = Duration::from_secs(90);
 
+/// The lowest port `quiet_port` uses, and how many below the ephemeral range it chooses from
+const QUIET_PORT_FIRST: u16 = 10_000;
+const QUIET_PORT_SPAN: u32 = 12_000;
+/// Linux's default ephemeral range, if the system does not say
+const EPHEMERAL_DEFAULT: (u32, u32) = (32_768, 60_999);
+
+/// The range of ports the kernel takes for outgoing connections and for binding port 0.
+fn ephemeral_range() -> (u32, u32) {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|t| {
+            let mut n = t.split_whitespace().map(|x| x.parse::<u32>());
+            Some((n.next()?.ok()?, n.next()?.ok()?))
+        })
+        .unwrap_or(EPHEMERAL_DEFAULT)
+}
+
+/// A port for a process of a test to listen on (see `quiet_port`)
 fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    quiet_port()
+}
+
+/// A port that nothing on this machine hands out by itself: below the range from which the kernel takes the ports of
+/// outgoing connections and when a program binds port 0. Such a port, once released, can be taken by any connection or test before
+/// the process meant to bind it does (B-003). Chosen at random among those not in use.
+fn quiet_port() -> u16 {
+    use rand::Rng;
+    let (low, _) = ephemeral_range();
+    let first = u32::from(QUIET_PORT_FIRST).max(low.saturating_sub(QUIET_PORT_SPAN));
+    let mut rng = rand::rng();
+    loop {
+        let p = rng.random_range(first..low) as u16;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+}
+
+#[test]
+fn a_quiet_port_is_outside_the_ports_the_kernel_hands_out() {
+    let (low, _) = ephemeral_range();
+    for _ in 0..100 {
+        let p = quiet_port();
+        assert!(
+            u32::from(p) < low && p >= QUIET_PORT_FIRST,
+            "{p} (ephemeral from {low})"
+        );
+    }
 }
 
 /// A running `sai3bench-agent` process with its own working/tmp directory.
@@ -1172,15 +1217,19 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
     use std::io::Write;
     const H2_PREFACE_AND_EMPTY_SETTINGS: &[u8] =
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    // The agent answers at once; this only allows for a machine that is very busy.
+    const ANSWER_LIMIT: Duration = Duration::from_secs(30);
     let tmp = TempDir::new().unwrap();
     for round in 0..40 {
-        let port = free_port();
+        // A port that no other test and no outgoing connection can take in the meantime (B-003).
+        let port = quiet_port();
+        let errors = tmp.path().join(format!("agent-{round}.err"));
         let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
             .args(["--listen", &format!("127.0.0.1:{port}")])
             .current_dir(tmp.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&errors).unwrap())
             .spawn()
             .expect("spawn sai3bench-agent");
         // Connect as early as possible (no sleeping), then speak HTTP/2 at once.
@@ -1192,25 +1241,42 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
                 ));
             }
             if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)) {
-                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                c.set_read_timeout(Some(ANSWER_LIMIT)).unwrap();
                 let mut buf = [0u8; 9];
                 let got = c
                     .write_all(H2_PREFACE_AND_EMPTY_SETTINGS)
                     .and_then(|_| c.read_exact(&mut buf));
-                break got.map_err(|e| format!("first connection was not served: {e}"));
+                break got.map_err(|e| {
+                    format!(
+                        "first connection was not served after {:?}: {e} ({:?})",
+                        t0.elapsed(),
+                        e.kind()
+                    )
+                });
             }
             assert!(
                 t0.elapsed() < Duration::from_secs(20),
                 "agent did not listen"
             );
         };
+        // What is needed to understand a failure: is the agent alive, what did it say, who listens on the port
+        let alive = child.try_wait().unwrap().is_none();
+        let listeners = Command::new("ss")
+            .args(["-ltnp", &format!("sport = :{port}")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
         unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
         let _ = child.wait();
         if let Err(e) = verdict {
             if e.starts_with("agent exited early") {
                 continue; // somebody else's port; not what is tested
             }
-            panic!("round {round}: {e}");
+            panic!(
+                "round {round}, port {port}: {e}; the agent was {}; it wrote: {:?}; listening on the port: {listeners}",
+                if alive { "running" } else { "gone" },
+                std::fs::read_to_string(&errors).unwrap_or_default()
+            );
         }
     }
 }
