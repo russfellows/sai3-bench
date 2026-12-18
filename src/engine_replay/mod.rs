@@ -22,14 +22,16 @@ pub mod prefill;
 pub mod real_driver;
 pub mod report;
 pub mod start;
+pub mod multi;
 pub mod store;
 pub mod trace;
 pub mod virtual_driver;
 
+use serde::{Deserialize, Serialize};
 use trace::OpKind;
 
 /// What happened to one operation. Times are ns since the engine started replaying.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpRecord {
     pub engine: u32,
     /// `idx` of the trace row
@@ -56,7 +58,7 @@ pub struct OpRecord {
 }
 
 /// A load as it happened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadRecord {
     pub engine: u32,
     /// Load number of the trace
@@ -87,7 +89,7 @@ impl LoadRecord {
 
 /// A write that was due but never started (the replay stopped at an error first, or an earlier
 /// operation on its object was due only after the stop).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnstartedWrite {
     pub engine: u32,
     pub idx: u64,
@@ -96,7 +98,7 @@ pub struct UnstartedWrite {
 }
 
 /// Everything one engine did.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineRun {
     pub engine: u32,
     /// The engine's starting point, ns since the start of the trace
@@ -154,7 +156,7 @@ impl Stretch {
 }
 
 /// The storage was too slow: an engine did not come to the end of its stretch in time. A result, but not a measurement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CannotKeepUp(pub String);
 
 impl std::fmt::Display for CannotKeepUp {

@@ -24,7 +24,7 @@ use std::path::Path;
 use tracing::warn;
 
 /// What an operation does to its object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OpKind {
     Read,
     Write,

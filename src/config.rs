@@ -425,7 +425,7 @@ fn default_load_balance_strategy() -> String {
 ///   warmup_period: 30s
 ///   warmup_period: 2m
 /// while still supporting None for unset values.
-mod humantime_serde_opt {
+pub(crate) mod humantime_serde_opt {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::time::Duration;
 
@@ -2481,6 +2481,10 @@ pub enum StageSpecificConfig {
     /// Completes immediately - validation happens at RPC level before stages run
     /// Use stage.timeout_secs for timeout configuration (not nested here to avoid duplication)
     Validation,
+
+    /// Engine replay of a trace, each agent its own share of the engines: see "Engine replay on several hosts" in
+    /// docs/USAGE.md
+    EngineReplay(Box<crate::engine_replay::multi::EngineReplayStage>),
 }
 
 /// Stage configuration for YAML-driven stage orchestration
@@ -2641,9 +2645,9 @@ impl DistributedConfig {
                         StageSpecificConfig::Prepare { .. } => "prepare",
                         StageSpecificConfig::Cleanup { .. } => "cleanup",
                         StageSpecificConfig::Execute { .. } => "execute",
-                        StageSpecificConfig::Custom { .. } | StageSpecificConfig::Hybrid { .. } => {
-                            "execute"
-                        }
+                        StageSpecificConfig::Custom { .. }
+                        | StageSpecificConfig::Hybrid { .. }
+                        | StageSpecificConfig::EngineReplay(_) => "execute",
                     };
                     stage.barrier = Some(self.barrier_sync.get_phase_config(phase_name));
                 }
@@ -2718,6 +2722,15 @@ impl DistributedConfig {
                     ) {
                         return Err(format!(
                             "Custom stage '{}' should use ScriptExit or DurationOrTasks completion",
+                            stage.name
+                        ));
+                    }
+                }
+                StageSpecificConfig::EngineReplay(_) => {
+                    // It ends when its work is done; the default (duration) is accepted as well.
+                    if !matches!(stage.completion, CompletionCriteria::TasksDone | CompletionCriteria::Duration) {
+                        return Err(format!(
+                            "Engine replay stage '{}' should use TasksDone completion",
                             stage.name
                         ));
                     }

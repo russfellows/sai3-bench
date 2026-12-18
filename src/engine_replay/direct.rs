@@ -9,7 +9,7 @@ use s3dlio::file_store_direct::{direct_io_counters, DirectIoCounters};
 use serde::Serialize;
 
 /// How the reads and writes of a `direct://` target were done.
-#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct DirectCounts {
     pub direct_reads: u64,
     pub direct_writes: u64,

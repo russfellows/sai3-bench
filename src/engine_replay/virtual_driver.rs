@@ -134,37 +134,79 @@ pub fn run_stretch(
     stretch: &Stretch,
     mode: SimMode,
 ) -> Result<StretchOutcome> {
-    let plan = |cfg: CoreConfig| EnginePlan::build(Arc::clone(trace), cfg).map(Arc::new);
-    let mut last_end = 0;
-    let mut too_slow: Option<(i64, u32)> = None;
+    let ends = stretch_ends(trace, configs, stretch, mode)?;
+    finish_stretch(trace, configs, stretch, mode, ends)
+}
+
+/// What the first pass of a simulated stretch found for some engines: when the last of them finished its stretch, and
+/// the earliest limit an engine went past (with its number) if one was too slow. The engines of several hosts are
+/// combined with [`StretchEnds::with`] before the second pass, so that they all stop at the same moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StretchEnds {
+    pub last_end: i64,
+    pub too_slow: Option<(i64, u32)>,
+}
+
+impl StretchEnds {
+    /// Both together.
+    pub fn with(self, other: StretchEnds) -> StretchEnds {
+        StretchEnds {
+            last_end: self.last_end.max(other.last_end),
+            too_slow: match (self.too_slow, other.too_slow) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
+/// First pass: each engine alone, until its own limit.
+pub fn stretch_ends(
+    trace: &Arc<Trace>,
+    configs: &[(u32, CoreConfig)],
+    stretch: &Stretch,
+    mode: SimMode,
+) -> Result<StretchEnds> {
+    let mut ends = StretchEnds::default();
     for (engine, cfg) in configs {
         let limit = stretch.limit_ns(cfg.delay);
         let mut alone = *cfg;
         alone.stop_issuing_at = Some(limit);
-        let run = run_virtual(*engine, plan(alone)?, &mut mode.clone())?;
-        match run.stretch_end_ns.filter(|t| *t <= limit) {
-            Some(end) => last_end = last_end.max(end),
-            None => too_slow = Some(too_slow.map_or((limit, *engine), |t| t.min((limit, *engine)))),
-        }
+        let plan = Arc::new(EnginePlan::build(Arc::clone(trace), alone)?);
+        let run = run_virtual(*engine, plan, &mut mode.clone())?;
+        let mine = match run.stretch_end_ns.filter(|t| *t <= limit) {
+            Some(end) => StretchEnds { last_end: end, too_slow: None },
+            None => StretchEnds { last_end: 0, too_slow: Some((limit, *engine)) },
+        };
+        ends = ends.with(mine);
     }
+    Ok(ends)
+}
+
+/// Second pass: all engines go on until the last one has finished its stretch, or give up at the first limit passed.
+pub fn finish_stretch(
+    trace: &Arc<Trace>,
+    configs: &[(u32, CoreConfig)],
+    stretch: &Stretch,
+    mode: SimMode,
+    ends: StretchEnds,
+) -> Result<StretchOutcome> {
     let mut runs = Vec::new();
     for (engine, cfg) in configs {
-        let (stop, give_up) = match too_slow {
+        let (stop, give_up) = match ends.too_slow {
             Some((at, _)) => (None, Some(at)),
-            None => (Some(last_end), None),
+            None => (Some(ends.last_end), None),
         };
         let mut cfg = *cfg;
         cfg.stop_issuing_at = stop;
-        runs.push(run_virtual_until(
-            *engine,
-            plan(cfg)?,
-            &mut mode.clone(),
-            give_up,
-        )?);
+        let plan = Arc::new(EnginePlan::build(Arc::clone(trace), cfg)?);
+        runs.push(run_virtual_until(*engine, plan, &mut mode.clone(), give_up)?);
     }
     Ok(StretchOutcome {
         runs,
-        cannot_keep_up: too_slow.map(|(_, engine)| CannotKeepUp::new(engine, stretch)),
+        cannot_keep_up: ends
+            .too_slow
+            .map(|(_, engine)| CannotKeepUp::new(engine, stretch)),
     })
 }
 

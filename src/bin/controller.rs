@@ -2879,6 +2879,44 @@ impl BarrierManager {
 // End Barrier Synchronization Manager
 // ============================================================================
 
+/// The report of an engine replay stage on several hosts: printed, and written to the results directory as
+/// `engine_replay_report.json` and `.txt`. Returns the exit status it calls for (None: 0).
+fn engine_replay_report(
+    config: &sai3_bench::config::Config,
+    coord: &sai3_bench::engine_replay::multi::Coordinator,
+    dir: &std::path::Path,
+) -> Result<Option<i32>> {
+    use sai3_bench::engine_replay::{cli::report_settings, multi::merge, report};
+    if !coord.in_use() {
+        return Ok(None);
+    }
+    let stages = config.distributed.as_ref().map(|d| d.get_sorted_stages()).transpose().map_err(|e| anyhow::anyhow!(e))?;
+    let Some(stage) = stages.into_iter().flatten().find_map(|s| match s.config {
+        sai3_bench::config::StageSpecificConfig::EngineReplay(r) => Some(r),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let settings = report_settings(&stage.args)?;
+    let report = merge(coord.results.values().cloned().collect(), &coord.missing(), &settings);
+    let text = report::render_text(&report);
+    println!("{text}");
+    std::fs::write(dir.join("engine_replay_report.txt"), &text)?;
+    let mut json = std::fs::File::create(dir.join("engine_replay_report.json"))?;
+    report::write_json(&report, &mut json)?;
+    let too_slow = report.stretch.as_ref().is_some_and(|s| s.cannot_keep_up)
+        && report.error.as_deref().is_some_and(|e| e.starts_with("cannot keep up"));
+    Ok(if too_slow {
+        Some(sai3_bench::constants::EXIT_CANNOT_KEEP_UP)
+    } else if report.error.is_some() {
+        Some(1)
+    } else if report.client_limited.is_some() {
+        Some(sai3_bench::constants::EXIT_CLIENT_LIMITED)
+    } else {
+        None
+    })
+}
+
 /// Execute a distributed workload across multiple agents
 #[allow(clippy::too_many_arguments)]
 async fn run_distributed_workload(
@@ -3515,6 +3553,7 @@ async fn run_distributed_workload(
                 target_stage_index: 0, // v0.8.60: For SYNC_STATE
                 target_stage_name: String::new(),
                 ready_for_next: false,
+                engine_replay: Vec::new(),
             };
 
             if let Err(e) = tx_control.send(config_msg).await {
@@ -3609,6 +3648,7 @@ async fn run_distributed_workload(
                     target_stage_index: 0, // v0.8.60: For SYNC_STATE
                     target_stage_name: String::new(),
                     ready_for_next: false,
+                    engine_replay: Vec::new(),
                 };
 
                 if let Err(e) = tx_control.send(start_msg).await {
@@ -3766,6 +3806,7 @@ async fn run_distributed_workload(
                     barrier_name: String::new(),
                     barrier_sequence: 0,
                     stage_summary: None,
+                    engine_replay: Vec::new(),
                 };
                 let _ = tx.send(error_stats); // BUG FIX v0.8.3: unbounded_channel uses send() not send().await
             }
@@ -4235,6 +4276,8 @@ async fn run_distributed_workload(
 
     // Set when the run cannot go on (an agent is gone for good): handled after the loop.
     let mut fatal_agent_failure: Option<String> = None;
+    // An engine replay stage: the controller joins the hosts (see sai3_bench::engine_replay::multi)
+    let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::new(expected_agents);
     // Messages the startup wait set aside are handled before anything new.
     let mut pending_stats = startup_backlog;
 
@@ -4279,6 +4322,41 @@ async fn run_distributed_workload(
                             .or_insert_with(|| AgentTracker::new(stats.agent_id.clone()));
 
                         tracker.touch();  // Update last seen timestamp
+
+                        // A step of an engine replay: the message carries nothing else.
+                        if !stats.engine_replay.is_empty() {
+                            use sai3_bench::engine_replay::multi::{decode, encode, To, ToController};
+                            let offset = tracker.clock_offset_ns.unwrap_or(0);
+                            let now_ns = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos() as i64;
+                            let answers = decode::<ToController>(&stats.engine_replay)
+                                .and_then(|m| engine_coord.on(&stats.agent_id, offset, m, now_ns));
+                            match answers {
+                                Ok(answers) => {
+                                    for (to, message) in answers {
+                                        let control = ControlMessage {
+                                            command: control_message::Command::EngineReplay as i32,
+                                            // Empty: every agent
+                                            agent_id: match to {
+                                                To::All => String::new(),
+                                                To::Agent(a) => a,
+                                            },
+                                            engine_replay: encode(&message),
+                                            ..Default::default()
+                                        };
+                                        if let Err(e) = tx_control_broadcast.send(control) {
+                                            warn!("Failed to send an engine replay message: {}", e);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    fatal_agent_failure = Some(format!("engine replay with agent {}: {e:#}", stats.agent_id));
+                                }
+                            }
+                            continue;
+                        }
                         tracker.latest_stats = Some(stats.clone());
 
                         // v0.8.9: Compute current_stage early for state transitions
@@ -5006,6 +5084,7 @@ async fn run_distributed_workload(
         target_stage_index: 0, // v0.8.60: For SYNC_STATE
         target_stage_name: String::new(),
         ready_for_next: false,
+        engine_replay: Vec::new(),
     };
     // Broadcast to all agents - each agent task receives and forwards
     if let Err(e) = tx_control_broadcast.send(goodbye_msg) {
@@ -5379,6 +5458,8 @@ async fn run_distributed_workload(
         }
     }
 
+    let engine_exit = engine_replay_report(&config, &engine_coord, results_dir.path())?;
+
     let msg = format!("\nResults saved to: {}", results_dir.path().display());
     println!("{}", msg);
 
@@ -5405,6 +5486,9 @@ async fn run_distributed_workload(
         }
     }
 
+    if let Some(code) = engine_exit {
+        std::process::exit(code);
+    }
     Ok(())
 }
 

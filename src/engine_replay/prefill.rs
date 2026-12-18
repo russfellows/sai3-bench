@@ -68,6 +68,10 @@ pub struct PrefillArgs {
     /// Writes in flight at once
     #[arg(long, default_value_t = PREFILL_WRITES_AT_ONCE, value_name = "N")]
     pub writes_at_once: usize,
+
+    /// Only these engines (a host's share of a replay on several hosts); all if None
+    #[arg(skip)]
+    pub only: Option<std::ops::RangeInclusive<u32>>,
 }
 
 /// The objects listed for each minute.
@@ -231,7 +235,10 @@ pub async fn prefill(
     if args.clear && args.op_log.is_none() {
         bail!("--clear needs --op-log TRACE: it deletes only files whose names are object names of that trace");
     }
-    let setups: Vec<EngineSetup> = engine_setups(args.engines, args.start_from, args.start_to)?;
+    let mut setups: Vec<EngineSetup> = engine_setups(args.engines, args.start_from, args.start_to)?;
+    if let Some(only) = &args.only {
+        setups.retain(|s| only.contains(&s.number));
+    }
     let list = PresentList::load(&args.present)?;
     // minute and objects of each engine
     let mut wanted: Vec<Wanted> = Vec::new();

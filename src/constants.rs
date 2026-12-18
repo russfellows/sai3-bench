@@ -673,6 +673,18 @@ pub fn format_bytes_decimal(bytes: u64) -> String {
     }
 }
 
+/// Engine replay on several hosts: the hosts' engine clocks may start at most this far apart (ns), or the result is not
+/// valid. Engines are spread over the minutes of the recording anyway, so a few ms do not matter.
+pub const ENGINE_HOSTS_MAX_START_SPREAD_NS: i64 = 10_000_000;
+
+
+/// Engine replay on several hosts: the controller sets the start this far ahead of the moment the last host is ready (ns),
+/// so that the word reaches every host in time
+pub const ENGINE_HOSTS_START_LEAD_NS: i64 = 500_000_000;
+
+/// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
+pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use super::multi::{host_clock_ns, LocalEvent, Remote};
+
+/// The last part of the wait for a common start is spent awake, so that it ends on time.
+const START_SPIN: Duration = Duration::from_millis(2);
 use tokio::sync::{mpsc, watch};
 
 /// One engine to run.
@@ -56,6 +60,12 @@ pub struct RealParams {
     pub log: Option<ReplayLog>,
     /// Becomes true when the replay is to stop early (an interrupt)
     pub interrupt: Option<watch::Receiver<bool>>,
+    /// The other hosts of a replay on several hosts, if any: with a stretch, all engines on all hosts go on until all have
+    /// finished, and all give up when one is too slow
+    pub link: Option<super::multi::HostLink>,
+    /// On several hosts: called when everything is ready, just before the clock would start. Returns when to start, ns
+    /// since the Unix epoch on this host's clock ([`super::multi::host_clock_ns`]).
+    pub start: Option<Box<dyn FnOnce() -> Result<i64> + Send>>,
 }
 
 impl RealParams {
@@ -88,6 +98,8 @@ pub struct RealOutcome {
     pub log_error: Option<String>,
     /// The storage was too slow for the stretch of the recording
     pub cannot_keep_up: Option<CannotKeepUp>,
+    /// When the engines' clocks started, ns since the Unix epoch on this host's clock
+    pub started_at_ns: i64,
 }
 
 /// URI of the folder of engine `number`.
@@ -268,18 +280,33 @@ struct Together {
     left: AtomicUsize,
     stop: watch::Sender<AllStop>,
     too_slow: Mutex<Option<CannotKeepUp>>,
+    /// To the other hosts: their engines decide with ours
+    to_others: Option<mpsc::UnboundedSender<LocalEvent>>,
 }
 
 impl Together {
     /// One engine has come to the end of its stretch at `now`.
     fn finished(&self, now: i64) {
         if self.left.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.stop.send_replace(AllStop::Finished(now));
+            match &self.to_others {
+                // All stop when the others have finished too: see `listen_to_others`.
+                Some(others) => {
+                    let _ = others.send(LocalEvent::StretchDone);
+                }
+                None => {
+                    self.stop.send_replace(AllStop::Finished(now));
+                }
+            }
         }
     }
 
     fn too_slow(&self, engine: u32) {
         let mut first = self.too_slow.lock().unwrap_or_else(|e| e.into_inner());
+        if first.is_none() {
+            if let Some(others) = &self.to_others {
+                let _ = others.send(LocalEvent::TooSlow(engine));
+            }
+        }
         first.get_or_insert_with(|| CannotKeepUp::new(engine, &self.stretch));
         self.stop.send_replace(AllStop::GiveUp);
     }
@@ -310,6 +337,27 @@ impl Shared {
         }
         self.abort.store(true, Ordering::SeqCst);
         self.abort_tx.send_replace(true);
+    }
+}
+
+/// The other hosts decide with ours: when all their engines have finished their stretch too, ours stop issuing; when an
+/// engine of theirs is too slow, ours give up.
+async fn listen_to_others(mut from_others: watch::Receiver<Remote>, shared: Arc<Shared>) {
+    let Some(together) = shared.together.as_ref() else {
+        return;
+    };
+    while from_others.changed().await.is_ok() {
+        match *from_others.borrow_and_update() {
+            Remote::Nothing => {}
+            Remote::AllDone => {
+                together.stop.send_replace(AllStop::Finished(shared.now_ns()));
+            }
+            Remote::TooSlow(engine) => {
+                let mut first = together.too_slow.lock().unwrap_or_else(|e| e.into_inner());
+                first.get_or_insert_with(|| CannotKeepUp::new(engine, &together.stretch));
+                together.stop.send_replace(AllStop::GiveUp);
+            }
+        }
     }
 }
 
@@ -397,12 +445,29 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
             (all, log_error.or(closed.err()))
         })?;
 
+    // On several hosts: everything is ready; all start at one moment.
+    if let Some(ready) = params.start.take() {
+        let at = tokio::task::block_in_place(ready)?;
+        let early = Duration::from_nanos((at - host_clock_ns()).max(0) as u64);
+        tokio::time::sleep(early.saturating_sub(START_SPIN)).await;
+        while host_clock_ns() < at {
+            std::hint::spin_loop();
+        }
+    }
+    let started_at_ns = host_clock_ns();
+    if params.link.is_some() {
+        // In the log of each host, on its real clock: how far apart the hosts started can be checked from outside.
+        let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        println!("  engine clocks started at {} ns since the Unix epoch (real clock)", real.as_nanos());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
     let shared = Arc::new(Shared {
         together: params.stretch.map(|stretch| Together {
             stretch,
             left: AtomicUsize::new(engines.len()),
             stop: watch::channel(AllStop::No).0,
             too_slow: Mutex::new(None),
+            to_others: params.link.as_ref().map(|l| l.to_others.clone()),
         }),
         store,
         read_pool,
@@ -421,6 +486,11 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
                 shared.fail("interrupted".to_string());
             }
         })
+    });
+
+    let listener = params.link.take().map(|link| {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(listen_to_others(link.from_others, shared))
     });
 
     let mut handles = Vec::new();
@@ -455,7 +525,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         first.clone()
     });
     // Close the collector's channel and collect the records.
-    if let Some(w) = watcher {
+    for w in watcher.into_iter().chain(listener) {
         w.abort();
         let _ = w.await;
     }
@@ -474,6 +544,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         error,
         cannot_keep_up,
         log_error: log_error.map(|e| format!("the replay log could not be written: {e:#}")),
+        started_at_ns,
     })
 }
 

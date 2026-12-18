@@ -304,6 +304,8 @@ pub struct Ending {
     pub direct_io: Option<DirectCounts>,
     /// The storage was too slow for the stretch of the recording: a result of its own kind
     pub cannot_keep_up: Option<CannotKeepUp>,
+    /// When the engines' clocks started, ns since the Unix epoch (a real replay)
+    pub started_at_ns: Option<i64>,
 }
 
 /// The whole report.
@@ -332,6 +334,36 @@ pub struct Report {
     pub planned_ops: u64,
     /// Operations that were never started (issuing stopped, or the replay failed)
     pub not_started_ops: u64,
+    /// A replay on several hosts: each host's part (see `super::multi`)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<HostReport>,
+    /// For each measure, the host where it is worst
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worst_hosts: Vec<WorstHost>,
+}
+
+/// One host's part of a replay on several hosts.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HostReport {
+    pub agent: String,
+    pub first_engine: u32,
+    pub last_engine: u32,
+    /// How much later than the first host its engines' clocks started, on the controller's clock
+    pub start_offset_ns: i64,
+    /// Its engines together
+    pub overall: EngineReport,
+    pub client_limited: Option<String>,
+    pub error: Option<String>,
+    pub direct_io: Option<DirectCounts>,
+}
+
+/// The host with the worst value of one measure.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct WorstHost {
+    pub measure: &'static str,
+    pub agent: String,
+    pub value: f64,
+    pub unit: &'static str,
 }
 
 /// Compute the report from what the engines did.
@@ -370,12 +402,14 @@ pub fn build_report(
         skipped_rows,
         planned_ops: planned,
         not_started_ops: planned.saturating_sub(started),
+        hosts: Vec::new(),
+        worst_hosts: Vec::new(),
     }
 }
 
 /// Was the client the limit, for all engines together or for any one of them? One engine that waits for its client has no valid
 /// result either, however many others there are to hide it.
-fn client_limited(engines: &[EngineReport], overall: &EngineReport) -> Option<String> {
+pub(crate) fn client_limited(engines: &[EngineReport], overall: &EngineReport) -> Option<String> {
     let limited: Vec<(&EngineReport, String)> = engines
         .iter()
         .filter_map(|e| e.started_late.client_limited(&e.counts).map(|why| (e, why)))
@@ -425,7 +459,7 @@ fn stretch_report(runs: &[EngineRun], s: &Stretch, cannot_keep_up: bool) -> Stre
 }
 
 /// The engine with the largest value of each measure (the first one of equals).
-fn worst(engines: &[EngineReport]) -> Vec<Worst> {
+pub(crate) fn worst(engines: &[EngineReport]) -> Vec<Worst> {
     type Measure = (&'static str, &'static str, fn(&EngineReport) -> Option<f64>);
     let measures: [Measure; 7] = [
         ("load time p99", "ms", |e| to_ms(e.loads.all.p99_ns)),
@@ -509,7 +543,7 @@ fn time_window(runs: &[EngineRun], settings: &ReportSettings) -> (i64, i64) {
 }
 
 /// The report of `runs` taken together (one engine, or all).
-fn engine_report(
+pub(crate) fn engine_report(
     runs: &[EngineRun],
     settings: &ReportSettings,
     single: Option<&EngineRun>,
@@ -1038,6 +1072,30 @@ pub fn render_text(report: &Report) -> String {
                 "  {}: engine {:04}, {:.3} {}",
                 w.measure, w.engine, w.value, w.unit
             );
+        }
+    }
+    if !report.hosts.is_empty() {
+        let _ = writeln!(out, "Hosts: {}", report.hosts.len());
+        for h in &report.hosts {
+            let _ = writeln!(
+                out,
+                "  {}: engines {:04} to {:04}, started {:.3} ms after the first{}{}",
+                h.agent,
+                h.first_engine,
+                h.last_engine,
+                h.start_offset_ns as f64 / 1e6,
+                h.client_limited.as_ref().map_or(String::new(), |c| format!(", LIMITED BY THE CLIENT: {c}")),
+                h.error.as_ref().map_or(String::new(), |e| format!(", NOT VALID: {e}")),
+            );
+        }
+        if report.hosts.len() > 1 {
+            let _ = writeln!(out, "Worst host for each measure");
+            for w in &report.worst_hosts {
+                let _ = writeln!(out, "  {}: {}, {:.3} {}", w.measure, w.agent, w.value, w.unit);
+            }
+        }
+        for h in &report.hosts {
+            write_section(&mut out, &format!("Host {}", h.agent), &h.overall);
         }
     }
     for e in &report.engines {
@@ -1571,6 +1629,7 @@ mod tests {
                 ..Default::default()
             }),
             cannot_keep_up: None,
+            started_at_ns: None,
         };
         let r = build_report(&[run.clone()], &window(0, 60 * S), 0, ending);
         assert!(!r.complete);

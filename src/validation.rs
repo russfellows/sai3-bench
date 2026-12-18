@@ -1067,6 +1067,7 @@ pub fn display_config_summary(config: &Config, config_path: &str) -> Result<()> 
                             crate::config::StageSpecificConfig::Custom { .. } => "CUSTOM",
                             crate::config::StageSpecificConfig::Hybrid { .. } => "HYBRID",
                             crate::config::StageSpecificConfig::Validation => "VALIDATION",
+                            crate::config::StageSpecificConfig::EngineReplay(_) => "ENGINE REPLAY",
                         };
 
                         let completion = match stage.completion {
@@ -1119,6 +1120,13 @@ pub fn display_config_summary(config: &Config, config_path: &str) -> Result<()> 
                                 if let Some(timeout) = stage.timeout_secs {
                                     println!("│   Timeout:    {}s", timeout);
                                 }
+                            }
+                            crate::config::StageSpecificConfig::EngineReplay(r) => {
+                                println!(
+                                    "│   Trace:      {} ({} engines on all hosts together)",
+                                    r.op_log.display(),
+                                    r.args.engines.unwrap_or(1)
+                                );
                             }
                         }
 

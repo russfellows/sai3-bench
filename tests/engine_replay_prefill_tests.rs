@@ -152,6 +152,7 @@ fn args(dir: &Path, list: &Path, target: &str, engines: u32) -> PrefillArgs {
         clear: false,
         op_log: None,
         writes_at_once: 4,
+        only: None,
     }
 }
 

@@ -462,6 +462,56 @@ sai3-bench replay-prefill --present FILE --target URI --engines N [--start-from 
 - At the end each folder is listed and checked against the list (names and sizes). The exit status is non-zero on any
   difference and after any failed write.
 
+### Engine replay on several hosts
+
+An `engine_replay` stage of a distributed job runs an engine replay on every agent, each with its own share of the engine
+numbers. Each agent has a contiguous share; shares differ by at most one engine. Everything an engine does depends only on
+its number and the total number of engines, so 16 engines on 2 hosts and on 4 hosts are the same work, engine by engine.
+
+```yaml
+distributed:
+  agents:
+    - { address: "host1:7761", id: "host1" }
+    - { address: "host2:7761", id: "host2" }
+  stages:
+    - name: replay
+      order: 1
+      type: engine_replay
+      completion: tasks_done
+      op_log: /data/trace.tsv.zst      # the same file on every host
+      target: "direct:///mnt/kv"       # each engine uses <target>/engine-NNNN/
+      engines: 16                      # on all hosts together
+      start_from: 40m
+      start_to: 75m
+      warmup: 5m
+      recorded_duration: 30m
+      prefill: per_host                # none (default), per_host or one_host
+      present: /data/trace.present.tsv.zst
+```
+
+The other settings are those of `replay --engines`, with `_` for `-` (`reads_per_engine`, `max_slowdown`, `simulate`, ...),
+except `report`: the controller writes the report.
+
+What happens, in order:
+
+1. Every agent sends the SHA-256 of its trace and its program version. If any differ, the job is refused before any storage
+   is touched, naming the hosts that differ.
+2. `prefill: per_host` makes each agent write the objects present at its own engines' starting points (for storage on each
+   host); `one_host` makes the first agent write them for all engines (for shared storage). Every agent then checks its
+   own engines' folders, as `replay --engines` does.
+3. When all are ready, the controller sets one start, half a second ahead, and sends it to each agent on that agent's own
+   clock (corrected by the offset the controller measured when the job began). Each agent logs when its engines' clocks
+   started. If the hosts started more than 10 ms apart, the result is not valid.
+4. With `recorded_duration`, every engine on every host goes on until all have finished their stretch, as on one host. An
+   engine that is too slow on any host stops all of them, and the controller exits with status 3.
+5. Each agent sends everything its engines did to the controller, which makes one report from all of it, exactly as one
+   host would for all engines (percentiles from all values, never averaged), and adds each host's part and the worst
+   host for each measure. It is printed and written to `engine_replay_report.json` and `.txt` in the results directory.
+   The exit status is that of `replay --engines`: 3 cannot keep up, 4 limited by the client, 1 anything else wrong.
+
+A host that is lost, a stop of the job, or a refusal ends the replay on every host; no host accepts another job before
+every operation of its part has ended. With `simulate`, the hosts give the same report as one host would.
+
 ## Controller Autotune (v0.8.70+)
 
 `sai3bench-ctl autotune` sweeps a parameter matrix across distributed agents and prints ranked results showing which combination gives the best throughput (or lowest latency).

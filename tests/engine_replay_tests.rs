@@ -84,6 +84,8 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         continue_on_error: false,
         log: None,
         interrupt: None,
+        link: None,
+        start: None,
     }
 }
 

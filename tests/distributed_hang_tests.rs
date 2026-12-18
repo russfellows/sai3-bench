@@ -2169,3 +2169,264 @@ fn agents_make_and_remove_directories() {
     run("remove", &exec(1, 1), "  - op: rmdir\n    path: \"x/\"\n    recursive: true\n");
     assert!(directories(&data) < made, "rmdir\n{}", agent.agent_log());
 }
+
+// ---------------------------------------------------------------------------------------
+// Engine replay on several hosts
+// ---------------------------------------------------------------------------------------
+
+mod hosts {
+    use super::*;
+
+    const SECOND: i64 = 1_000_000_000;
+    /// Every chunk the trace reads exists from the start; this is their size.
+    const CHUNK: u64 = 4096;
+    const CHUNKS: u32 = 7;
+    /// Eight minutes of loads, one every 3 s
+    const LOADS: u32 = 160;
+
+    /// Eight minutes: the chunks are written first; then a load of three reads every 3 s, each load writing a new object
+    /// that the load after the next deletes.
+    fn trace_text(extra_read_ns: i64) -> String {
+        let at = |ns: i64| {
+            let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+            (base + chrono::Duration::nanoseconds(ns)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        let mut text = String::from(
+            "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+        );
+        let mut n = 0;
+        let mut row = |op: &str, thread: u32, object: String, start: i64, length: i64, bytes: u64| {
+            text.push_str(&format!(
+                "{n}\t{thread}\t{op}\tc\t1\t{bytes}\tfile://\t{object}\t\t{}\t\t{}\t{length}\n",
+                at(start),
+                at(start + length)
+            ));
+            n += 1;
+        };
+        for c in 0..CHUNKS {
+            row("PUT", 0, format!("chunk-{c:04}"), i64::from(c) * 1_000_000, 5_000_000, CHUNK);
+        }
+        for load in 1..=LOADS {
+            let t = i64::from(load) * 3 * SECOND;
+            for k in 0..3 {
+                let object = format!("chunk-{:04}", (load + k) % CHUNKS);
+                row("GET", load, object, t + i64::from(k) * 1_000_000, 20_000_000 + extra_read_ns, CHUNK);
+            }
+            row("PUT", 0, format!("new-{load:04}"), t + SECOND, 5_000_000, CHUNK);
+            if load > 2 {
+                row("DELETE", 0, format!("new-{:04}", load - 2), t + 2 * SECOND, 1_000_000, 0);
+            }
+        }
+        text
+    }
+
+    /// What is present at minutes 1 to 7: the chunks, and the two newest objects (written 2 s and 5 s before the minute,
+    /// deleted after it).
+    fn present_text() -> String {
+        let mut text = String::from("minute\tfile\tbytes\n");
+        for minute in 1..8u32 {
+            for c in 0..CHUNKS {
+                text.push_str(&format!("{minute}\tchunk-{c:04}\t{CHUNK}\n"));
+            }
+            for load in [20 * minute - 2, 20 * minute - 1] {
+                text.push_str(&format!("{minute}\tnew-{load:04}\t{CHUNK}\n"));
+            }
+        }
+        text
+    }
+
+    /// A job file with one engine replay stage; `options` are more of its settings, indented by six spaces.
+    fn job(path: &Path, agents: &[&Agent], options: &str) -> PathBuf {
+        let list: String = agents
+            .iter()
+            .map(|a| format!("    - address: \"{}\"\n      id: \"{}\"\n", a.address(), a.id))
+            .collect();
+        std::fs::write(
+            path,
+            format!(
+                "duration: 1s\nconcurrency: 1\nworkload:\n  - op: get\n    path: \"unused\"\n    weight: 100\ndistributed:\n  agents:\n{list}  shared_filesystem: false\n  tree_creation_mode: isolated\n  path_selection: random\n  stages:\n    - name: replay\n      order: 1\n      type: engine_replay\n      completion: tasks_done\n      op_log: trace.tsv\n      engines: 4\n      start_from: 1m\n      start_to: 4m\n{options}"
+            ),
+        )
+        .unwrap();
+        path.to_path_buf()
+    }
+
+    /// Agents that each find `trace.tsv` and `present.tsv` in their working directory.
+    fn agents(work: &Path, n: usize, trace: &str, env: &[(&str, &str)]) -> Vec<Agent> {
+        (1..=n)
+            .map(|i| {
+                let dir = work.join(format!("a{i}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("trace.tsv"), trace).unwrap();
+                std::fs::write(dir.join("present.tsv"), present_text()).unwrap();
+                let env: Vec<(&str, &str)> = if i == n { env.to_vec() } else { Vec::new() };
+                Agent::start_env(&dir, &format!("agent-{i}"), &env)
+            })
+            .collect()
+    }
+
+    fn report(out: &Output, cwd: &Path) -> serde_json::Value {
+        let dir = results_dir(out, cwd);
+        serde_json::from_str(&std::fs::read_to_string(dir.join("engine_replay_report.json")).unwrap()).unwrap()
+    }
+
+    fn without_hosts(mut v: serde_json::Value) -> serde_json::Value {
+        let o = v.as_object_mut().unwrap();
+        o.remove("hosts");
+        o.remove("worst_hosts");
+        v
+    }
+
+    /// Tests 1 and 6: two hosts make the same report as one host with all engines (the simulation is exact).
+    #[test]
+    fn two_hosts_report_what_one_host_reports() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let trace = trace_text(0);
+        let a = agents(work, 2, &trace, &[]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        let options = "      simulate: recorded\n      recorded_duration: 20s\n";
+        let cfg = job(&work.join("job.yaml"), &refs, options);
+        let out = run_job(&cfg, "sim", &refs);
+        assert_job_ok(&out, &refs);
+        let several = report(&out, &ctl_cwd(refs[0], "sim"));
+        assert_eq!(several["hosts"].as_array().unwrap().len(), 2, "{several}");
+
+        let single = work.join("single.json");
+        let alone = Command::new(assert_cmd::cargo::cargo_bin!("sai3-bench"))
+            .args(["replay", "--op-log", work.join("a1/trace.tsv").to_str().unwrap()])
+            .args(["--engines", "4", "--start-from", "1m", "--start-to", "4m", "--simulate", "recorded"])
+            .args(["--recorded-duration", "20s", "--report", single.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(alone.status.success(), "{}", String::from_utf8_lossy(&alone.stdout));
+        let one: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&single).unwrap()).unwrap();
+        assert_eq!(without_hosts(several), one);
+    }
+
+    /// Test 2: a host with another trace is refused before any storage is touched.
+    #[test]
+    fn a_host_with_another_trace_is_refused_before_any_io() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = vec![
+            agents(&work.join("x"), 1, &trace_text(0), &[]).remove(0),
+            agents(&work.join("y"), 1, &trace_text(1), &[]).remove(0),
+        ];
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 10s\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let out = run_ctl(&["run", "--config", cfg.to_str().unwrap()], &ctl_cwd(refs[0], "refused"), CTL_LIMIT, &refs);
+        assert!(!out.status.success());
+        let text = text_of(&out, &refs);
+        assert!(text.contains("has another trace"), "{text}");
+        assert!(!target.exists(), "nothing may be written");
+    }
+
+    /// Tests 3, and the real driver on several hosts: a host whose clock is 400 ms ahead starts with the others.
+    #[test]
+    fn hosts_start_together_whatever_their_clocks_say() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(work, 2, &trace_text(0), &[("SAI3_AGENT_CLOCK_SKEW_MS", "400")]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 10s\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let out = run_job(&cfg, "skew", &refs);
+        assert_job_ok(&out, &refs);
+        let r = report(&out, &ctl_cwd(refs[0], "skew"));
+        assert_eq!(r["complete"], true, "{r}");
+        let offsets: Vec<i64> = r["hosts"].as_array().unwrap().iter().map(|h| h["start_offset_ns"].as_i64().unwrap()).collect();
+        // The real starts, from the agents' own logs
+        let real: Vec<i64> = refs
+            .iter()
+            .map(|a| {
+                let log = a.agent_log();
+                let line = log.lines().find(|l| l.contains("engine clocks started at")).unwrap_or_else(|| panic!("{log}"));
+                line.split("started at ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+            })
+            .collect();
+        let spread = (real[0] - real[1]).abs();
+        assert!(spread < 10_000_000, "the hosts really started {spread} ns apart; reported {offsets:?}");
+        assert!(offsets.iter().all(|o| *o < 10_000_000), "{offsets:?}");
+        for engine in 1..=4 {
+            assert!(target.join(format!("engine-{engine:04}/chunk-0000")).exists(), "prefill of engine {engine}");
+        }
+    }
+
+    /// Test 4: one host that falls behind stops all of them, and the run says the storage could not keep up (exit 3).
+    #[test]
+    fn one_host_too_slow_stops_all() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(work, 2, &trace_text(0), &[]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 30s\n      max_slowdown: 1.2\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &ctl_cwd(refs[0], "slow"));
+        let t0 = Instant::now();
+        while !refs[1].agent_log().contains("engine clocks started at") {
+            assert!(t0.elapsed() < Duration::from_secs(60), "{}", refs[1].agent_log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The second host stands still for 10 s: its engines fall behind by more than the 20% allowed.
+        unsafe { libc::kill(refs[1].pid(), libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_secs(10));
+        unsafe { libc::kill(refs[1].pid(), libc::SIGCONT) };
+        let out = ctl.finish(CTL_LIMIT, || agent_logs(&refs));
+        assert_eq!(out.status.code(), Some(3), "{}", text_of(&out, &refs));
+        let r = report(&out, &ctl_cwd(refs[0], "slow"));
+        assert_eq!(r["stretch"]["cannot_keep_up"], true, "{r}");
+        let why = r["error"].as_str().unwrap().to_string();
+        assert!(why.contains("engine 0003") || why.contains("engine 0004"), "an engine of the second host: {why}");
+        // The first host gave up too, before its stretch was over.
+        let first = &r["hosts"][0];
+        assert_eq!(first["agent"], "agent-1");
+    }
+
+    /// Test 5: a host that is lost makes the run fail and is named; the others stop.
+    #[test]
+    fn a_lost_host_is_named_and_the_others_stop() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let mut a = agents(work, 2, &trace_text(0), &[]);
+        let target = work.join("target");
+        let refs: Vec<&Agent> = a.iter().collect();
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 60s\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &ctl_cwd(refs[0], "lost"));
+        let t0 = Instant::now();
+        while !refs[1].agent_log().contains("engine clocks started at") {
+            assert!(t0.elapsed() < Duration::from_secs(60), "{}", refs[1].agent_log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        a[1].kill(libc::SIGKILL);
+        let refs: Vec<&Agent> = a.iter().collect();
+        let out = ctl.finish(CTL_LIMIT, || agent_logs(&refs));
+        assert!(!out.status.success());
+        let text = text_of(&out, &refs);
+        assert!(text.contains("agent-2"), "{text}");
+        // The first host stopped its replay and is free again.
+        let t0 = Instant::now();
+        while !a[0].agent_log().contains("nothing of job 1 is left") {
+            assert!(t0.elapsed() < Duration::from_secs(30), "{}", a[0].agent_log());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
