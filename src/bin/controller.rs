@@ -2906,7 +2906,7 @@ fn engine_replay_report(
     }) else {
         return Ok(None);
     };
-    let settings = report_settings(&stage.args)?;
+    let settings = report_settings(&stage.args, &stage.op_log)?;
     let report = merge(
         coord.results.values().cloned().collect(),
         &coord.problems(),

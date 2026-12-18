@@ -25,6 +25,7 @@ fn settings(moved: Option<MovedSettings>) -> ReportSettings {
         gpus_per_engine: 1,
         store_ranks: None,
         parts_per_object: 1,
+        score: None,
     }
 }
 

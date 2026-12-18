@@ -27,6 +27,9 @@ pub mod multi;
 pub mod prefill;
 pub mod real_driver;
 pub mod report;
+pub mod score;
+#[cfg(test)]
+mod score_tests;
 pub mod start;
 pub mod store;
 pub mod trace;

@@ -206,6 +206,18 @@ pub fn merge(hosts: Vec<HostResult>, problems: &[String], settings: &ReportSetti
         started_at_ns: None,
     };
     let mut report = build_report(&runs, settings, skipped_rows, ending);
+    if let Some(sc) = report.score.as_mut() {
+        let hosts: Vec<(String, u32, u32)> = parts
+            .iter()
+            .map(|h| (h.agent.clone(), h.first_engine, h.last_engine))
+            .collect();
+        let homes: Vec<EngineRun> = runs
+            .iter()
+            .filter(|r| r.guest_of.is_none())
+            .cloned()
+            .collect();
+        sc.hosts = super::report::host_scores(&homes, &hosts, settings);
+    }
     // The worst host: the measures of the worst engine, over the hosts' totals.
     let totals: Vec<_> = parts
         .iter()
@@ -1064,6 +1076,7 @@ mod tests {
             gpus_per_engine: 1,
             parts_per_object: 1,
             store_ranks: None,
+            score: None,
         };
         for hosts in [
             vec![host("a", 3), host("b", 1)],

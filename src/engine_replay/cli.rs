@@ -145,6 +145,76 @@ pub struct EngineReplayArgs {
     /// 1: the cache is stored once for all GPUs (a compressed cache, MLA): one object per chunk, whatever the GPUs
     #[arg(long, value_name = "N")]
     pub store_ranks: Option<u32>,
+    /// Scores: output tokens per second one engine decodes, at the recording's number of sessions. With this the report
+    /// gives the GPU time saved, output tokens per second and the estimated time to the first token; it needs
+    /// --recompute-tokens-per-sec, --kv-bytes-per-token and the requests file.
+    #[arg(long, value_name = "T")]
+    pub decode_tokens_per_sec: Option<f64>,
+    /// The number of sessions the decode speed was measured at
+    #[arg(long, value_name = "N")]
+    pub decode_sessions: Option<u32>,
+    /// Where the decode speed comes from, for the report
+    #[arg(long, value_name = "TEXT")]
+    pub decode_source: Option<String>,
+    /// The requests file of the trace [default: the trace's name with `.requests.tsv` for `.tsv.zst` or `.tsv`]
+    #[arg(long, value_name = "FILE")]
+    pub requests: Option<PathBuf>,
+    /// Take the output tokens from this requests file (a recording of the same sessions), matched by round, so that
+    /// setups compare on the same output
+    #[arg(long, value_name = "FILE")]
+    pub output_tokens_from: Option<PathBuf>,
+}
+
+/// The requests file next to a trace: `NAME.requests.tsv` for `NAME.tsv.zst` or `NAME.tsv`.
+pub fn default_requests_path(trace: &std::path::Path) -> PathBuf {
+    let name = trace
+        .file_name()
+        .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let stem = name
+        .strip_suffix(".tsv.zst")
+        .or_else(|| name.strip_suffix(".tsv"))
+        .unwrap_or(&name);
+    trace.with_file_name(format!("{stem}.requests.tsv"))
+}
+
+/// The settings of the scores, if `--decode-tokens-per-sec` is given.
+fn score_settings(
+    args: &EngineReplayArgs,
+    trace: &std::path::Path,
+) -> Result<Option<super::score::ScoreSettings>> {
+    use super::score::{check_speeds, Requests, ScoreSettings};
+    let Some(decode) = args.decode_tokens_per_sec else {
+        if args.requests.is_some() || args.output_tokens_from.is_some() {
+            bail!("a requests file is used for the scores only: give --decode-tokens-per-sec too");
+        }
+        return Ok(None);
+    };
+    let (recompute, bytes) = check_speeds(
+        decode,
+        args.recompute_tokens_per_sec,
+        args.kv_bytes_per_token,
+    )?;
+    let path = args
+        .requests
+        .clone()
+        .unwrap_or_else(|| default_requests_path(trace));
+    let mut requests = Requests::read(&path)?;
+    if let Some(other) = &args.output_tokens_from {
+        requests = requests.with_output_from(&Requests::read(other)?);
+    }
+    Ok(Some(ScoreSettings {
+        requests: Arc::new(requests),
+        output_from: args
+            .output_tokens_from
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        decode_tokens_per_sec: decode,
+        decode_sessions: args.decode_sessions,
+        decode_source: args.decode_source.clone(),
+        recompute_tokens_per_sec: recompute,
+        recompute_source: args.recompute_source.clone(),
+        kv_bytes_per_token: bytes,
+    }))
 }
 
 /// Parts of each object: the GPUs per engine, or 1 when the cache is stored once (`--store-ranks 1`).
@@ -484,7 +554,7 @@ pub fn prepare(
     if dry_run {
         return Ok(None);
     }
-    let settings = report_settings(args)?;
+    let settings = report_settings(args, op_log)?;
     Ok(Some(Prepared {
         trace,
         setups,
@@ -500,8 +570,9 @@ pub fn prepare(
     }))
 }
 
-/// The settings of the report, from the options alone (the controller of a replay on several hosts has no trace).
-pub fn report_settings(args: &EngineReplayArgs) -> Result<ReportSettings> {
+/// The settings of the report, from the options and the requests file (the controller of a replay on several hosts has
+/// no trace; `trace` only names the default requests file, which it must have).
+pub fn report_settings(args: &EngineReplayArgs, trace: &std::path::Path) -> Result<ReportSettings> {
     let warmup = args.warmup.unwrap_or(Duration::ZERO);
     let stretch = the_stretch(args, warmup)?;
     Ok(ReportSettings {
@@ -531,6 +602,7 @@ pub fn report_settings(args: &EngineReplayArgs) -> Result<ReportSettings> {
             args.recompute_source.clone(),
             args.engine_timing.unwrap_or(TimingArg::Paced) == TimingArg::Paced,
         )?,
+        score: score_settings(args, trace)?,
     })
 }
 

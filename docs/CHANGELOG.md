@@ -66,6 +66,12 @@ All notable changes to sai3-bench are documented in this file.
   recomputed (no reads; no load or read of that engine starts during the recompute, its writes and deletes go on) and the receiving node writes what the request wrote into
   `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
   GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
+- **Scores** in the engine replay report (`--decode-tokens-per-sec`, with `--recompute-tokens-per-sec`,
+  `--kv-bytes-per-token` and a requests file next to the trace): GPU time saved as a share of the possible saving
+  (provisional pass mark 90 %), output tokens per second against no storage cache and perfect storage, and an estimated
+  time to the first token, per engine, per host and overall. GPU time = output tokens / decode speed + tokens
+  recomputed / recompute speed + load time. `--output-tokens-from` uses another recording's output tokens, so that
+  setups compare on the same work. See "Scores" in docs/USAGE.md.
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
   trace the way an inference engine that loads cached data before it computes would issue it: a
   *load* (all the GETs with one load number, the `thread` column of a GET) is read with a few reads at

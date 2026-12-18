@@ -586,6 +586,46 @@ are in them, the home writes kept for consistency are not (their failures have t
 the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
 source are in the report.
 
+### Scores
+
+With `--decode-tokens-per-sec T` the report scores the replay by what the GPUs would get from it. Nothing runs on a GPU:
+the scores come from measured speeds and from a **requests file** next to the trace (`NAME.requests.tsv` for
+`NAME.tsv.zst` or `NAME.tsv`, or `--requests FILE`), one row per request of the recording, tab-separated with a header.
+The columns used, by name: `request`, `client_id`, `first_op` (the trace `idx` of its first operation), `loads` (its
+load numbers, comma-separated), `prompt_tokens`, `engine_hit_tokens` (tokens the engine had in its own memory),
+`storage_hit_tokens` (tokens the cache provided in the recording), `output_tokens`, `ttft_ns` (recorded time to the
+first token) and `round` (the same round in another recording of the same sessions); `-` where a value is not known.
+Other columns, such as where each value came from, are kept in the file and ignored here.
+
+| Option (stage setting) | Meaning |
+|---|---|
+| `--decode-tokens-per-sec T` (`decode_tokens_per_sec`) | Output tokens per second one engine decodes, at the recorded number of sessions. Turns the scores on |
+| `--decode-sessions N`, `--decode-source TEXT` | The sessions it was measured at, and where it comes from, for the report |
+| `--recompute-tokens-per-sec T`, `--recompute-source TEXT`, `--kv-bytes-per-token B` | Needed too |
+| `--requests FILE` | The requests file, if not next to the trace |
+| `--output-tokens-from FILE` | The output tokens of another recording of the same sessions, matched by `round`: setups compare on the same work |
+
+An engine (one model instance, on one or more GPUs) spends GPU time on three things, each of which holds up every
+session on it: decoding, recomputing the prompt tokens nothing provided, and waiting for its loads.
+
+* **GPU time** = output tokens / decode speed + tokens recomputed / recompute speed + load time, over the measured
+  requests (a request counts when its first load is measured, or, without loads, its first operation).
+* **Output tokens per second** = output tokens / GPU time, also for **no storage cache** (every prompt token
+  recomputed) and **perfect storage** (every loaded token free), with where the result lies between them.
+* **GPU time saved** = (recompute time the loads avoided − load time) / (recompute time of all loaded tokens): 0 is no
+  better than recomputing, 100 % is instant storage, below 0 worse than no cache. Provisional pass mark: 90 %. A load
+  recomputed on another node (per-node storage) avoids nothing.
+* **Estimated time to the first token** = the recorded one + the extra load time (or the recompute that replaced a
+  load). It holds only while storage keeps up, shows no queueing or batching that slower loads would change, and is no
+  measurement of a live server; the report marks it not valid when the replay could not keep up.
+
+Requests without a first operation or without output tokens (open when the recording stopped) are left out and
+counted: above 1 % of the requests the report warns, above 5 % it marks the scores unreliable. The decode speed holds
+for the number of sessions it was measured at; the report says so and gives the recording's number of clients. Each
+engine is scored on its own; a host and the whole replay are sums, so several hosts give the scores of one, and each
+host's part is given too. With G GPUs per engine the speeds are an engine's, and output tokens per second per GPU are
+divided by G. On several hosts the controller reads the requests file: it must be there.
+
 ## Controller Autotune (v0.8.70+)
 
 `sai3bench-ctl autotune` sweeps a parameter matrix across distributed agents and prints ranked results showing which combination gives the best throughput (or lowest latency).

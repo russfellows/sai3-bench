@@ -51,11 +51,13 @@ pub struct ReportSettings {
     pub gpus_per_engine: u32,
     pub store_ranks: Option<u32>,
     pub parts_per_object: u32,
+    /// The scores, if their settings are given (see `super::score`)
+    pub score: Option<super::score::ScoreSettings>,
 }
 
 impl ReportSettings {
     /// End of the window as configured (`i64::MAX` when open).
-    fn nominal_end(&self) -> i64 {
+    pub(crate) fn nominal_end(&self) -> i64 {
         self.duration_ns
             .map_or(i64::MAX, |d| self.warmup_ns.saturating_add(d))
     }
@@ -357,6 +359,9 @@ pub struct Report {
     pub gpus_per_engine: u32,
     pub store_ranks: Option<u32>,
     pub parts_per_object: u32,
+    /// GPU time saved, output tokens per second and the estimated time to the first token
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<super::score::ScoreReport>,
 }
 
 /// One engine on several GPUs (see `Trace::split_for_gpus`).
@@ -485,6 +490,16 @@ pub fn build_report(
     let client_limited = client_limited(&engines, &overall);
     let keeps_up = ending.cannot_keep_up.is_none();
     let measured = engines_measured(homes, settings);
+    let score = settings.score.as_ref().map(|s| {
+        super::score::score_report(
+            s,
+            homes,
+            settings,
+            &measured,
+            &op_window(homes, settings),
+            keeps_up && ending.error.is_none(),
+        )
+    });
     Report {
         complete: ending.error.is_none() && keeps_up,
         error: ending
@@ -510,6 +525,7 @@ pub fn build_report(
             .as_ref()
             .map(|m| moved_report(m, homes, guests, &measured)),
         gpus: (settings.parts_per_object > 1).then(|| gpu_report(settings, real_homes, &measured)),
+        score,
         gpus_per_engine: settings.gpus_per_engine,
         store_ranks: settings.store_ranks,
         parts_per_object: settings.parts_per_object,
@@ -885,6 +901,42 @@ fn most_at_once(intervals: impl Iterator<Item = (i64, i64)>, from: i64, to: i64)
 }
 
 /// The window of time that is measured: after the warm-up, for the set duration or to the end.
+/// Which operations of `runs` are measured, as `engine_report` decides it.
+fn op_window(runs: &[EngineRun], settings: &ReportSettings) -> super::score::OpWindow {
+    super::score::OpWindow {
+        stretch: settings.stretch.map(|s| s.range()),
+        from: time_window(runs, settings).0,
+        to: settings.nominal_end(),
+    }
+}
+
+/// The scores of each host: `hosts` are the agents and their first and last engines; `homes` all engines.
+pub(crate) fn host_scores(
+    homes: &[EngineRun],
+    hosts: &[(String, u32, u32)],
+    settings: &ReportSettings,
+) -> Vec<super::score::HostScore> {
+    let Some(s) = &settings.score else {
+        return Vec::new();
+    };
+    let measured = engines_measured(homes, settings);
+    let window = op_window(homes, settings);
+    hosts
+        .iter()
+        .map(|(agent, first, last)| {
+            let own: Vec<EngineRun> = homes
+                .iter()
+                .filter(|r| (*first..=*last).contains(&r.engine))
+                .cloned()
+                .collect();
+            super::score::HostScore {
+                agent: agent.clone(),
+                score: super::score::score_of(&own, s, settings, &measured, &window),
+            }
+        })
+        .collect()
+}
+
 fn time_window(runs: &[EngineRun], settings: &ReportSettings) -> (i64, i64) {
     let ws = settings.warmup_ns;
     let nominal_end = settings.nominal_end();
@@ -1476,6 +1528,9 @@ pub fn render_text(report: &Report) -> String {
             );
         }
     }
+    if let Some(sc) = &report.score {
+        super::score::render(&mut out, sc, report.gpus_per_engine);
+    }
     if let Some(m) = &report.moved {
         let pct = |v: Option<f64>| {
             v.map_or("not known (no recompute speed)".to_string(), |v| {
@@ -1740,6 +1795,7 @@ mod tests {
             gpus_per_engine: 1,
             parts_per_object: 1,
             store_ranks: None,
+            score: None,
         }
     }
 
