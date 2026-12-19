@@ -7,7 +7,7 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
-## [0.9.14] - 2026-12-18
+## [0.10.2] - 2026-12-19
 
 ### Added
 
@@ -20,7 +20,33 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Changed
 
-- **docs/BUGS.md** lists three low-priority open items (B-007 to B-009) left from the v0.9.12 review.
+- **docs/BUGS.md** lists three low-priority open items (B-007 to B-009) left from the review of the 0.9.12 changes.
+
+## [0.10.0] - 2026-12-19
+
+This release collects the 0.9.2 to 0.9.12 work below: engine replay of recorded KV-cache storage traces (on one or
+several hosts), replay and distributed-run fixes, s3dlio v0.10.4, and a run that no longer hangs on a stuck storage
+operation. Read the behaviour changes of 0.9.12 (exit statuses, STATUS.txt, the operation time limit) and 0.9.2
+before upgrading; the entries below were written as each change landed.
+
+### Added
+
+- **Engine replay** (`replay --engines N`, `replay --simulate MODE`): replay a recorded KV-cache storage trace as the
+  engines made it, on one host or on several hosts of a distributed job, with several GPUs per engine, returns on
+  another node, and `replay-prefill` to create the objects that exist at the start.
+- **Scores and live progress** in the engine replay report, and an exact-build check so that every agent of a
+  distributed job runs the controller's build.
+- **A report in every ending** of a distributed run: `run_ending.json` and a STATUS.txt section say how and why the run
+  ended.
+
+### Changed
+
+- **Storage operations time out** after `op_timeout_secs` (300 s by default) instead of hanging a run.
+- **Exit statuses of a distributed run** now distinguish a failed run, failed post-processing (5) and signals
+  (129, 130, 143); see 0.9.12.
+- **s3dlio v0.10.4** (was v0.10.0): virtual-hosted S3 addressing, and whole-crate fmt and clippy clean-up.
+- `replay` keeps dependent operations in order by default, and `replay` exits non-zero when it fails to finish the log
+  or any operation fails with `--continue-on-error`.
 
 ## [0.9.12] - 2026-12-18
 
