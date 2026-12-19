@@ -1,12 +1,12 @@
 # sai3-bench: Multi-Protocol I/O Benchmarking Suite
 
-[![Version](https://img.shields.io/badge/version-0.9.10-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
+[![Version](https://img.shields.io/badge/version-0.9.12-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/russfellows/sai3-bench)
-[![Tests](https://img.shields.io/badge/tests-1087%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
+[![Tests](https://img.shields.io/badge/tests-1145%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
-**Latest: v0.9.10** — Scores in the engine replay report, progress lines while it runs, an exact-build check for distributed jobs, and test ports. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
+**Latest: v0.9.12** — Stuck storage operations time out instead of hanging a run, and every ending of a distributed run now writes a report and a STATUS line (the exit-code table changes: see the changelog). See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 
@@ -267,8 +267,9 @@ See [Config Syntax](docs/CONFIG_SYNTAX.md) for complete reference.
 # Build
 cargo build --release
 
-# Run tests
-cargo test
+# Run tests: the full suite, with the test hooks (without them the tests of operations that never answer, of
+# signals after the run, of a slow cleanup and of panics are skipped and prove nothing; never ship such a build)
+cargo test --features test-hooks
 
 # Streaming replay tests (must run sequentially)
 cargo test --test streaming_replay_tests -- --test-threads=1

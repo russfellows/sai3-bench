@@ -22,6 +22,30 @@ pub(super) struct FolderEntry {
     pub bytes: u64,
 }
 
+/// What a local engine folder `dir` holds now
+fn read_local_folder(dir: &std::path::Path) -> Result<Vec<FolderEntry>> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot look at {}", dir.display())),
+        Ok(m) if !m.is_dir() => {
+            bail!("{} is not a directory (a link, or a file)", dir.display())
+        }
+        Ok(_) => {}
+    }
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let m = std::fs::symlink_metadata(e.path())?;
+        out.push(FolderEntry {
+            name: e.file_name().to_string_lossy().to_string(),
+            regular: m.is_file(),
+            bytes: m.len(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 /// What an engine folder holds now.
 pub(super) async fn read_folder(
     store: &dyn EngineStore,
@@ -30,26 +54,9 @@ pub(super) async fn read_folder(
 ) -> Result<Vec<FolderEntry>> {
     if let Some(root) = local_path(target) {
         let dir = root.join(format!("engine-{number:04}"));
-        match std::fs::symlink_metadata(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("cannot look at {}", dir.display())),
-            Ok(m) if !m.is_dir() => {
-                bail!("{} is not a directory (a link, or a file)", dir.display())
-            }
-            Ok(_) => {}
-        }
-        let mut out = Vec::new();
-        for e in std::fs::read_dir(&dir)? {
-            let e = e?;
-            let m = std::fs::symlink_metadata(e.path())?;
-            out.push(FolderEntry {
-                name: e.file_name().to_string_lossy().to_string(),
-                regular: m.is_file(),
-                bytes: m.len(),
-            });
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        let shown = dir.display().to_string();
+        // System calls that may block: in a blocking thread of the job, within its time limit (B-005)
+        crate::job_gate::blocking_op("list", || shown, move || read_local_folder(&dir)).await?
     } else {
         let folder = engine_folder(target, number);
         let mut out = Vec::new();

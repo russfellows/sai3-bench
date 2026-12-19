@@ -59,7 +59,8 @@ pub fn generate_stages(config: &Config) -> Result<Vec<StageConfig>> {
         order,
         completion: CompletionCriteria::ValidationPassed,
         barrier: None,
-        timeout_secs: Some(300), // 5 minute default for validation
+        // No time limit unless the job sets one: limits are enforced (B-005)
+        timeout_secs: None,
         optional: false,
         config: StageSpecificConfig::Validation,
     });
@@ -545,6 +546,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: Default::default(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         }
     }
 
@@ -706,6 +708,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: Default::default(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         let original_duration = config.duration;
@@ -793,6 +796,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: Default::default(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         convert_config(&mut config).expect("Should convert config");

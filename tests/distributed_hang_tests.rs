@@ -268,10 +268,22 @@ struct Ctl {
 }
 
 impl Ctl {
+    /// Send `signal` to the controller (Ctrl-C is SIGINT).
+    fn signal(&self, signal: i32) {
+        let pid = self.child.as_ref().unwrap().id() as i32;
+        // SAFETY: signals our own child.
+        unsafe { libc::kill(pid, signal) };
+    }
+
     fn spawn(args: &[&str], cwd: &Path) -> Ctl {
+        Self::spawn_env(args, cwd, &[])
+    }
+
+    fn spawn_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Ctl {
         std::fs::create_dir_all(cwd).unwrap();
         let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-ctl"))
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(cwd)
             .env("TMPDIR", cwd)
             .stdin(Stdio::null())
@@ -677,6 +689,11 @@ fn single_prepare_stage_job_completes() {
 
 /// Start a long execute stage and wait until the agent is running it.
 fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
+    start_long_stage_env(extra, &[])
+}
+
+/// [`start_long_stage`] with `env` for the controller
+fn start_long_stage_env(extra: &str, env: &[(&str, &str)]) -> (TempDir, Agent, Ctl) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path().to_path_buf();
     let data = work.join("data");
@@ -691,7 +708,7 @@ fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
         &exec(1, 120),
         extra,
     );
-    let ctl = Ctl::spawn(
+    let ctl = Ctl::spawn_env(
         &[
             "run",
             "--config",
@@ -700,6 +717,7 @@ fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
             "0",
         ],
         &ctl_cwd(&agent, "long"),
+        env,
     );
     let t0 = Instant::now();
     while !agent.agent_log().contains("Executing EXECUTE stage") {
@@ -760,6 +778,7 @@ mod fake_agent {
     use sai3_bench::pb::iobench::agent_server::{Agent as AgentRpc, AgentServer};
     use sai3_bench::pb::iobench::*;
     use std::pin::Pin;
+    use std::sync::Arc;
     use tokio_stream::{Stream, StreamExt};
     use tonic::{Request, Response, Status};
 
@@ -781,11 +800,42 @@ mod fake_agent {
         PingOtherBuild,
         /// `Ping` answers without a build: an agent built before builds were reported
         PingNoBuild,
+        /// READY, then heartbeats every second: one storage operation under way, and none ever ends
+        NoProgress,
+        /// READY, then the acknowledgement of an abort that nobody sent (the agent stopped on its own)
+        AbortedOnItsOwn,
+        /// READY, then heartbeats every second for 20 s with no storage operation under way (a job between its
+        /// operations, or waiting at a barrier), then the stream is closed without the agent having finished
+        IdleThenClose,
+    }
+
+    /// A heartbeat: `in_flight` storage operations under way, 5 ended so far
+    fn beat(in_flight: u64) -> LiveStats {
+        LiveStats {
+            agent_id: "agent-1".into(),
+            status: 2,
+            ops_in_flight: in_flight,
+            ops_completed: 5,
+            ..Default::default()
+        }
+    }
+
+    /// READY, then `n` heartbeats a second apart
+    fn beats(in_flight: u64, n: u32) -> Out {
+        Box::pin(
+            tokio_stream::iter(vec![Ok(ready())]).chain(tokio_stream::iter(0..n).then(
+                move |_| async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    Ok(beat(in_flight))
+                },
+            )),
+        )
     }
 
     type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
 
-    struct Fake(Behaviour);
+    /// The behaviour, and how many aborts the fake was sent
+    struct Fake(Behaviour, Arc<std::sync::atomic::AtomicUsize>);
 
     fn ready() -> LiveStats {
         LiveStats {
@@ -831,6 +881,7 @@ mod fake_agent {
             Err(Status::unimplemented("fake"))
         }
         async fn abort_workload(&self, _: Request<Empty>) -> Result<Response<Empty>, Status> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Response::new(Empty {}))
         }
         type ExecuteWorkloadStream = Out;
@@ -839,6 +890,19 @@ mod fake_agent {
             _: Request<tonic::Streaming<ControlMessage>>,
         ) -> Result<Response<Out>, Status> {
             let out: Out = match self.0 {
+                Behaviour::NoProgress => beats(1, 600),
+                Behaviour::IdleThenClose => beats(0, 20),
+                Behaviour::AbortedOnItsOwn => Box::pin(
+                    tokio_stream::iter(vec![
+                        Ok(ready()),
+                        Ok(LiveStats {
+                            agent_id: "agent-1".into(),
+                            status: 5,
+                            ..Default::default()
+                        }),
+                    ])
+                    .chain(tokio_stream::pending()),
+                ),
                 Behaviour::ReadyThenClose => Box::pin(
                     tokio_stream::iter(vec![Ok(ready())]).chain(
                         tokio_stream::once(())
@@ -922,6 +986,8 @@ mod fake_agent {
     /// Runs until dropped. The port is known before this returns (the socket is bound once).
     pub struct FakeAgent {
         pub port: u16,
+        /// Aborts the fake was sent
+        pub aborts: Arc<std::sync::atomic::AtomicUsize>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -930,6 +996,8 @@ mod fake_agent {
         pub fn start(behaviour: Behaviour) -> FakeAgent {
             let (tx_port, rx_port) = std::sync::mpsc::channel();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let aborts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&aborts);
             let thread = std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -941,7 +1009,7 @@ mod fake_agent {
                     tx_port.send(listener.local_addr().unwrap().port()).unwrap();
                     let incoming = tonic::transport::server::TcpIncoming::from(listener);
                     let _ = tonic::transport::Server::builder()
-                        .add_service(AgentServer::new(Fake(behaviour)))
+                        .add_service(AgentServer::new(Fake(behaviour, counted)))
                         .serve_with_incoming_shutdown(incoming, async {
                             let _ = stopped.await;
                         })
@@ -951,6 +1019,7 @@ mod fake_agent {
             });
             FakeAgent {
                 port: rx_port.recv().unwrap(),
+                aborts,
                 stop: Some(stop),
                 thread: Some(thread),
             }
@@ -975,6 +1044,16 @@ fn run_against_fake(
     extra: &str,
     limit: Duration,
 ) -> (Output, Duration) {
+    run_against_fake_with(behaviour, "", extra, limit)
+}
+
+/// [`run_against_fake`] with `top` settings at the top of the job file
+fn run_against_fake_with(
+    behaviour: fake_agent::Behaviour,
+    top: &str,
+    extra: &str,
+    limit: Duration,
+) -> (Output, Duration) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path();
     let data = work.join("data");
@@ -990,6 +1069,8 @@ fn run_against_fake(
         &exec(1, 1),
         extra,
     );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{top}{text}")).unwrap();
     let t0 = Instant::now();
     let out = run_ctl(
         &[
@@ -1066,6 +1147,41 @@ fn agent_that_never_sends_ready_is_reported() {
         "the reason is known, it is not 'no response':\n{text}"
     );
     assert!(took < Duration::from_secs(30), "took {took:?}:\n{text}");
+}
+
+/// Review of B-005, point 8: the controller's progress watch fails an agent whose storage operation under way never
+/// ends, naming the agent, after the operation time limit and its margin.
+#[test]
+fn an_agent_whose_operation_never_ends_is_failed_by_the_progress_watch() {
+    let (out, took) = run_against_fake_with(
+        fake_agent::Behaviour::NoProgress,
+        "op_timeout_secs: 2\n",
+        "",
+        B005_LIMIT,
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        text.contains("agent agent-1 has 1 storage operation(s) under way and none has ended"),
+        "{text}"
+    );
+    assert!(took < Duration::from_secs(60), "took {took:?}:\n{text}");
+}
+
+/// Review of B-005, points 1 and 8: an agent with no storage operation under way is never stuck, however long nothing
+/// ends (a gap of the trace, a wait at a barrier): it fails here only because its stream closes.
+#[test]
+fn an_agent_with_no_operation_under_way_is_not_failed_by_the_progress_watch() {
+    let (out, took) = run_against_fake_with(
+        fake_agent::Behaviour::IdleThenClose,
+        "op_timeout_secs: 2\n",
+        "",
+        B005_LIMIT,
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(!text.contains("none has ended"), "{text}");
+    assert!(took >= Duration::from_secs(18), "took {took:?}:\n{text}");
 }
 
 #[test]
@@ -3086,6 +3202,179 @@ mod hosts {
         assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
     }
 
+    /// A trace of few reads with long gaps: the chunks are written first; each engine's 40 s from minute 1 and minute 2
+    /// read at 1 s, 2 s and 32 s (nothing in between for 30 s); the recording ends at minute 3.
+    fn gappy_trace(extra: u32) -> String {
+        let at = |ns: i64| {
+            let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+            (base + chrono::Duration::nanoseconds(ns))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        let mut text = String::from(
+            "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+        );
+        let mut n = 0;
+        let mut row = |op: &str, thread: u32, object: String, start: i64| {
+            let bytes = CHUNK;
+            text.push_str(&format!(
+                "{n}\t{thread}\t{op}\tc\t1\t{bytes}\tfile://\t{object}\t\t{}\t\t{}\t1000000\n",
+                at(start),
+                at(start + 1_000_000)
+            ));
+            n += 1;
+        };
+        for c in 0..CHUNKS {
+            row("PUT", 0, format!("chunk-{c:04}"), i64::from(c) * 1_000_000);
+        }
+        for minute in [1i64, 2] {
+            for (k, offset) in [1i64, 2, 32].into_iter().enumerate() {
+                let c = (k as u32 + 1) % CHUNKS;
+                row(
+                    "GET",
+                    1 + k as u32,
+                    format!("chunk-{c:04}"),
+                    (minute * 60 + offset) * SECOND,
+                );
+            }
+        }
+        // Objects written between the two minutes, present at minute 2
+        for e in 0..extra {
+            row(
+                "PUT",
+                5,
+                format!("extra-{e:04}"),
+                105 * SECOND + i64::from(e) * 1_000_000,
+            );
+        }
+        // The recording goes on past the end of the second engine's 40 s
+        row("GET", 4, "chunk-0000".to_string(), 180 * SECOND);
+        text
+    }
+
+    /// What is present at minutes 1 and 2: the chunks, and at minute 2 also the `extra` objects written before it
+    fn gappy_present(extra: u32) -> String {
+        let mut text = String::from("minute\tfile\tbytes\n");
+        for minute in 1..3u32 {
+            for c in 0..CHUNKS {
+                text.push_str(&format!("{minute}\tchunk-{c:04}\t{CHUNK}\n"));
+            }
+        }
+        for e in 0..extra {
+            text.push_str(&format!("2\textra-{e:04}\t{CHUNK}\n"));
+        }
+        text
+    }
+
+    /// Two hosts of one engine each (minute 1 and minute 2) replaying [`gappy_trace`] with an operation time limit of
+    /// 2 s; the second host has `env`, and minute 2 has `extra` objects more.
+    fn gappy_run(
+        work: &Path,
+        tag: &str,
+        extra: u32,
+        env: &[(&str, &str)],
+    ) -> (Output, PathBuf, Vec<Agent>) {
+        let a: Vec<Agent> = (1..=2)
+            .map(|i| {
+                let dir = work.join(format!("a{i}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("trace.tsv"), gappy_trace(extra)).unwrap();
+                std::fs::write(dir.join("present.tsv"), gappy_present(extra)).unwrap();
+                let env: Vec<(&str, &str)> = if i == 2 { env.to_vec() } else { Vec::new() };
+                Agent::start_env(&dir, &format!("agent-{i}"), &env)
+            })
+            .collect();
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 40s\n      op_timeout_secs: 2\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let text = std::fs::read_to_string(&cfg)
+            .unwrap()
+            .replace("engines: 4", "engines: 2")
+            .replace("start_to: 4m", "start_to: 2m");
+        std::fs::write(&cfg, text).unwrap();
+        let cwd = ctl_cwd(refs[0], tag);
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &cwd);
+        let out = ctl.finish(super::B005_LIMIT, || agent_logs(&refs));
+        (out, cwd, a)
+    }
+
+    /// Review of B-005, point 1: a replay whose trace has nothing to do for longer than the operation time limit and its
+    /// margin (30 s against 2 s and 10 s) is not stuck: a host's replay is no storage operation.
+    #[test]
+    fn a_gap_in_the_trace_longer_than_the_limit_passes() {
+        let tmp = TempDir::new().unwrap();
+        let (out, _, a) = gappy_run(tmp.path(), "gap", 0, &[]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        assert_job_ok(&out, &refs);
+        assert!(!text_of(&out, &refs).contains("none has ended"));
+    }
+
+    /// Review of B-005, point 1: the first host waits at the barrier after its prefill while the second host's writes go
+    /// on (each 1.5 s late, under the 2 s limit, eight at a time: about 24 s): the waiting host is not stuck.
+    #[test]
+    // Needs the test hooks of the agent
+    #[cfg_attr(not(feature = "test-hooks"), ignore)]
+    fn a_host_waiting_at_a_barrier_past_the_limit_passes() {
+        let tmp = TempDir::new().unwrap();
+        let (out, _, a) = gappy_run(
+            tmp.path(),
+            "barrier",
+            128,
+            &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "put:extra-@1.5")],
+        );
+        let refs: Vec<&Agent> = a.iter().collect();
+        assert_job_ok(&out, &refs);
+        assert!(!text_of(&out, &refs).contains("none has ended"));
+    }
+
+    /// B-005: on two hosts, the second host's reads never answer. They fail after the time limit, naming the object;
+    /// the run ends with that error and a report, and both hosts stop and take the next job.
+    #[test]
+    // Needs the test hooks of the agent
+    #[cfg_attr(not(feature = "test-hooks"), ignore)]
+    fn reads_that_never_answer_end_the_replay_on_every_host() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(
+            work,
+            2,
+            &trace_text(0),
+            // A read of a local file runs in a blocking thread of the job, as the operation "read" (review of B-005, 3)
+            &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "read:chunk-")],
+        );
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 30s\n      op_timeout_secs: 2\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let cwd = ctl_cwd(refs[0], "never");
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &cwd);
+        let out = ctl.finish(super::B005_LIMIT, || agent_logs(&refs));
+        assert!(!out.status.success(), "{}", text_of(&out, &refs));
+        let r = report(&out, &cwd);
+        let why = r["error"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("took longer than its time limit of 2 s") && why.contains("chunk-"),
+            "{r}"
+        );
+        // The job gate's limit ended it (no other limit applies in an agent): review of B-005, point 8
+        assert!(
+            refs[1]
+                .agent_log()
+                .contains("is set aside until it returns"),
+            "{}",
+            refs[1].agent_log()
+        );
+        for agent in &refs {
+            super::wait_until_free(agent, super::B005_LIMIT);
+        }
+    }
+
     /// B-002: any distributed job is refused before it starts on any agent when an agent runs another build than the
     /// controller, with both named; an agent that reports no build is called an older build. The agent of the right
     /// build never begins.
@@ -3295,5 +3584,733 @@ mod hosts {
             assert_eq!(len, BIG / 2);
         }
         assert!(!target.join("engine-0001/chunk-0000").exists());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// B-005: an operation that never returns, and stage time limits
+// ---------------------------------------------------------------------------------------
+
+/// Every test of B-005 ends within this, so that a hang fails instead of stopping the suite.
+const B005_LIMIT: Duration = Duration::from_secs(120);
+
+/// Wait until `agent` says its job is over and nothing of it is left: it takes the next job.
+fn wait_until_free(agent: &Agent, limit: Duration) {
+    let t0 = Instant::now();
+    while !agent
+        .agent_log()
+        .contains("No operation and no task of the job is left")
+    {
+        assert!(
+            t0.elapsed() < limit,
+            "the agent is not free:\n{}",
+            agent.agent_log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The STATUS.txt of a results folder under `dir`, if any
+fn walkdir_status(dir: &Path) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "STATUS.txt") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// A job file whose GETs time out after 2 s and whose first error ends the stage
+fn strict_job(path: &Path, agent: &Agent, data: &Path, stages: &str) -> PathBuf {
+    let cfg = write_cfg_for(path, &specs(&[agent]), data, Barrier::None, stages, "");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        format!("op_timeout_secs: 2\nerror_handling:\n  max_total_errors: 1\n{text}"),
+    )
+    .unwrap();
+    cfg
+}
+
+/// B-005: in a plain workload, GETs that never answer fail after the job's time limit with an error that names them;
+/// the run ends with that error and a STATUS, and the agent cuts off what is left and takes the next job.
+#[test]
+// Needs the test hooks of the agent
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_get_that_never_answers_fails_the_run_and_frees_the_agent() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start_env(
+        &work.join("a1"),
+        "agent-1",
+        &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "get:prepared-")],
+    );
+    let cfg = strict_job(&work.join("job.yaml"), &agent, &data, &exec(1, 30));
+    let cwd = ctl_cwd(&agent, "never");
+    let t0 = Instant::now();
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B005_LIMIT,
+        &[],
+    );
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(60), "{text}");
+    assert!(
+        text.contains("took longer than its time limit of 2 s") && text.contains("prepared-"),
+        "{text}"
+    );
+    // The job gate's limit ended it (no other limit applies in an agent): review of B-005, point 8
+    assert!(
+        agent.agent_log().contains("is set aside until it returns"),
+        "{}",
+        agent.agent_log()
+    );
+    // The results folder holds a STATUS (where it is said is a matter of B-006, the report of every ending)
+    assert!(
+        walkdir_status(&cwd).is_some(),
+        "no STATUS.txt under {}:\n{text}",
+        cwd.display()
+    );
+    wait_until_free(&agent, B005_LIMIT);
+}
+
+/// B-005: a stage with `timeout_secs` that runs longer fails, naming the stage and its limit.
+#[test]
+fn a_stage_past_its_time_limit_fails() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let stage = "    - {name: long, order: 1, type: execute, duration: 60s, completion: duration, timeout_secs: 2}\n";
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        stage,
+        "",
+    );
+    let t0 = Instant::now();
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &ctl_cwd(&agent, "stage-limit"),
+        B005_LIMIT,
+        &[],
+    );
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(45), "{text}");
+    assert!(
+        text.contains("Stage 'long' exceeded its time limit of 2 s"),
+        "{text}"
+    );
+    wait_until_free(&agent, B005_LIMIT);
+}
+
+// ---------------------------------------------------------------------------------------
+// B-006: a report in every ending
+// ---------------------------------------------------------------------------------------
+
+/// Every test of B-006 ends within this: the slowest ending (a startup that waits its 3 s for READY, an abort of 2 s, a
+/// cleanup cut short) needs well under it.
+const B006_LIMIT: Duration = Duration::from_secs(60);
+
+/// The ending a run wrote (`run_ending.json` in its results folder under `cwd`), and its STATUS.txt
+fn ending_under(cwd: &Path) -> Option<(serde_json::Value, String)> {
+    let mut stack = vec![cwd.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "run_ending.json") {
+                let json = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+                let status =
+                    std::fs::read_to_string(p.with_file_name("STATUS.txt")).unwrap_or_default();
+                return Some((json, status));
+            }
+        }
+    }
+    None
+}
+
+/// The run's ending must be there and say what is expected; the controller's output must say where it is.
+fn assert_ending(
+    out: &Output,
+    cwd: &Path,
+    kind: &str,
+    phase: &str,
+    agent: &str,
+) -> serde_json::Value {
+    let text = all_text(out);
+    let (json, status) = ending_under(cwd)
+        .unwrap_or_else(|| panic!("no run_ending.json under {}:\n{text}", cwd.display()));
+    assert_eq!(
+        (json["kind"].as_str(), json["phase"].as_str()),
+        (Some(kind), Some(phase)),
+        "{json}\n{text}"
+    );
+    assert_eq!(json["complete"], false, "{json}");
+    assert!(json["agents"].get(agent).is_some(), "{json}");
+    assert!(
+        status.contains("How the run ended") && status.contains("INCOMPLETE"),
+        "{status}"
+    );
+    assert_one_ending(&status);
+    // Review of B-006, point 5: the first line states the final outcome
+    let first = status.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("TEST STATUS: FAILURE") && first.contains(kind),
+        "{status}"
+    );
+    assert!(text.contains("Results saved to:"), "{text}");
+    assert_eq!(
+        json["exit_code"].as_i64(),
+        out.status.code().map(i64::from),
+        "{json}"
+    );
+    json
+}
+
+/// Exactly one report of the ending (review of B-006, point 1)
+fn assert_one_ending(status: &str) {
+    assert_eq!(
+        status.matches("=== How the run ended ===").count(),
+        1,
+        "{status}"
+    );
+}
+
+/// A job against one fake agent; with `interrupt`, Ctrl-C after that long. The folder is kept for the checks.
+fn fake_run(
+    behaviour: fake_agent::Behaviour,
+    extra: &str,
+    interrupt: Option<Duration>,
+) -> (TempDir, Output, PathBuf) {
+    let (tmp, out, cwd, _) = fake_run_counting(behaviour, extra, interrupt);
+    (tmp, out, cwd)
+}
+
+/// [`fake_run`], also giving how many aborts the fake agent was sent
+fn fake_run_counting(
+    behaviour: fake_agent::Behaviour,
+    extra: &str,
+    interrupt: Option<Duration>,
+) -> (TempDir, Output, PathBuf, usize) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let fake = fake_agent::FakeAgent::start(behaviour);
+    let spec = vec![(format!("127.0.0.1:{}", fake.port), "agent-1".to_string())];
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &spec,
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        extra,
+    );
+    let cwd = work.join("ctl");
+    let ctl = Ctl::spawn(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+    );
+    if let Some(after) = interrupt {
+        std::thread::sleep(after);
+        ctl.signal(libc::SIGINT);
+    }
+    let out = ctl.finish(B006_LIMIT, String::new);
+    let aborts = fake.aborts.load(std::sync::atomic::Ordering::SeqCst);
+    (tmp, out, cwd, aborts)
+}
+
+/// B-006: a refused build writes its ending.
+#[test]
+fn a_refused_build_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(fake_agent::Behaviour::PingOtherBuild, "", None);
+    assert!(!out.status.success());
+    let json = assert_ending(&out, &cwd, "build_refused", "ping", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("agent-1 runs build src-0000000000000000"),
+        "{json}"
+    );
+}
+
+/// B-006: an agent that cannot be reached at the start writes its ending.
+#[test]
+fn an_unreachable_agent_writes_its_ending() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    // A port with nothing behind it
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let spec = vec![(format!("127.0.0.1:{port}"), "agent-1".to_string())];
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &spec,
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        "",
+    );
+    let cwd = work.join("ctl");
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B006_LIMIT,
+        &[],
+    );
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "unreachable", "connect", "agent-1");
+}
+
+/// B-006: a pre-flight that fails writes its ending.
+#[test]
+fn a_failed_preflight_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(
+        fake_agent::Behaviour::PreflightNeverAnswers,
+        "  agent_ready_timeout: 3\n  grpc_keepalive_interval: 3600\n  grpc_keepalive_timeout: 3600\n",
+        None,
+    );
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "preflight_failed", "preflight", "agent-1");
+}
+
+/// B-006: an agent that never says READY fails the startup, which writes its ending.
+#[test]
+fn a_startup_failure_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(
+        fake_agent::Behaviour::NoReady,
+        "  agent_ready_timeout: 3\n",
+        None,
+    );
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "startup_failed", "startup", "agent-1");
+}
+
+/// B-006: Ctrl-C before the run (here while the pre-flight waits) writes the ending, with the exit status of an
+/// interrupted program.
+#[test]
+fn ctrl_c_before_the_run_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(
+        fake_agent::Behaviour::PreflightNeverAnswers,
+        "  grpc_keepalive_interval: 3600\n  grpc_keepalive_timeout: 3600\n",
+        Some(Duration::from_secs(3)),
+    );
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    assert_ending(&out, &cwd, "interrupted", "preflight", "agent-1");
+}
+
+/// B-006: Ctrl-C during the run stops the agents and writes the ending.
+#[test]
+fn ctrl_c_during_the_run_writes_its_ending() {
+    let (_tmp, agent, ctl) = start_long_stage("");
+    let cwd = ctl_cwd(&agent, "long");
+    ctl.signal(libc::SIGINT);
+    let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+    // Review of B-006, point 6: Ctrl-C ends with 130 in every phase
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
+}
+
+/// B-006: a host lost in the middle of the run writes the ending, naming it.
+#[test]
+fn a_host_lost_in_the_run_writes_its_ending() {
+    let (_tmp, mut agent, ctl) = start_long_stage("");
+    let cwd = ctl_cwd(&agent, "long");
+    agent.kill(libc::SIGKILL);
+    let out = ctl.finish(B006_LIMIT, String::new);
+    assert!(!out.status.success());
+    let json = assert_ending(&out, &cwd, "host_lost", "run", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent-1"),
+        "{json}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of B-006: one ending, decided once, in every phase and for every cause
+// ---------------------------------------------------------------------------------------
+
+/// Wait until the controller in `cwd` has reached the test hook `hook` (it leaves a file there).
+fn wait_for_hook(cwd: &Path, hook: &str) {
+    let marker = cwd.join(format!("{hook}.reached"));
+    let t0 = Instant::now();
+    while !marker.exists() {
+        assert!(
+            t0.elapsed() < B006_LIMIT,
+            "the controller never reached {hook}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A run that finishes writes a complete ending, with SUCCESS on the first line of STATUS and the metadata finished.
+#[test]
+fn a_complete_run_writes_its_ending() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        "",
+    );
+    let cwd = ctl_cwd(&agent, "complete");
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B006_LIMIT,
+        &[&agent],
+    );
+    assert!(out.status.success(), "{}", text_of(&out, &[&agent]));
+    let (json, status) = ending_under(&cwd).expect("an ending");
+    assert_eq!(
+        (json["kind"].as_str(), json["phase"].as_str()),
+        (Some("complete"), Some("post")),
+        "{json}"
+    );
+    assert_eq!(
+        (json["complete"].as_bool(), json["exit_code"].as_i64()),
+        (Some(true), Some(0)),
+        "{json}"
+    );
+    assert!(status.starts_with("TEST STATUS: SUCCESS"), "{status}");
+    assert_one_ending(&status);
+    let dir = results_dir(&out, &cwd);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("metadata.json")).unwrap()).unwrap();
+    assert!(
+        meta["end_time"].is_string() && meta["complete"] == true,
+        "{meta}"
+    );
+}
+
+/// An agent whose work fails ends the run as agent_failed, and every results file says the results are incomplete.
+#[test]
+// Needs the test hooks of the agent
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_failed_agent_writes_its_ending_and_marks_the_results_incomplete() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start_env(
+        &work.join("a1"),
+        "agent-1",
+        &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "get:prepared-")],
+    );
+    let cfg = strict_job(&work.join("job.yaml"), &agent, &data, &exec(1, 30));
+    let cwd = ctl_cwd(&agent, "failed");
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B006_LIMIT,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", all_text(&out));
+    let json = assert_ending(&out, &cwd, "agent_failed", "run", "agent-1");
+    let dir = results_dir(&out, &cwd);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("metadata.json")).unwrap()).unwrap();
+    assert!(
+        meta["end_time"].is_string() && meta["complete"] == false,
+        "{meta}"
+    );
+    for tsv in json["results_so_far"].as_array().unwrap() {
+        let name = tsv.as_str().unwrap();
+        if name.ends_with(".tsv") && !name.starts_with("agents/") && name.contains("results") {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(text.contains("# INCOMPLETE"), "{name}:\n{text}");
+        }
+    }
+    assert!(
+        json["results_so_far"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().starts_with("agents/")),
+        "{json}"
+    );
+    wait_until_free(&agent, B006_LIMIT);
+}
+
+/// Ctrl-C in the startup (an agent that never says READY) aborts the agent and ends with 130.
+#[test]
+fn ctrl_c_in_the_startup_aborts_the_agents_and_writes_its_ending() {
+    let (_tmp, out, cwd, aborts) = fake_run_counting(
+        fake_agent::Behaviour::NoReady,
+        "  agent_ready_timeout: 60\n",
+        Some(Duration::from_secs(4)),
+    );
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    assert_ending(&out, &cwd, "interrupted", "startup", "agent-1");
+    assert!(
+        aborts >= 1,
+        "the agent was not told to abort:\n{}",
+        all_text(&out)
+    );
+}
+
+/// A one-second job on a real agent, with the controller's test hook `hook`
+fn hooked_short_run(tag: &str, hook: &str) -> (TempDir, Agent, Ctl, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        "",
+    );
+    let cwd = ctl_cwd(&agent, tag);
+    let ctl = Ctl::spawn_env(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        &[(sai3_bench::constants::CONTROLLER_HOOK_ENV, hook)],
+    );
+    (tmp, agent, ctl, cwd)
+}
+
+/// A complete ending, with `note` in its reason
+fn assert_complete_with(out: &Output, cwd: &Path, code: i32, note: &str) {
+    assert_eq!(out.status.code(), Some(code), "{}", all_text(out));
+    let (json, status) = ending_under(cwd).expect("an ending");
+    assert_eq!(
+        (
+            json["kind"].as_str(),
+            json["complete"].as_bool(),
+            json["valid"].as_bool()
+        ),
+        (Some("complete"), Some(true), Some(true)),
+        "{json}"
+    );
+    assert!(
+        json["reason"].as_str().unwrap_or_default().contains(note),
+        "{json}"
+    );
+    assert!(status.starts_with("TEST STATUS: SUCCESS"), "{status}");
+    assert_one_ending(&status);
+}
+
+/// Verification of 6529178, point 2: a signal after the run (its results written) skips the rest of the
+/// post-processing at once; the run stays complete and exits 0. SIGTERM the same.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_signal_after_the_run_skips_the_post_processing() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let (_tmp, agent, ctl, cwd) =
+            hooked_short_run("post", sai3_bench::constants::HOOK_PAUSE_IN_POST);
+        wait_for_hook(&cwd, sai3_bench::constants::HOOK_PAUSE_IN_POST);
+        let sent = Instant::now();
+        ctl.signal(signal);
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert!(
+            sent.elapsed() < Duration::from_secs(15),
+            "signal {signal}: {:?}",
+            sent.elapsed()
+        );
+        assert_complete_with(&out, &cwd, 0, "post-processing skipped");
+    }
+}
+
+/// Verification of 6529178, point 1: a cleanup that hangs does not keep a complete run from exiting.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_cleanup_that_hangs_does_not_hold_up_the_exit() {
+    let (_tmp, agent, ctl, cwd) =
+        hooked_short_run("hang", sai3_bench::constants::HOOK_SLOW_CLEANUP);
+    let out = ctl.finish(Duration::from_secs(30), || agent.agent_log());
+    assert_complete_with(&out, &cwd, 0, "cleanup");
+}
+
+/// Verification of 6529178, point 3: a failure after the results are complete (a panic in the run, or in a task)
+/// keeps the run complete, with a note and its own exit status.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_failure_after_the_results_keeps_the_run_complete() {
+    for hook in [
+        sai3_bench::constants::HOOK_PANIC_IN_POST,
+        sai3_bench::constants::HOOK_PANIC_IN_POST_TASK,
+    ] {
+        let (_tmp, agent, ctl, cwd) = hooked_short_run("postfail", hook);
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert_complete_with(
+            &out,
+            &cwd,
+            sai3_bench::constants::CONTROLLER_POST_FAILED_EXIT,
+            "post-processing failed",
+        );
+    }
+}
+
+/// Verification of 6529178, point 4: an agent that acknowledges an abort nobody sent has not completed the run (it used
+/// to count as completed, and the run waited for ever): the run fails at once, and STATUS says so.
+#[test]
+fn an_agent_that_stops_on_its_own_fails_the_run() {
+    let (_tmp, out, cwd) = fake_run(fake_agent::Behaviour::AbortedOnItsOwn, "", None);
+    assert_eq!(out.status.code(), Some(1), "{}", all_text(&out));
+    let json = assert_ending(&out, &cwd, "agent_failed", "run", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stopped on its own"),
+        "{json}"
+    );
+}
+
+/// SIGTERM and SIGHUP end a run like Ctrl-C, each with its own exit status.
+#[test]
+fn sigterm_and_sighup_end_the_run_like_ctrl_c() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let (_tmp, agent, ctl) = start_long_stage("");
+        let cwd = ctl_cwd(&agent, "long");
+        ctl.signal(signal);
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        // Verification of 6529178, point 8: 128 + the signal's number (143, 129)
+        assert_eq!(
+            out.status.code(),
+            Some(128 + signal),
+            "signal {signal}: {}",
+            all_text(&out)
+        );
+        assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
+    }
+}
+
+/// A second Ctrl-C while the stopped run cleans up skips the rest of the cleanup and writes the ending at once.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_second_ctrl_c_during_cleanup_writes_the_ending_at_once() {
+    let (_tmp, agent, ctl) = start_long_stage_env(
+        "",
+        &[(
+            sai3_bench::constants::CONTROLLER_HOOK_ENV,
+            sai3_bench::constants::HOOK_SLOW_CLEANUP,
+        )],
+    );
+    let cwd = ctl_cwd(&agent, "long");
+    ctl.signal(libc::SIGINT);
+    wait_for_hook(&cwd, sai3_bench::constants::HOOK_SLOW_CLEANUP);
+    let second = Instant::now();
+    ctl.signal(libc::SIGINT);
+    let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+    assert!(
+        second.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        second.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    let json = assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cleanup"),
+        "{json}"
+    );
+}
+
+/// A panic in the run, in its main future or in one of its tasks, ends it as crashed, with a report.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_panic_ends_the_run_as_crashed() {
+    for hook in [
+        sai3_bench::constants::HOOK_PANIC_IN_RUN,
+        sai3_bench::constants::HOOK_PANIC_IN_TASK,
+    ] {
+        let (_tmp, agent, ctl) =
+            start_long_stage_env("", &[(sai3_bench::constants::CONTROLLER_HOOK_ENV, hook)]);
+        let cwd = ctl_cwd(&agent, "long");
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert_eq!(
+            out.status.code(),
+            Some(sai3_bench::constants::CONTROLLER_CRASHED_EXIT),
+            "{hook}: {}",
+            all_text(&out)
+        );
+        assert_ending(&out, &cwd, "crashed", "run", "agent-1");
+        wait_until_free(&agent, B006_LIMIT);
     }
 }

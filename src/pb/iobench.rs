@@ -469,6 +469,16 @@ pub struct LiveStats {
     /// postcard encoded). A message with this set carries nothing else.
     #[prost(bytes = "vec", tag = "47")]
     pub engine_replay: ::prost::alloc::vec::Vec<u8>,
+    /// Liveness (B-005): the agent's storage operations under way, and those ended since it started (successfully or not).
+    /// A controller fails an agent with operations under way and none ended for longer than the operation time limit.
+    #[prost(uint64, tag = "48")]
+    pub ops_in_flight: u64,
+    #[prost(uint64, tag = "49")]
+    pub ops_completed: u64,
+    /// Storage operations of the job so far that passed their time limit: each counts as ended (failed), and what is
+    /// left of it is set aside, still tracked until it returns. A timed-out PUT may still land later.
+    #[prost(uint64, tag = "50")]
+    pub ops_left_over: u64,
 }
 /// Nested message and enum types in `LiveStats`.
 pub mod live_stats {

@@ -1432,6 +1432,18 @@ async fn controller_autotune(
 /// Silence for `dead_secs` means the agent is gone or stuck: it is marked Disconnected and the
 /// reason (naming the agent and its last stage) is returned so that the run can be stopped.
 /// Returns whether an agent was marked Disconnected, and the reason.
+/// What the controller knows of an agent, for the run's ending
+fn describe_tracker(t: &AgentTracker) -> String {
+    let state = match &t.error_message {
+        Some(e) => format!("{:?}: {e}", t.state),
+        None => format!("{:?}", t.state),
+    };
+    match t.latest_stats.as_ref().map_or(0, |s| s.ops_left_over) {
+        0 => state,
+        n => format!("{state}; {n} storage operation(s) passed their time limit and were set aside (a PUT among them may still land later)"),
+    }
+}
+
 fn check_agent_silence(
     agent_trackers: &mut HashMap<String, AgentTracker>,
     warn_secs: f64,
@@ -2039,7 +2051,7 @@ async fn main() -> Result<()> {
                 );
                 };
 
-            run_distributed_workload(
+            let code = run_distributed_workload(
                 &agent_addrs,
                 config,
                 path_template,
@@ -2054,6 +2066,12 @@ async fn main() -> Result<()> {
                 cli.no_forward_env,
             )
             .await?;
+            // The exit status is the run's decided ending's (B-006). The process ends here for every status, also 0:
+            // a blocking thread left over (a cleanup past its limit) must not keep the runtime, and so the program,
+            // from ending.
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(code);
         }
 
         Commands::Convert {
@@ -2164,19 +2182,188 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// v0.7.13: Wait for shutdown signals (SIGINT or SIGTERM)
-///
-/// Returns signal name for logging. Provides graceful shutdown on Ctrl-C or systemd/Docker stop.
-async fn wait_for_shutdown_signal() -> &'static str {
-    use tokio::signal::unix::{signal, SignalKind};
+/// The signals a run has received: how many, and the last one's name
+#[derive(Debug, Clone, Copy, Default)]
+struct Signals {
+    count: u32,
+    last: &'static str,
+    /// The last one's number
+    number: i32,
+}
 
-    let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-
-    tokio::select! {
-        _ = sigint.recv() => "SIGINT",
-        _ = sigterm.recv() => "SIGTERM",
+impl Signals {
+    /// The exit status of a run ended by the last signal: 128 + its number
+    fn exit_code(&self) -> i32 {
+        sai3_bench::constants::SIGNAL_EXIT_BASE + self.number
     }
+}
+
+type SignalWatch = tokio::sync::watch::Receiver<Signals>;
+
+/// Listen for SIGINT (Ctrl-C), SIGTERM and SIGHUP for the whole run; each one is counted. Nothing here ends the
+/// program: the run decides what a signal means in its phase (B-006).
+async fn listen_for_signals(tx: tokio::sync::watch::Sender<Signals>) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        error!("Cannot listen for signals");
+        return;
+    };
+    loop {
+        let (name, number) = tokio::select! {
+            _ = int.recv() => ("SIGINT", libc::SIGINT),
+            _ = term.recv() => ("SIGTERM", libc::SIGTERM),
+            _ = hup.recv() => ("SIGHUP", libc::SIGHUP),
+        };
+        tx.send_modify(|s| {
+            s.count += 1;
+            s.last = name;
+            s.number = number;
+        });
+    }
+}
+
+/// The next signal of the run (one received before this is called and not yet seen counts)
+async fn next_signal(mut signals: SignalWatch) -> &'static str {
+    loop {
+        if signals.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        let s = *signals.borrow_and_update();
+        if s.count > 0 {
+            return s.last;
+        }
+    }
+}
+
+/// A panic anywhere in the controller (its main future or a task) is noted here, so that the run ends as crashed.
+struct PanicWatch {
+    notify: tokio::sync::Notify,
+    message: std::sync::Mutex<Option<String>>,
+}
+
+static PANICS: std::sync::OnceLock<PanicWatch> = std::sync::OnceLock::new();
+
+fn panic_watch() -> &'static PanicWatch {
+    PANICS.get_or_init(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(w) = PANICS.get() {
+                w.message
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(|| info.to_string());
+                w.notify.notify_one();
+            }
+            previous(info);
+        }));
+        PanicWatch {
+            notify: tokio::sync::Notify::new(),
+            message: std::sync::Mutex::new(None),
+        }
+    })
+}
+
+fn panic_message() -> String {
+    panic_watch()
+        .message
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| "a panic".to_string())
+}
+
+/// The agents deployed over SSH for the run, cleaned up once at its end whatever the ending
+type Deployments = std::sync::Arc<sai3_bench::ssh_deploy::DeploymentLog>;
+
+/// Clean up the deployed agents within `DEPLOY_CLEANUP_LIMIT`. A signal during the cleanup that is at least the run's
+/// second skips the rest of it. Returns what to add to the ending's reason, if anything went short.
+async fn cleanup_deployments(deployments: &Deployments, signals: &SignalWatch) -> Option<String> {
+    let hook = controller_hook_is(sai3_bench::constants::HOOK_SLOW_CLEANUP);
+    if deployments.is_idle() && !hook {
+        return None;
+    }
+    let limit = if hook {
+        sai3_bench::constants::HOOK_CLEANUP_LIMIT
+    } else {
+        sai3_bench::constants::DEPLOY_CLEANUP_LIMIT
+    };
+    eprintln!("Stopping the deployed agent containers...");
+    let log = std::sync::Arc::clone(deployments);
+    let work = tokio::task::spawn_blocking(move || {
+        // Deploys still under way are waited for (within the limit), so that their containers are stopped too.
+        let taken = log.take_when_settled(limit);
+        if hook {
+            std::thread::sleep(sai3_bench::constants::HOOK_SLOW_CLEANUP_TIME);
+        }
+        sai3_bench::ssh_deploy::cleanup_agents(taken)
+    });
+    let mut watch = signals.clone();
+    let second = async move {
+        loop {
+            if watch.borrow_and_update().count >= 2 {
+                return;
+            }
+            if watch.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    };
+    tokio::select! {
+        done = tokio::time::timeout(limit, work) => match done {
+            Ok(Ok(Ok(()))) => {
+                println!("✓ All agent containers stopped and cleaned up");
+                None
+            }
+            Ok(Ok(Err(e))) => {
+                warn!("Agent cleanup had errors: {e:#}");
+                Some(format!("the cleanup of the deployed agents had errors: {e:#}"))
+            }
+            Ok(Err(e)) => Some(format!("the cleanup of the deployed agents failed: {e}")),
+            Err(_) => {
+                let why = format!(
+                    "the cleanup of the deployed agents did not end within {} s",
+                    limit.as_secs()
+                );
+                warn!("{why}");
+                Some(why)
+            }
+        },
+        _ = second => {
+            let why = "the cleanup of the deployed agents was skipped by a second signal".to_string();
+            warn!("{why}");
+            Some(why)
+        }
+    }
+}
+
+/// For tests of the whole program (feature `test-hooks`): the hook chosen with `CONTROLLER_HOOK_ENV` is `hook`; when it
+/// is, the controller leaves `HOOK.reached` in its working folder.
+fn controller_hook_is(hook: &str) -> bool {
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os(sai3_bench::constants::CONTROLLER_HOOK_ENV).is_some() {
+            SAID.call_once(|| {
+                warn!(
+                    "{} is set but ignored: this build has no test hooks (feature test-hooks)",
+                    sai3_bench::constants::CONTROLLER_HOOK_ENV
+                )
+            });
+        }
+    }
+    #[cfg(feature = "test-hooks")]
+    {
+        if std::env::var(sai3_bench::constants::CONTROLLER_HOOK_ENV).as_deref() == Ok(hook) {
+            let _ = std::fs::write(format!("{hook}.reached"), "");
+            return true;
+        }
+    }
+    let _ = hook;
+    false
 }
 
 /// Run pre-flight validation on all agents
@@ -2889,7 +3076,7 @@ fn engine_replay_report(
     config: &sai3_bench::config::Config,
     coord: &sai3_bench::engine_replay::multi::Coordinator,
     dir: &std::path::Path,
-) -> Result<Option<i32>> {
+) -> Result<Option<(i32, String)>> {
     use sai3_bench::engine_replay::{cli::report_settings, multi::merge, report};
     if !coord.in_use() {
         return Ok(None);
@@ -2922,14 +3109,19 @@ fn engine_replay_report(
             .error
             .as_deref()
             .is_some_and(|e| e.starts_with("cannot keep up"));
+    // The exit status of the replay's verdict, and why
     Ok(if too_slow {
-        Some(sai3_bench::constants::EXIT_CANNOT_KEEP_UP)
-    } else if report.error.is_some() {
-        Some(1)
-    } else if report.client_limited.is_some() {
-        Some(sai3_bench::constants::EXIT_CLIENT_LIMITED)
+        Some((
+            sai3_bench::constants::EXIT_CANNOT_KEEP_UP,
+            report.error.clone().unwrap_or_default(),
+        ))
+    } else if let Some(e) = &report.error {
+        Some((1, e.clone()))
     } else {
-        None
+        report
+            .client_limited
+            .as_ref()
+            .map(|why| (sai3_bench::constants::EXIT_CLIENT_LIMITED, why.clone()))
     })
 }
 
@@ -2948,7 +3140,9 @@ fn engine_replay_report_of_failure(
     }
 }
 
-/// Execute a distributed workload across multiple agents
+/// A distributed run. Whatever its ending, its results folder is finished with a report of how the run ended (B-006):
+/// `run_ending.json` and a section of STATUS.txt. The ending is decided once, here or (a lost host) in the run, and the
+/// exit status of the controller is the decided ending's: this returns it.
 #[allow(clippy::too_many_arguments)]
 async fn run_distributed_workload(
     agent_addrs: &[String],
@@ -2963,22 +3157,221 @@ async fn run_distributed_workload(
     agent_domain: &str,
     env_file: Option<&std::path::Path>,
     no_forward_env: bool,
-) -> Result<()> {
+) -> Result<i32> {
+    use futures::FutureExt;
+    use sai3_bench::constants::{
+        CONTROLLER_CRASHED_EXIT, CONTROLLER_POST_FAILED_EXIT, ENDING_WRITE_LIMIT,
+        POST_RESULTS_GRACE,
+    };
+    use sai3_bench::run_ending::{self, ending_error, Kind, Phase, RunState};
+    // Create results directory for distributed run (v0.6.4+)
+    let mut results_dir = ResultsDir::create(config_path, None, None)
+        .context("Failed to create results directory for distributed run")?;
+    let state = RunState::new(results_dir.path(), &[]);
+    let started = std::time::Instant::now();
+    let watch = panic_watch();
+    let (signals_tx, signals) = tokio::sync::watch::channel(Signals::default());
+    let listener = tokio::spawn(listen_for_signals(signals_tx));
+    let deployments: Deployments = Default::default();
+
+    /// How the run's future ended
+    enum Outcome {
+        Done(i32),
+        Failed(anyhow::Error),
+        /// A signal that ends the run before its results are written: (signal, phase)
+        Interrupted(Signals, Phase),
+        /// A signal once the results are written: the rest of the post-processing is skipped
+        PostSkipped(Signals),
+        Crashed,
+    }
+    let outcome = {
+        let run = std::panic::AssertUnwindSafe(run_distributed_workload_inner(
+            agent_addrs,
+            config_path,
+            path_template,
+            agent_ids,
+            start_delay_secs,
+            shared_prepare,
+            ssh_deployment,
+            insecure,
+            agent_ca,
+            agent_domain,
+            env_file,
+            no_forward_env,
+            &mut results_dir,
+            &state,
+            signals.clone(),
+            &deployments,
+        ))
+        .catch_unwind();
+        tokio::pin!(run);
+        let mut seen = signals.clone();
+        let mut listening = true;
+        // A signal in the post-processing before the results are written: they may still be written, until then
+        let mut post_signal: Option<(Signals, tokio::time::Instant)> = None;
+        loop {
+            tokio::select! {
+                r = &mut run => break match r {
+                    Ok(Ok(code)) => Outcome::Done(code),
+                    Ok(Err(e)) => Outcome::Failed(e),
+                    Err(_) => Outcome::Crashed,
+                },
+                changed = seen.changed(), if listening => {
+                    if changed.is_err() {
+                        listening = false;
+                        continue;
+                    }
+                    let signal = *seen.borrow_and_update();
+                    let phase = run_ending::phase(&state);
+                    match phase {
+                        // No agent runs yet: the run's work is dropped.
+                        Phase::Setup | Phase::Connect | Phase::Ping | Phase::Preflight => {
+                            break Outcome::Interrupted(signal, phase);
+                        }
+                        // The run stops its agents itself.
+                        Phase::Startup | Phase::Run => {}
+                        // After the run: once the results are written the rest is skipped; a second signal before
+                        // that ends the run at once.
+                        Phase::Post => {
+                            if run_ending::results(&state).is_some() {
+                                break Outcome::PostSkipped(signal);
+                            }
+                            if post_signal.is_some() {
+                                break Outcome::Interrupted(signal, phase);
+                            }
+                            post_signal = Some((signal, tokio::time::Instant::now() + POST_RESULTS_GRACE));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if post_signal.is_some() => {
+                    let (signal, deadline) = post_signal.expect("set");
+                    if run_ending::results(&state).is_some() {
+                        break Outcome::PostSkipped(signal);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break Outcome::Interrupted(signal, Phase::Post);
+                    }
+                }
+                _ = watch.notify.notified() => break Outcome::Crashed,
+            }
+        }
+    };
+    let phase = run_ending::phase(&state);
+    // Once the results are written, a failure of what follows (a panic, an error) does not undo them.
+    let results = run_ending::results(&state);
+    let post_failed = |why: String| {
+        error!("Post-processing failed: {why}");
+        (
+            Kind::Complete,
+            Some(format!("post-processing failed: {why}")),
+            CONTROLLER_POST_FAILED_EXIT,
+        )
+    };
+    let (kind, reason, code) = match outcome {
+        Outcome::Done(code) => (Kind::Complete, None, code),
+        Outcome::PostSkipped(signal) => {
+            let why = format!("post-processing skipped after {}", signal.last);
+            warn!("{why}");
+            let code = results.as_ref().map_or(0, |r| r.exit_code);
+            (Kind::Complete, Some(why), code)
+        }
+        Outcome::Failed(e) if results.is_some() && run_ending::decided(&state).is_none() => {
+            eprintln!("Error: {e:?}");
+            post_failed(format!("{e:#}"))
+        }
+        Outcome::Crashed if results.is_some() => post_failed(panic_message()),
+        Outcome::Failed(e) => {
+            eprintln!("Error: {e:?}");
+            let kind = run_ending::classify(phase, &e);
+            let code = match kind {
+                Kind::Interrupted => signals.borrow().exit_code(),
+                Kind::Crashed => CONTROLLER_CRASHED_EXIT,
+                _ => 1,
+            };
+            (kind, Some(format!("{e:#}")), code)
+        }
+        Outcome::Interrupted(signal, phase) => {
+            let why = format!("Interrupted by {} (in phase {phase:?})", signal.last);
+            error!("{why}");
+            let e = ending_error(Kind::Interrupted, why);
+            (
+                Kind::Interrupted,
+                Some(format!("{e:#}")),
+                signal.exit_code(),
+            )
+        }
+        Outcome::Crashed => {
+            let why = format!("The controller crashed: {}", panic_message());
+            error!("{why}");
+            // The run's work is gone with its future: agents that may run are told to stop.
+            if phase.agents_may_run() {
+                let mut none = HashMap::new();
+                abort_all_agents(agent_addrs, &mut none, insecure, agent_ca, agent_domain).await;
+            }
+            (Kind::Crashed, Some(why), CONTROLLER_CRASHED_EXIT)
+        }
+    };
+    // Deployed agents left over (an early ending, a skipped post-processing) are cleaned up before the ending is
+    // written, within their limit.
+    if let Some(more) = cleanup_deployments(&deployments, &signals).await {
+        run_ending::add_note(&state, more);
+    }
+    listener.abort();
+    // The metadata is finished on every ending (once), within the limit of the report.
+    let dir = results_dir.path().to_path_buf();
+    if !results_dir.is_finalized() {
+        let elapsed = started.elapsed().as_secs_f64();
+        let mut rd = results_dir;
+        let finalized = tokio::time::timeout(
+            ENDING_WRITE_LIMIT,
+            tokio::task::spawn_blocking(move || rd.finalize(elapsed)),
+        )
+        .await;
+        match finalized {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => warn!("Failed to finalize the results directory: {e:#}"),
+            _ => warn!(
+                "The results directory was not finalized within {} s",
+                ENDING_WRITE_LIMIT.as_secs()
+            ),
+        }
+    }
+    let ended = run_ending::end(&state, kind, reason, code);
+    println!("Results saved to: {}", dir.display());
+    Ok(ended.exit_code)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_distributed_workload_inner(
+    agent_addrs: &[String],
+    config_path: &PathBuf,
+    path_template: &str,
+    agent_ids: Option<&str>,
+    start_delay_secs: u64,
+    shared_prepare: Option<bool>,
+    ssh_deployment: Option<sai3_bench::config::DistributedConfig>,
+    insecure: bool,
+    agent_ca: Option<&PathBuf>,
+    agent_domain: &str,
+    env_file: Option<&std::path::Path>,
+    no_forward_env: bool,
+    results_dir: &mut ResultsDir,
+    run_state: &sai3_bench::run_ending::SharedRunState,
+    signals: SignalWatch,
+    deployments: &Deployments,
+) -> Result<i32> {
+    use sai3_bench::run_ending::{ending_error, set_agent, set_phase, Kind, Phase};
     info!("Starting distributed workload execution");
     debug!("Config file: {}", config_path.display());
     debug!("Path template: {}", path_template);
     debug!("Start delay: {}s", start_delay_secs);
-
-    // Create results directory for distributed run (v0.6.4+)
-    let mut results_dir = ResultsDir::create(config_path, None, None)
-        .context("Failed to create results directory for distributed run")?;
 
     // Mark as distributed and create agents subdirectory
     let agents_dir = results_dir.create_agents_dir()?;
     info!("Created agents directory: {}", agents_dir.display());
 
     // SSH Deployment: Start agent containers if enabled (v0.6.11+)
-    let mut deployments: Vec<sai3_bench::ssh_deploy::AgentDeployment> = Vec::new();
+
     if let Some(ref dist_config) = ssh_deployment {
         if let (Some(ref ssh_config), Some(ref deployment_config)) =
             (&dist_config.ssh, &dist_config.deployment)
@@ -2995,18 +3388,21 @@ async fn run_distributed_workload(
 
                 // Deploy agents
                 use sai3_bench::ssh_deploy;
-                match ssh_deploy::deploy_agents(&dist_config.agents, deployment_config, ssh_config)
-                    .await
+                // Each container is recorded as it starts, for the cleanup at the end of the run whatever ends it
+                match ssh_deploy::deploy_agents(
+                    &dist_config.agents,
+                    deployment_config,
+                    ssh_config,
+                    deployments,
+                )
+                .await
                 {
                     Ok(deployed) => {
-                        info!("Successfully deployed {} agents", deployed.len());
+                        info!("Successfully deployed {} agents", deployed);
 
-                        let success_msg =
-                            format!("✓ All {} agents deployed and ready", deployed.len());
+                        let success_msg = format!("✓ All {} agents deployed and ready", deployed);
                         println!("{}", success_msg);
                         results_dir.write_console(&success_msg)?;
-
-                        deployments = deployed;
                     }
                     Err(e) => {
                         error!("Agent deployment failed: {}", e);
@@ -3152,6 +3548,11 @@ async fn run_distributed_workload(
     // Register agents in metadata
     for (idx, agent_id) in ids.iter().enumerate() {
         results_dir.add_agent(format!("{} ({})", agent_id, agent_addrs[idx]));
+        set_agent(
+            run_state,
+            agent_id,
+            format!("not reached yet ({})", agent_addrs[idx]),
+        );
     }
 
     // Calculate coordinated start time (N seconds in the future)
@@ -3233,6 +3634,7 @@ async fn run_distributed_workload(
     );
     let mut agent_clients_vec: Vec<(String, AgentClient<Channel>)> = Vec::new();
 
+    set_phase(run_state, Phase::Connect);
     for (idx, agent_addr) in agent_addrs.iter().enumerate() {
         let agent_id = ids[idx].clone();
         debug!("Connecting to agent {} at {}", agent_id, agent_addr);
@@ -3250,11 +3652,17 @@ async fn run_distributed_workload(
             Ok(client) => {
                 agent_clients_vec.push((agent_id.clone(), client));
                 debug!("Connected to agent {} successfully", agent_id);
+                set_agent(run_state, &agent_id, format!("connected ({agent_addr})"));
             }
             Err(e) => {
                 error!(
                     "Failed to connect to agent {} at {}: {}",
                     agent_id, agent_addr, e
+                );
+                set_agent(
+                    run_state,
+                    &agent_id,
+                    format!("unreachable at {agent_addr}: {e:#}"),
                 );
                 bail!("Failed to connect to agent {}: {}", agent_id, e);
             }
@@ -3268,6 +3676,7 @@ async fn run_distributed_workload(
         .map(|(id, client)| (id.clone(), client.clone()))
         .collect();
 
+    set_phase(run_state, Phase::Ping);
     // v0.8.92: Ping every agent and compare versions with the controller.
     // A mismatch is a very common source of mysterious failures and is printed
     // prominently so the operator knows before wasting time on a full run.
@@ -3293,6 +3702,20 @@ async fn run_distributed_workload(
             match ping {
                 Ok(resp) => {
                     let reply = resp.into_inner();
+                    set_agent(
+                        run_state,
+                        agent_id,
+                        format!(
+                            "version {}, build {} ({})",
+                            reply.version,
+                            if reply.build.is_empty() {
+                                "not reported"
+                            } else {
+                                reply.build.as_str()
+                            },
+                            reply.build_label
+                        ),
+                    );
                     builds.push((
                         agent_id.clone(),
                         reply.build.clone(),
@@ -3311,6 +3734,7 @@ async fn run_distributed_workload(
                 }
                 Err(e) => {
                     println!("  ❌ {} — ping failed: {}", agent_id, e);
+                    set_agent(run_state, agent_id, format!("ping failed: {e}"));
                     bail!(
                         "Cannot reach agent {} — is sai3bench-agent running? (ping failed: {})",
                         agent_id,
@@ -3327,7 +3751,7 @@ async fn run_distributed_workload(
             &builds,
         ) {
             println!("  ❌ {why}");
-            bail!("{why}");
+            return Err(ending_error(Kind::BuildRefused, why));
         }
         if mismatch {
             println!();
@@ -3377,6 +3801,7 @@ async fn run_distributed_workload(
     }
 
     // Run pre-flight validation on all connected agents
+    set_phase(run_state, Phase::Preflight);
     run_preflight_validation(
         &mut agent_clients,
         &config_yaml,
@@ -3463,6 +3888,10 @@ async fn run_distributed_workload(
     }
 
     // Spawn tasks to consume agent streams
+    // From here on agents may run work of this run: a signal stops them (B-006).
+    set_phase(run_state, Phase::Startup);
+    // Agents whose stream failed (a lost connection, not an error the agent reported): in the run, a lost host
+    let lost_streams: std::sync::Arc<std::sync::Mutex<HashSet<String>>> = Default::default();
     let mut stream_handles = Vec::new();
     for (idx, agent_addr) in agent_addrs.iter().enumerate() {
         let agent_id = ids[idx].clone();
@@ -3545,6 +3974,7 @@ async fn run_distributed_workload(
 
         let tx_failure = tx.clone();
         let agent_id_failure = agent_id.clone();
+        let lost = std::sync::Arc::clone(&lost_streams);
         let handle = tokio::spawn(async move {
             // Whatever stops this agent's task early is reported to the main loop WITH the
             // reason and the agent's name, so the run ends at once with a clear message.
@@ -3804,6 +4234,7 @@ async fn run_distributed_workload(
             // v0.7.12: Handle stream errors by sending error status message
             if let Err(e) = stream_result {
                 error!("Agent {} stream error: {}", agent_id, e);
+                lost.lock().unwrap_or_else(|e| e.into_inner()).insert(agent_id.clone());
                 // Send error message to controller so it knows agent failed
                 let error_stats = pb::iobench::LiveStats {
                     agent_id: agent_id.clone(),
@@ -3856,6 +4287,7 @@ async fn run_distributed_workload(
                     barrier_sequence: 0,
                     stage_summary: None,
                     engine_replay: Vec::new(),
+                    ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                 };
                 let _ = tx.send(error_stats); // BUG FIX v0.8.3: unbounded_channel uses send() not send().await
             }
@@ -3875,6 +4307,9 @@ async fn run_distributed_workload(
           .await;
             if let Err(ref e) = outcome {
                 error!("Agent {}: {:#}", agent_id_failure, e);
+                lost.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(agent_id_failure.clone());
                 let _ = tx_failure.send(agent_failure_stats(&agent_id_failure, format!("{:#}", e)));
             }
             outcome
@@ -3907,8 +4342,8 @@ async fn run_distributed_workload(
         });
     }
 
-    // v0.7.13: Setup signal handlers (SIGINT, SIGTERM)
-    let shutdown_signal = wait_for_shutdown_signal();
+    // Signals (SIGINT, SIGTERM, SIGHUP), counted for the whole run (one received already counts)
+    let shutdown_signal = next_signal(signals.clone());
     tokio::pin!(shutdown_signal);
 
     eprintln!("⏳ Waiting for agents to validate configuration...");
@@ -3933,6 +4368,9 @@ async fn run_distributed_workload(
 
     // v0.7.13: Wait for READY/ERROR status from all agents with state tracking
     'startup: loop {
+        for (id, t) in &agent_trackers {
+            set_agent(run_state, id, describe_tracker(t));
+        }
         tokio::select! {
             Some(stats) = rx_stats.recv() => {
                 // A host that is ready early may begin its engine replay at once: its message waits for the main loop.
@@ -4076,8 +4514,14 @@ async fn run_distributed_workload(
 
                 // v0.7.13: Abort all agents to prevent orphaned workload execution
                 abort_all_agents(agent_addrs, &mut agent_trackers, insecure, agent_ca, agent_domain).await;
-
-                anyhow::bail!("Interrupted by {}", sig);
+                let skipped = cleanup_deployments(deployments, &signals).await;
+                return Err(ending_error(
+                    Kind::Interrupted,
+                    format!(
+                        "Interrupted by {sig} (in phase Startup){}",
+                        skipped.map(|s| format!("; {s}")).unwrap_or_default()
+                    ),
+                ));
             }
         }
     }
@@ -4274,7 +4718,7 @@ async fn run_distributed_workload(
 
     // v0.8.16: Per-agent perf log writers and trackers
     // Lazily initialized when first stats arrive from each agent
-    let agents_dir = results_dir.path().join("agents");
+    let agents_dir = results_dir.path().join(sai3_bench::constants::AGENTS_DIR);
     let mut agent_perf_writers: std::collections::HashMap<String, PerfLogWriter> =
         std::collections::HashMap::new();
     let mut agent_perf_trackers: std::collections::HashMap<String, PerfLogDeltaTracker> =
@@ -4329,7 +4773,15 @@ async fn run_distributed_workload(
     perf_log_tracker.reset_for_stage();
 
     // Set when the run cannot go on (an agent is gone for good): handled after the loop.
-    let mut fatal_agent_failure: Option<String> = None;
+    // What ends the run, and how (the kind is set here, never read from the text)
+    let mut fatal_agent_failure: Option<(Kind, String)> = None;
+    // B-005: an agent whose storage operations make no progress fails the run, not only an agent that falls silent.
+    let mut progress_watch =
+        sai3_bench::liveness::ProgressWatch::new(std::time::Duration::from_secs(
+            config
+                .op_limit_secs()
+                .unwrap_or(sai3_bench::constants::DEFAULT_OP_TIMEOUT_SECS),
+        ));
     // An engine replay stage: the controller joins the hosts (see sai3_bench::engine_replay::multi)
     let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::with_build(
         expected_agents,
@@ -4339,12 +4791,24 @@ async fn run_distributed_workload(
     let mut pending_stats = startup_backlog;
 
     // Process live stats stream
+    set_phase(run_state, Phase::Run);
+    // For tests: a panic in a task of the run, or in the run itself, once it has begun
+    if controller_hook_is(sai3_bench::constants::HOOK_PANIC_IN_TASK) {
+        tokio::spawn(async { panic!("test hook: a panic in a task of the run") });
+    }
+    if controller_hook_is(sai3_bench::constants::HOOK_PANIC_IN_RUN) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        panic!("test hook: a panic in the run");
+    }
     loop {
+        for (id, t) in &agent_trackers {
+            set_agent(run_state, id, describe_tracker(t));
+        }
         // v0.7.13: Check for stalled agents (timeout detection) using agent_trackers
         let (any_disconnected, silent_agent) =
             check_agent_silence(&mut agent_trackers, timeout_warn_secs, timeout_dead_secs);
-        if silent_agent.is_some() {
-            fatal_agent_failure = silent_agent;
+        if let Some(why) = silent_agent {
+            fatal_agent_failure = Some((Kind::HostLost, why));
         }
 
         // Update progress bar if we detected any disconnections
@@ -4416,12 +4880,22 @@ async fn run_distributed_workload(
                                     }
                                 }
                                 Err(e) => {
-                                    fatal_agent_failure = Some(format!("engine replay with agent {}: {e:#}", stats.agent_id));
+                                    fatal_agent_failure = Some((Kind::AgentFailed, format!("engine replay with agent {}: {e:#}", stats.agent_id)));
                                 }
                             }
                             continue;
                         }
                         tracker.latest_stats = Some(stats.clone());
+                        if let Some(why) = progress_watch.heartbeat(
+                            &stats.agent_id,
+                            stats.ops_in_flight,
+                            stats.ops_completed,
+                            std::time::Instant::now(),
+                        ) {
+                            error!("❌ {}", why);
+                            tracker.error_message = Some(why.clone());
+                            fatal_agent_failure.get_or_insert((Kind::HostLost, why));
+                        }
 
                         // v0.8.9: Compute current_stage early for state transitions
                         let current_stage = WorkloadStage::try_from(stats.current_stage)
@@ -4780,10 +5254,10 @@ async fn run_distributed_workload(
 
                             // Write test status showing the failure
                             let status_summary = check_test_status(&agent_trackers, &agent_summaries);
-                            if let Err(e) = write_test_status(&results_dir, &status_summary) {
+                            if let Err(e) = write_test_status(results_dir, &status_summary) {
                                 error!("Failed to write STATUS.txt: {}", e);
                             }
-                            if let Err(e) = print_test_status(&status_summary, &mut results_dir) {
+                            if let Err(e) = print_test_status(&status_summary, results_dir) {
                                 error!("Failed to print test status: {}", e);
                             }
 
@@ -4798,18 +5272,38 @@ async fn run_distributed_workload(
                                 &format!("{} failed: {}", stats.agent_id, error_msg),
                             );
 
+                            // The ending is written before the agents are stopped; a lost stream is a lost host, an error the
+                            // agent reported is its failure.
+                            let kind = if lost_streams.lock().unwrap_or_else(|e| e.into_inner()).contains(&stats.agent_id) {
+                                Kind::HostLost
+                            } else {
+                                Kind::AgentFailed
+                            };
+                            let why = format!("Agent {} workload execution failed: {}", stats.agent_id, error_msg);
+                            for (id, t) in &agent_trackers {
+                                set_agent(run_state, id, describe_tracker(t));
+                            }
+                            sai3_bench::run_ending::end(run_state, kind, Some(why.clone()), 1);
                             // Abort all agents and exit
                             abort_all_agents(agent_addrs, &mut agent_trackers, insecure, agent_ca, agent_domain).await;
-                            anyhow::bail!("Agent {} workload execution failed: {}", stats.agent_id, error_msg);
+                            return Err(ending_error(kind, why));
                         }
 
                         // v0.8.13: Handle ABORTED status (status=5)
                         // Agent sends this when it receives and processes an abort command
                         if stats.status == 5 {
-                            info!("Agent {} acknowledged abort", stats.agent_id);
-                            let _ = tracker.transition_to(ControllerAgentState::Completed, "abort acknowledged");
-                            aggregator.mark_completed(&stats.agent_id);
-                            // Abort acknowledgment handled - skip regular completion check
+                            // The controller sent no abort while the run goes on (every abort of its own ends the
+                            // run first): the agent stopped on its own, which is not a completion.
+                            // The run cannot complete without it (and an aborting agent is not watched for silence):
+                            // it ends here, as that agent's failure.
+                            let why = format!(
+                                "agent {} stopped on its own (it acknowledged an abort the controller did not send)",
+                                stats.agent_id
+                            );
+                            warn!("{why}");
+                            let _ = tracker.transition_to(ControllerAgentState::Aborting, "stopped on its own");
+                            tracker.error_message = Some(why.clone());
+                            fatal_agent_failure.get_or_insert((Kind::AgentFailed, why));
                             continue;
                         }
 
@@ -4941,10 +5435,10 @@ async fn run_distributed_workload(
                             .map(|t| format!("{} ({:?})", t.agent_id, t.state))
                             .collect();
                         if !unfinished.is_empty() {
-                            fatal_agent_failure = Some(format!(
+                            fatal_agent_failure = Some((Kind::HostLost, format!(
                                 "All agent streams ended but these agents never reported completion: {}",
                                 unfinished.join(", ")
-                            ));
+                            )));
                         } else {
                             warn!("Stats channel closed unexpectedly - all agent streams ended");
                         }
@@ -5098,33 +5592,40 @@ async fn run_distributed_workload(
                 // v0.7.13: Abort all agents to stop running workload and reset state
                 abort_all_agents(agent_addrs, &mut agent_trackers, insecure, agent_ca, agent_domain).await;
 
-                // Cleanup deployments if any
-                if !deployments.is_empty() {
-                    warn!("Cleaning up agents...");
-                    let _ = sai3_bench::ssh_deploy::cleanup_agents(deployments);
-                }
-
-                anyhow::bail!("Interrupted by {}", sig);
+                // Cleanup deployments if any (a second signal skips the rest of it)
+                let skipped = cleanup_deployments(deployments, &signals).await;
+                return Err(ending_error(
+                    Kind::Interrupted,
+                    format!(
+                        "Interrupted by {sig} (in phase Run){}",
+                        skipped.map(|s| format!("; {s}")).unwrap_or_default()
+                    ),
+                ));
             }
         }
     }
 
     // An agent is gone for good (silent for too long, or every stream ended without it
     // finishing): keep what was measured, stop the other agents and exit with the reason.
-    if let Some(reason) = fatal_agent_failure {
+    if let Some((kind, reason)) = fatal_agent_failure {
         progress_bar.finish_with_message(format!("❌ {}", reason));
         engine_replay_report_of_failure(&config, &mut engine_coord, results_dir.path(), &reason);
         if let Err(e) = results_dir.finalize(run_wall_start.elapsed().as_secs_f64()) {
             error!("Failed to finalize results directory: {}", e);
         }
         let status_summary = check_test_status(&agent_trackers, &agent_summaries);
-        if let Err(e) = write_test_status(&results_dir, &status_summary) {
+        if let Err(e) = write_test_status(results_dir, &status_summary) {
             error!("Failed to write STATUS.txt: {}", e);
         }
-        if let Err(e) = print_test_status(&status_summary, &mut results_dir) {
+        if let Err(e) = print_test_status(&status_summary, results_dir) {
             error!("Failed to print test status: {}", e);
         }
         eprintln!("Partial results saved to: {}", results_dir.path().display());
+        // The ending is written before the other agents are stopped, so that it is there whatever the stop does.
+        for (id, t) in &agent_trackers {
+            set_agent(run_state, id, describe_tracker(t));
+        }
+        sai3_bench::run_ending::end(run_state, kind, Some(reason.clone()), 1);
         abort_all_agents(
             agent_addrs,
             &mut agent_trackers,
@@ -5133,9 +5634,13 @@ async fn run_distributed_workload(
             agent_domain,
         )
         .await;
-        anyhow::bail!("{}", reason);
+        return Err(ending_error(kind, reason));
     }
 
+    set_phase(run_state, Phase::Post);
+    for (id, t) in &agent_trackers {
+        set_agent(run_state, id, describe_tracker(t));
+    }
     // v0.8.29: Send GOODBYE to all agents before disconnecting
     // This allows agents to close the gRPC stream gracefully without h2 protocol errors
     info!("Sending GOODBYE to all agents for graceful disconnect");
@@ -5330,7 +5835,7 @@ async fn run_distributed_workload(
         }
 
         // Create consolidated TSV with bucket-level histogram aggregation
-        if let Err(e) = create_consolidated_tsv(&agents_dir, &results_dir, &agent_summaries) {
+        if let Err(e) = create_consolidated_tsv(&agents_dir, results_dir, &agent_summaries) {
             error!("Failed to create consolidated TSV: {}", e);
         } else {
             info!("✓ Consolidated results.tsv created with accurate histogram aggregation");
@@ -5364,7 +5869,7 @@ async fn run_distributed_workload(
         }
 
         // Print detailed per-agent summary
-        if let Err(e) = print_distributed_results(&agent_summaries, &mut results_dir) {
+        if let Err(e) = print_distributed_results(&agent_summaries, results_dir) {
             error!("Failed to print distributed results: {}", e);
         }
     } else if using_yaml_stages {
@@ -5506,8 +6011,54 @@ async fn run_distributed_workload(
 
     // v0.8.1: Check agent states and write test status summary
     let status_summary = check_test_status(&agent_trackers, &agent_summaries);
-    write_test_status(&results_dir, &status_summary)?;
-    print_test_status(&status_summary, &mut results_dir)?;
+    write_test_status(results_dir, &status_summary)?;
+    // The engine replay's report is the last of the results; its verdict is part of the exit status.
+    let verdict = engine_replay_report(&config, &engine_coord, results_dir.path())?;
+    // A run whose own status is not success (an agent failed, was lost, or stopped on its own) is a failed run, even
+    // when every agent's stream ended.
+    if !status_summary.success {
+        let who: Vec<String> = status_summary
+            .agent_details
+            .iter()
+            .filter(|(_, state, _)| *state != ControllerAgentState::Completed)
+            .map(|(id, state, why)| format!("{id} {state:?} ({why})"))
+            .collect();
+        return Err(ending_error(
+            Kind::AgentFailed,
+            format!("not every agent completed: {}", who.join(", ")),
+        ));
+    }
+    let exit_code = verdict.as_ref().map_or(0, |(code, _)| *code);
+    sai3_bench::run_ending::record_results(
+        run_state,
+        sai3_bench::run_ending::RunResults {
+            // A replay that failed (its report has an error) is no success; one that could not keep up, or was
+            // limited by its client, is complete but not valid.
+            success: exit_code != 1,
+            not_valid: verdict
+                .filter(|(code, _)| {
+                    [
+                        sai3_bench::constants::EXIT_CANNOT_KEEP_UP,
+                        sai3_bench::constants::EXIT_CLIENT_LIMITED,
+                    ]
+                    .contains(code)
+                })
+                .map(|(_, why)| why),
+            exit_code,
+        },
+    );
+    // For tests: a pause, or a panic, once the results are written
+    if controller_hook_is(sai3_bench::constants::HOOK_PAUSE_IN_POST) {
+        tokio::time::sleep(sai3_bench::constants::HOOK_PAUSE).await;
+    }
+    if controller_hook_is(sai3_bench::constants::HOOK_PANIC_IN_POST_TASK) {
+        tokio::spawn(async { panic!("test hook: a panic in a task after the results") });
+        tokio::time::sleep(sai3_bench::constants::HOOK_PAUSE).await;
+    }
+    if controller_hook_is(sai3_bench::constants::HOOK_PANIC_IN_POST) {
+        panic!("test hook: a panic after the results");
+    }
+    print_test_status(&status_summary, results_dir)?;
 
     // Generate Excel summary using sai3-analyze
     let analyze_msg = "\nGenerating Excel summary...";
@@ -5528,38 +6079,15 @@ async fn run_distributed_workload(
         }
     }
 
-    let engine_exit = engine_replay_report(&config, &engine_coord, results_dir.path())?;
-
-    let msg = format!("\nResults saved to: {}", results_dir.path().display());
-    println!("{}", msg);
-
-    // Cleanup SSH-deployed agents (v0.6.11+)
-    if !deployments.is_empty() {
-        info!("Cleaning up {} deployed agents", deployments.len());
-
-        let cleanup_msg = format!("Stopping {} agent containers...", deployments.len());
-        println!("{}", cleanup_msg);
-
-        use sai3_bench::ssh_deploy;
-        match ssh_deploy::cleanup_agents(deployments) {
-            Ok(_) => {
-                let success_msg = "✓ All agent containers stopped and cleaned up";
-                println!("{}", success_msg);
-                info!("{}", success_msg);
-            }
-            Err(e) => {
-                let err_msg = format!("⚠ Warning: Agent cleanup had errors: {}", e);
-                eprintln!("{}", err_msg);
-                warn!("{}", err_msg);
-                // Don't fail the whole operation if cleanup has issues
-            }
-        }
+    // Cleanup SSH-deployed agents (v0.6.11+), within its limit; a second signal skips the rest of it. What went short
+    // is noted in the ending.
+    if let Some(short) = cleanup_deployments(deployments, &signals).await {
+        warn!("{short}");
+        sai3_bench::run_ending::add_note(run_state, short);
     }
 
-    if let Some(code) = engine_exit {
-        std::process::exit(code);
-    }
-    Ok(())
+    // The run is over and its results are written; after an engine replay the exit status says what it measured.
+    Ok(exit_code)
 }
 
 /// v0.8.1: Test status summary for results directory
@@ -5648,15 +6176,18 @@ fn check_test_status(
 fn write_test_status(results_dir: &ResultsDir, status: &TestStatus) -> anyhow::Result<()> {
     use std::fs;
 
-    let status_path = results_dir.path().join("STATUS.txt");
+    use sai3_bench::constants::{STATUS_FAILURE, STATUS_FILE, STATUS_LINE_PREFIX, STATUS_SUCCESS};
+    let status_path = results_dir.path().join(STATUS_FILE);
     let mut content = String::new();
 
-    // Header
-    if status.success {
-        content.push_str("TEST STATUS: SUCCESS\n");
+    // Header (the run's ending rewrites this line with the final outcome)
+    content.push_str(STATUS_LINE_PREFIX);
+    content.push_str(if status.success {
+        STATUS_SUCCESS
     } else {
-        content.push_str("TEST STATUS: FAILURE\n");
-    }
+        STATUS_FAILURE
+    });
+    content.push('\n');
     content.push_str(&format!(
         "Timestamp: {}\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -5994,7 +6525,7 @@ fn write_agent_results(
 
     // Write metadata.json
     if !summary.metadata_json.is_empty() {
-        let metadata_path = agent_dir.join("metadata.json");
+        let metadata_path = agent_dir.join(sai3_bench::constants::METADATA_FILE);
         fs::write(&metadata_path, &summary.metadata_json).with_context(|| {
             format!(
                 "Failed to write agent metadata: {}",

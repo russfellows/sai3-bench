@@ -260,6 +260,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: std::collections::HashMap::new(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         }
     }
 

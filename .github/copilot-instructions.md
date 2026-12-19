@@ -244,7 +244,7 @@ distributed:
 ```bash
 # CORRECT:
 cargo build --release
-cargo test
+cargo test --features test-hooks   # the full suite: without the feature, the hook tests are skipped
 
 # WRONG:
 cargo build --release 2>&1 | head -100
