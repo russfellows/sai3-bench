@@ -7,6 +7,16 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.6] - 2026-12-18
+
+### Dependencies
+
+- **s3dlio v0.10.4** (was v0.10.2). `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request: `path` is the default,
+  `virtual` and `auto` are accepted, and any other value is an error at the first S3 operation. So
+  `AWS_S3_ADDRESSING_STYLE=virtual` now works for S3 targets. The controller already forwards every `AWS_*` variable to
+  the agents, so setting it on the controller also covers distributed runs. `Cargo.lock` also drops two `itertools`
+  versions and moves `socket2` and `windows-sys`, all transitive.
+
 ## [0.9.4] - 2026-12-18
 
 ### Added
@@ -40,6 +50,20 @@ All notable changes to sai3-bench are documented in this file.
   with a space check, a refusal of folders that are not empty and a guarded `--clear`. Engine replay
   checks (with metadata only) that those objects exist, with their sizes, before it starts.
 
+### Changed
+
+- Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
+  thread per waiting operation. With more than 512 waiting operations the old code could not even
+  start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
+- `sai3-bench sort` and the multi-process op-log merge keep `thread`, `client_id`, `n_objects`,
+  `first_byte` and `end` of TSV input (they wrote 0 and empty values); only `idx` is renumbered.
+
+### Fixed
+
+- The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
+  earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
+  an error.
+
 ## [0.9.2] - 2026-12-18
 
 ### Behaviour changes: read these before upgrading
@@ -71,11 +95,6 @@ All notable changes to sai3-bench are documented in this file.
 
 - **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
   versions. The AWS SDK and smithy crates stay at the versions in s3dlio v0.10.2's own `Cargo.lock`.
-- Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
-  thread per waiting operation. With more than 512 waiting operations the old code could not even
-  start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
-- `sai3-bench sort` and the multi-process op-log merge keep `thread`, `client_id`, `n_objects`,
-  `first_byte` and `end` of TSV input (they wrote 0 and empty values); only `idx` is renumbered.
 
 ### Fixed
 
@@ -148,9 +167,6 @@ All notable changes to sai3-bench are documented in this file.
   measured its lag, so a large write looked slow by that time. The data is now generated up to a second before the write is
   scheduled, in up to 1 GiB of memory. A write that does not fit generates its data when it is its turn, and that time
   shows as lag.
-- The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
-  earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
-  an error.
 
 ### Distributed runs
 

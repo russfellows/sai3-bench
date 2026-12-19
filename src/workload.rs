@@ -379,8 +379,8 @@ pub fn create_store_from_config(
             )?;
             // Coerce Arc<MultiEndpointStore> to Box<dyn ObjectStore>
             return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
-            multi_store,
-        ))));
+                multi_store,
+            ))));
         }
     }
 
@@ -415,9 +415,9 @@ pub fn create_store_from_config(
                 "Using S3_ENDPOINT_URIS env var fallback: {} endpoint(s)",
                 store.endpoint_count()
             );
-            return Ok(crate::job_gate::gated(Box::new(
-                ArcMultiEndpointWrapper(Arc::new(store)),
-            )));
+            return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
+                Arc::new(store),
+            ))));
         }
     }
 
@@ -1875,7 +1875,7 @@ pub fn collect_endpoint_stats(
 
     let mut all_stats = Vec::new();
 
-    for (_cache_key, multi_store) in cache.iter() {
+    for multi_store in cache.values() {
         // Get per-endpoint stats from s3dlio MultiEndpointStore
         let endpoint_stats = multi_store.get_all_stats();
 
@@ -1963,9 +1963,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
 
         // v0.8.24: Create multi-endpoint store for pattern resolution if configured
         // This is needed to list objects distributed across multiple endpoints
-        let multi_store_for_resolution: Option<Box<dyn ObjectStore>> = if let Some(
-            ref me_cfg,
-        ) =
+        let multi_store_for_resolution: Option<Box<dyn ObjectStore>> = if let Some(ref me_cfg) =
             cfg.multi_endpoint
         {
             let strategy = match me_cfg.strategy.as_str() {

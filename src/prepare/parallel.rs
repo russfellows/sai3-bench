@@ -408,7 +408,12 @@ pub(crate) async fn prepare_parallel(
                     } else {
                         // Flat mode: traditional or sharded naming
                         let key = if config.key_prefix_shards > 0 {
-                            format!("{:02x}/{}-{:08}.dat", i % config.key_prefix_shards as u64, prefix, i)
+                            format!(
+                                "{:02x}/{}-{:08}.dat",
+                                i % config.key_prefix_shards as u64,
+                                prefix,
+                                i
+                            )
                         } else {
                             format!("{}-{:08}.dat", prefix, i)
                         };
@@ -609,7 +614,12 @@ pub(crate) async fn prepare_parallel(
                 }
             } else {
                 let key = if plan.prefix_shards > 0 {
-                    format!("{:02x}/{}-{:08}.dat", idx % plan.prefix_shards as u64, plan.prefix, idx)
+                    format!(
+                        "{:02x}/{}-{:08}.dat",
+                        idx % plan.prefix_shards as u64,
+                        plan.prefix,
+                        idx
+                    )
                 } else {
                     format!("{}-{:08}.dat", plan.prefix, idx)
                 };
@@ -668,7 +678,7 @@ pub(crate) async fn prepare_parallel(
                         let put_start = Instant::now();
 
                         let put_result = retry_with_backoff(
-                            &format!("PUT {}", &task.uri),
+                            &format!("PUT {}", task.uri),
                             &retry_config,
                             || {
                                 let store_ref = store.clone();
@@ -832,7 +842,7 @@ pub(crate) async fn prepare_parallel(
                 let put_start = Instant::now();
 
                 let put_result = retry_with_backoff(
-                    &format!("PUT {}", &task.uri),
+                    &format!("PUT {}", task.uri),
                     &retry_config,
                     || {
                         let store_ref = store.clone();

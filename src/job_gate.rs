@@ -384,8 +384,10 @@ fn group_is_alive(group: i32) -> bool {
 }
 
 /// An operation under way. If it is dropped before the end, the rest of it goes on in a task of its own.
+type OperationWork<T> = (Pin<Box<dyn Future<Output = T> + Send>>, Counted);
+
 struct Operation<T: Send + 'static> {
-    work: Option<(Pin<Box<dyn Future<Output = T> + Send>>, Counted)>,
+    work: Option<OperationWork<T>>,
 }
 
 impl<T: Send + 'static> Future for Operation<T> {
@@ -690,7 +692,6 @@ impl ObjectStore for GatedStore {
         }
         Ok(count)
     }
-
 
     async fn mkdir(&self, uri: &str) -> Result<()> {
         gated_call!(self, [s, uri = uri.to_string()] s.mkdir(&uri))
