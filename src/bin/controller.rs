@@ -2906,7 +2906,7 @@ fn engine_replay_report(
     }) else {
         return Ok(None);
     };
-    let settings = report_settings(&stage.args)?;
+    let settings = report_settings(&stage.args, &stage.op_log)?;
     let report = merge(
         coord.results.values().cloned().collect(),
         &coord.problems(),
@@ -3274,6 +3274,8 @@ async fn run_distributed_workload(
     {
         let controller_version = env!("CARGO_PKG_VERSION");
         let mut mismatch = false;
+        // B-002: every agent must run the controller's exact build, checked before any job starts on any agent
+        let mut builds: Vec<(String, String, String)> = Vec::new();
         println!("\n🔌 Agent Version Check");
         println!("━━━━━━━━━━━━━━━━━━━━━━");
         for (agent_id, client) in agent_clients.iter_mut() {
@@ -3290,7 +3292,13 @@ async fn run_distributed_workload(
             });
             match ping {
                 Ok(resp) => {
-                    let agent_ver = resp.into_inner().version;
+                    let reply = resp.into_inner();
+                    builds.push((
+                        agent_id.clone(),
+                        reply.build.clone(),
+                        reply.build_label.clone(),
+                    ));
+                    let agent_ver = reply.version;
                     if agent_ver == controller_version {
                         println!("  ✅ {} — v{}", agent_id, agent_ver);
                     } else {
@@ -3310,6 +3318,16 @@ async fn run_distributed_workload(
                     );
                 }
             }
+        }
+        if let Some(why) = sai3_bench::source_id::check_builds(
+            (
+                sai3_bench::constants::BUILD_ID,
+                sai3_bench::constants::BUILD_LABEL,
+            ),
+            &builds,
+        ) {
+            println!("  ❌ {why}");
+            bail!("{why}");
         }
         if mismatch {
             println!();
@@ -4313,7 +4331,10 @@ async fn run_distributed_workload(
     // Set when the run cannot go on (an agent is gone for good): handled after the loop.
     let mut fatal_agent_failure: Option<String> = None;
     // An engine replay stage: the controller joins the hosts (see sai3_bench::engine_replay::multi)
-    let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::new(expected_agents);
+    let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::with_build(
+        expected_agents,
+        sai3_bench::constants::BUILD_ID,
+    );
     // Messages the startup wait set aside are handled before anything new.
     let mut pending_stats = startup_backlog;
 
@@ -4367,7 +4388,15 @@ async fn run_distributed_workload(
                                 .unwrap_or_default()
                                 .as_nanos() as i64;
                             let answers = decode::<ToController>(&stats.engine_replay)
-                                .and_then(|m| engine_coord.on(&stats.agent_id, m, now_ns));
+                                .and_then(|m| {
+                                    // How far a host's engines have come: shown as it comes
+                                    if let ToController::Progress(p) = &m {
+                                        for line in sai3_bench::engine_replay::progress::lines(p) {
+                                            println!("{}: {line}", stats.agent_id);
+                                        }
+                                    }
+                                    engine_coord.on(&stats.agent_id, m, now_ns)
+                                });
                             match answers {
                                 Ok(answers) => {
                                     for (to, message) in answers {

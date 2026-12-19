@@ -16,7 +16,7 @@
 //! at the final barrier hand-off); that is independent of the op-log and not exercised.
 
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -27,9 +27,13 @@ const HEADER: &str =
 const PREPARED: usize = 6;
 const AGENT_ID: &str = "agent-1";
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+/// The port an agent reports in its line "sai3bench-agent listening (PLAINTEXT) on 127.0.0.1:PORT": started with
+/// port 0, it binds a free port itself, so no other process can take it first.
+fn reported_port(log: &str) -> Option<u16> {
+    log.lines().find_map(|l| {
+        l.split_once("listening (PLAINTEXT) on 127.0.0.1:")
+            .and_then(|(_, p)| p.trim().parse().ok())
+    })
 }
 
 /// A running `sai3bench-agent` process with its own working/tmp directory.
@@ -42,14 +46,13 @@ struct Agent {
 
 impl Agent {
     fn start(work: &Path) -> Agent {
-        let port = free_port();
         let tmp = work.join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
         let log = work.join("agent.log");
         let out = std::fs::File::create(&log).unwrap();
         let err = out.try_clone().unwrap();
         let child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
-            .args(["--listen", &format!("127.0.0.1:{port}"), "-v"])
+            .args(["--listen", "127.0.0.1:0", "-v"])
             .current_dir(work)
             .env("TMPDIR", &tmp)
             .stdin(Stdio::null())
@@ -57,20 +60,27 @@ impl Agent {
             .stderr(err)
             .spawn()
             .expect("spawn sai3bench-agent");
+        let t0 = Instant::now();
+        let port = loop {
+            if let Some(p) = reported_port(&std::fs::read_to_string(&log).unwrap_or_default()) {
+                break p;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "agent did not listen"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let agent = Agent {
             child: Some(child),
             port,
             work: work.to_path_buf(),
             log,
         };
-        let t0 = Instant::now();
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                t0.elapsed() < Duration::from_secs(20),
-                "agent did not listen"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            "agent does not accept"
+        );
         agent
     }
 

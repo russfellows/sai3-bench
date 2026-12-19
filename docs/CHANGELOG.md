@@ -7,6 +7,28 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.10] - 2026-12-18
+
+### Added
+
+- **Exact builds**: every agent of a distributed job must run the controller's exact build, a hash of the source (the
+  same with or without git; the commit is shown with it). Otherwise the job starts on no agent, and the controller
+  names every such agent and both builds. See "Builds of controller and agents" in docs/USAGE.md.
+- **Agents on port 0**: `--listen HOST:0` binds a free port, and the agent's "listening" line gives it.
+- **Progress of an engine replay** while it runs: every 60 s (`--progress-secs`) a line for each engine with the share
+  of its operations done (or "done") and how far it is behind the recording, sampled on a timer so that an engine
+  waiting on an operation that never ends is seen falling behind, and a warning next to an engine projected, at its
+  pace over the last few reports, to miss the limit of its stretch. On several hosts the controller prints each line
+  once. See "Progress" in
+  docs/USAGE.md.
+- **Scores** in the engine replay report (`--decode-tokens-per-sec`, with `--recompute-tokens-per-sec`,
+  `--kv-bytes-per-token` and a requests file next to the trace): GPU time saved as a share of the possible saving
+  (provisional pass mark 90 %), output tokens per second against no storage cache and perfect storage, and an estimated
+  time to the first token, per engine, per host and overall. GPU time = output tokens / decode speed + tokens
+  recomputed / recompute speed + the time the engine had loads under way. The time to the first token is valid only
+  while the replay keeps the recording's schedule. `--output-tokens-from` uses another recording's output tokens, so that
+  setups compare on the same work. See "Scores" in docs/USAGE.md.
+
 ## [0.9.8] - 2026-12-18
 
 ### Added

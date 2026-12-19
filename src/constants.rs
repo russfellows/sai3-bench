@@ -691,6 +691,41 @@ pub const ENGINE_HOSTS_RESULT_MAX_PARTS: u32 = 1 << 16;
 /// Engine replay on several hosts: a host's result is sent in parts of at most this many bytes
 pub const ENGINE_HOSTS_RESULT_PART_BYTES: usize = 1 << 20;
 
+/// The exact build of this program: a hash of its source (`crate::source_id`), the same with or without git. Every
+/// agent of a distributed job must run the controller's build.
+pub const BUILD_ID: &str = env!("SAI3_BUILD_ID");
+
+/// The git commit of the build, for people: "commit X", "commit X with changes" or "no git"
+pub const BUILD_LABEL: &str = env!("SAI3_BUILD_LABEL");
+
+/// Engine replay: how often (seconds) each host prints, and sends to the controller, how far its engines have come
+/// (`--progress-secs`; 0: never)
+pub const ENGINE_PROGRESS_INTERVAL_SECS: u64 = 60;
+
+/// Engine replay: an engine's projected end of its stretch follows its pace over this many of the last progress
+/// intervals
+pub const ENGINE_PROGRESS_TREND_INTERVALS: usize = 3;
+
+/// Engine replay scores: provisional pass mark of the GPU time saved (a share of the possible saving)
+pub const SCORE_PASS_MARK: f64 = 0.90;
+
+/// Engine replay scores: above this share of the measured requests left out (no output tokens) or unfinished (a load
+/// that did not end), the report warns; above the second, its scores are unreliable and give no verdict.
+pub const SCORE_WARNING_SHARE: f64 = 0.01;
+pub const SCORE_UNRELIABLE_SHARE: f64 = 0.05;
+
+/// Engine replay scores: the estimated time to the first token holds only if no more than this share of the measured
+/// operations started more than `ENGINE_LATE_START_NS` after they could (the replay kept the schedule).
+pub const SCORE_LATE_SHARE: f64 = 0.01;
+
+/// Nanoseconds per second and per millisecond, and a share as a percentage, for the text of the scores
+pub const SCORE_NS_PER_SEC: f64 = 1e9;
+pub const SCORE_NS_PER_MS: f64 = 1e6;
+pub const SCORE_PERCENT: f64 = 100.0;
+
+/// Requests file: its header is line 1, so data row `n` (from 0) is on this line plus `n`
+pub const REQUESTS_FIRST_ROW_LINE: usize = 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,8 +25,14 @@ pub mod moved;
 mod moved_tests;
 pub mod multi;
 pub mod prefill;
+pub mod progress;
+#[cfg(test)]
+mod progress_tests;
 pub mod real_driver;
 pub mod report;
+pub mod score;
+#[cfg(test)]
+mod score_tests;
 pub mod start;
 pub mod store;
 pub mod trace;

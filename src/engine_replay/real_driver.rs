@@ -20,7 +20,7 @@ use super::{CannotKeepUp, EngineRun, LoadRecord, OpRecord, Stretch, UnstartedWri
 use crate::constants::ENGINE_SPARE_BLOCKING_THREADS;
 use crate::precise_timer::PreciseTimer;
 use anyhow::{anyhow, bail, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -104,6 +104,8 @@ pub struct RealParams {
     /// The other hosts of a replay on several hosts, if any: with a stretch, all engines on all hosts go on until all have
     /// finished, and all give up when one is too slow
     pub link: Option<super::multi::HostLink>,
+    /// Print (and, on several hosts, send) how far the engines have come this often; None: never
+    pub progress_every: Option<Duration>,
     /// On several hosts: called when everything is ready, just before the clock would start. Returns when to start, ns
     /// since the Unix epoch on this host's clock ([`super::multi::host_clock_ns`]).
     pub start: Option<Box<dyn FnOnce() -> Result<i64> + Send>>,
@@ -379,6 +381,8 @@ struct Shared {
     collector: Mutex<std::sync::mpsc::Sender<OpRecord>>,
     /// On several hosts: a failure here stops the others too
     to_others: Option<mpsc::UnboundedSender<LocalEvent>>,
+    /// What each engine last published for the progress reports (guests publish nothing)
+    progress: Vec<Mutex<Option<super::progress::EngineState>>>,
 }
 
 impl Shared {
@@ -405,6 +409,35 @@ impl Shared {
         }
         self.abort.store(true, Ordering::SeqCst);
         self.abort_tx.send_replace(true);
+    }
+}
+
+/// Every `every`: print how far the engines have come and, on several hosts, send it to the controller.
+async fn report_progress(every: Duration, shared: Arc<Shared>) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    let mut trend = super::progress::Trend::default();
+    loop {
+        ticks.tick().await;
+        let states: Vec<_> = shared
+            .progress
+            .iter()
+            .filter_map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .collect();
+        if states.is_empty() {
+            continue;
+        }
+        let p = trend.report(&states, shared.now_ns());
+        // On several hosts the controller prints it, once; alone, this host does.
+        match &shared.to_others {
+            Some(others) => {
+                let _ = others.send(LocalEvent::Progress(p));
+            }
+            None => {
+                for line in super::progress::lines(&p) {
+                    println!("{line}");
+                }
+            }
+        }
     }
 }
 
@@ -559,6 +592,11 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         first_error: Mutex::new(None),
         collector: Mutex::new(ctx),
         to_others: params.link.as_ref().map(|l| l.to_others.clone()),
+        progress: engines.iter().map(|_| Mutex::new(None)).collect(),
+    });
+    let reporter = params.progress_every.map(|every| {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(report_progress(every, shared))
     });
 
     let watcher = params.interrupt.take().map(|mut stop| {
@@ -576,11 +614,12 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     });
 
     let mut handles = Vec::new();
-    for (setup, plan, core, data) in engines {
+    for (slot, (setup, plan, core, data)) in engines.into_iter().enumerate() {
         let shared = Arc::clone(&shared);
         let target = params.target.clone();
         let continue_on_error = params.continue_on_error;
         handles.push(tokio::spawn(engine_task(
+            slot,
             setup,
             plan,
             core,
@@ -596,6 +635,9 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
             h.await
                 .map_err(|e| anyhow!("an engine task failed: {e}"))??,
         );
+    }
+    if let Some(r) = reporter {
+        r.abort();
     }
     let error = shared
         .first_error
@@ -633,7 +675,9 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn engine_task(
+    slot: usize,
     setup: EngineSetup,
     plan: Arc<EnginePlan>,
     mut core: EngineCore,
@@ -643,6 +687,36 @@ async fn engine_task(
     continue_on_error: bool,
 ) -> Result<EngineRun> {
     let folder = setup.folder(&target);
+    // What this engine publishes on every pass for the progress reports, which take samples from it on their own timer
+    let limit = shared.together.as_ref().map(|t| {
+        let (_, end) = t.stretch.range();
+        super::progress::Limit {
+            stretch_end_ns: end,
+            limit_ns: t.stretch.limit_ns(0),
+            max_slowdown: t.stretch.max_slowdown,
+        }
+    });
+    // Operations under way, by their recorded end on this clock (due time plus recorded length)
+    let mut running: BTreeSet<(i64, u32)> = BTreeSet::new();
+    let publish = |core: &EngineCore, running: &BTreeSet<(i64, u32)>, finished: bool| {
+        if setup.guest_of.is_some() {
+            return;
+        }
+        let (last_delay_ns, next_load_rec_start_ns) = core.schedule_state();
+        *shared.progress[slot]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(super::progress::EngineState {
+            engine: setup.number,
+            done: core.done() as u64,
+            planned: plan.planned_ops() as u64,
+            delay_ns: setup.delay_ns,
+            last_delay_ns,
+            next_load_rec_start_ns,
+            oldest_running_end_ns: running.first().map(|r| r.0),
+            finished,
+            limit,
+        });
+    };
     let (dtx, mut drx) = mpsc::unbounded_channel::<Done>();
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let timer = PreciseTimer::global();
@@ -698,6 +772,7 @@ async fn engine_task(
         core.advance(now, &mut starts);
         for s in &starts {
             let row = *plan.row(s.op);
+            running.insert((s.due + (row.end - row.start), s.op));
             let uri = format!("{folder}/{}", plan.trace.object_name(row.object));
             let prep = (row.kind == OpKind::Write)
                 .then(|| data.take(s.op, row.bytes as usize, s.due, &shared.prep));
@@ -724,6 +799,7 @@ async fn engine_task(
                 });
             });
         }
+        publish(&core, &running, false);
         if core.is_finished() {
             break;
         }
@@ -766,6 +842,7 @@ async fn engine_task(
                 if let Some(d) = done { batch.push(d); }
                 while let Ok(d) = drx.try_recv() { batch.push(d); }
                 for d in batch {
+                    running.retain(|r| r.1 != d.op);
                     core.completed(d.op, d.record.end_ns);
                     if let Some(err) = &d.record.error {
                         if !continue_on_error {
@@ -821,6 +898,7 @@ async fn engine_task(
         ));
     }
     run.finished = core.is_finished() && !given_up && !shared.abort.load(Ordering::SeqCst);
+    publish(&core, &BTreeSet::new(), run.finished);
     run.stretch_begin_ns = core.stretch_begin().filter(|t| *t <= left_at);
     run.stretch_end_ns = core.stretch_end().filter(|t| *t <= left_at || run.finished);
     run.stopped_at_ns = (!run.finished).then_some(left_at);

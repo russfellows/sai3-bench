@@ -1,6 +1,6 @@
 [package]
 name = "sai3-bench"
-version = "0.9.8"
+version = "0.9.10"
 edition = "2021"
 rust-version = "1.94.1"
 build   = "build.rs"
@@ -93,6 +93,7 @@ rust_xlsxwriter = "^0.79"  # Excel file generation
 walkdir = "^2"  # Directory traversal
 
 [build-dependencies]
+sha2 = "^0.10"     # the build id (src/source_id.rs)
 tonic-build = "^0.13"
 prost-build = "^0.13"
 

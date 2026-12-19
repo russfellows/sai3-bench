@@ -393,6 +393,17 @@ so every load takes exactly its recorded time, unless a read could only start af
 no time; the others as recorded), `scale:F` (recorded time x F) and `fixed:MS`. The report and the replay log are
 the same as for a real run.
 
+### Progress
+
+While it runs, a replay prints every 60 s (`--progress-secs N`, `progress_secs`; 0: never) a line for each engine: the
+share of its operations done, or `done`, and how far it is behind the recording. The lines are sampled on a timer from
+what the engines last published, so an engine that waits on an operation that never ends is seen falling further
+behind. An engine is behind by the delay of its last load whose start is known, or by how long the next load, or the
+oldest operation under way, is overdue in the recording. With `--recorded-duration`, an engine that is projected to
+miss its limit (the stretch times `--max-slowdown`), at its pace over the last 3 reports, gets a `WARNING` line
+right after its own, with the projected end, well before the replay stops as cannot keep up. On several hosts each
+host sends its reports to the controller, which prints each line once, starting with the agent's name.
+
 ### Report
 
 Text on standard output, and JSON with `--report FILE`, per engine and for all engines together. Percentiles are exact (nearest
@@ -495,8 +506,9 @@ except `report`: the controller writes the report.
 
 What happens, in order:
 
-1. Every agent sends the SHA-256 of its trace and its program version. If any differ, the job is refused before any storage
-   is touched, naming the hosts that differ.
+1. Every agent sends the SHA-256 of its trace, its program version and its build. If the hosts' traces, versions or
+   builds differ, the job is refused before any storage is touched, naming the hosts that differ. (Every distributed
+   job checks the builds before it starts, see "Builds" below; this repeats it for the replay's own hosts.)
 2. `prefill: per_host` makes each agent write the objects present at its own engines' starting points (for storage on each
    host); `one_host` makes the first agent write them for all engines (for shared storage). Every agent then checks its
    own engines' folders, as `replay --engines` does.
@@ -585,6 +597,56 @@ writes kept for consistency. The totals, figures and failures of the report hold
 are in them, the home writes kept for consistency are not (their failures have their own line). It also gives the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
 the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
 source are in the report.
+
+### Scores
+
+With `--decode-tokens-per-sec T` the report scores the replay by what the GPUs would get from it. Nothing runs on a GPU:
+the scores come from measured speeds and from a **requests file** next to the trace (`NAME.requests.tsv` for
+`NAME.tsv.zst` or `NAME.tsv`, or `--requests FILE`), one row per request of the recording, tab-separated with a header.
+The columns used, by name: `request`, `client_id`, `first_op` (the trace `idx` of its first operation), `loads` (its
+load numbers, comma-separated), `prompt_tokens`, `engine_hit_tokens` (tokens the engine had in its own memory),
+`storage_hit_tokens` (tokens the cache provided in the recording), `output_tokens`, `ttft_ns` (recorded time to the
+first token) and `round` (the same round in another recording of the same sessions); `-` where a value is not known.
+Other columns, such as where each value came from, are kept in the file and ignored here.
+
+| Option (stage setting) | Meaning |
+|---|---|
+| `--decode-tokens-per-sec T` (`decode_tokens_per_sec`) | Output tokens per second one engine decodes, at the recorded number of sessions. Turns the scores on |
+| `--decode-sessions N`, `--decode-source TEXT` | The sessions it was measured at, and where it comes from, for the report |
+| `--recompute-tokens-per-sec T`, `--recompute-source TEXT`, `--kv-bytes-per-token B` | Needed too |
+| `--requests FILE` | The requests file, if not next to the trace |
+| `--output-tokens-from FILE` | The output tokens of another recording of the same sessions: setups compare on the same work. A request matches the row with its `round` (the worker, which is the client across recordings, and the round number) and the same prompt tokens (`client_id` is numbered anew in each trace, so the worker in `round` is what identifies the
+client across recordings); a round twice in either file is refused, and the report counts rounds matched, with other prompt tokens, missing and extra |
+
+An engine (one model instance, on one or more GPUs) spends GPU time on three things, each of which holds up every
+session on it: decoding, recomputing the prompt tokens nothing provided, and waiting for its loads.
+
+* **GPU time** = output tokens / decode speed + tokens recomputed / recompute speed + load time, over the measured
+  requests (a request counts when its first load is measured, or, without loads, its first operation). The load time
+  is the time the engine had any load under way (the union of its loads' intervals): an engine cannot be held twice
+  in the same instant. Recompute is a sum, since GPU compute is done one after the other. The tokens a request loads
+  count up to the prompt tokens the engine did not already have.
+* **Output tokens per second** = output tokens / GPU time, also for **no storage cache** (every prompt token
+  recomputed) and **perfect storage** (every loaded token free), with where the result lies between them.
+* **GPU time saved** = (recompute time the loads avoided − load time) / (recompute time of all loaded tokens): 0 is no
+  better than recomputing, 100 % is instant storage, below 0 worse than no cache. Provisional pass mark: 90 %. A load
+  recomputed on another node (per-node storage) avoids nothing.
+* **Estimated time to the first token** = the recorded one + the extra load time (or the recompute that replaced a
+  load), never below 0. It shows no queueing or batching that slower loads would change, and is no measurement of a
+  live server. It holds only while the replay keeps the recording's schedule: the report marks it not valid if the
+  replay could not keep up, ended in error, was limited by the client, or more than 1 % of the measured operations
+  started more than 2 ms later than they could (due, their object free, a read or write slot free: the report's
+  "started late"). Waiting for a slot is the engine behaving as recorded, and slow loads do not make it invalid either:
+  they are what it measures.
+
+A request whose load did not end (the replay stopped) counts as recomputing that load's tokens, with the load time up
+to the stop. Of the measured requests, those without output tokens (open when the recording stopped) are left out,
+and both kinds are counted: above 1 % the report warns, above 5 % it marks the scores unreliable and gives no pass or
+fail. Requests without any operation cannot be placed in time and are counted apart. The decode speed holds
+for the number of sessions it was measured at; the report says so and gives the recording's number of clients. Each
+engine is scored on its own; a host and the whole replay are sums, so several hosts give the scores of one, and each
+host's part is given too. With G GPUs per engine the speeds are an engine's, and output tokens per second per GPU are
+divided by G. On several hosts the controller reads the requests file: it must be there.
 
 ## Controller Autotune (v0.8.70+)
 
@@ -849,7 +911,8 @@ USAGE:
                 [--tls-sans <csv>] [--tls-write-ca <dir>] [--op-log <path>]
 
 FLAGS/OPTIONS:
-  --listen <addr>       Listen address (default: 0.0.0.0:7167)
+  --listen <addr>       Listen address (default: 0.0.0.0:7167); with port 0 the agent binds a free port and its line
+                        "sai3bench-agent listening ... on ADDRESS" gives the port it got
   --tls                 Enable TLS with an ephemeral self-signed cert
   --tls-domain <name>   Subject CN / default SAN if --tls-sans not set (default: "localhost")
   --tls-sans <csv>      Comma-separated SANs (DNS names and/or IPs) for the cert (e.g. "hostA,10.1.2.3,127.0.0.1")
@@ -886,6 +949,15 @@ SUBCOMMANDS:
 **Note:** When agents are started with --tls, the controller must also
 use --tls --agent-ca <path> to trust the agent's self-signed certificate.
 By default (no --tls flag), both controller and agents use plaintext HTTP.
+
+## Builds of controller and agents
+
+Every distributed job begins by asking each agent for its version and its exact build. The build is a hash of the
+source it was made from (`src` but for the generated `src/pb`, `tests`, `proto`, `build.rs`, `Cargo.toml`,
+`Cargo.lock`), the same whether or not the source is a git tree; the git commit is shown with it for people. If any
+agent's build is not the controller's, the job starts on no agent: the controller names every such agent and both
+builds, and exits with an error. The same version number is not enough. An agent built before builds were reported is
+named as "an older build that does not report one". Rebuild and restart every agent from the controller's source.
 
 ## Specifying Agents (v0.7.12+)
 

@@ -34,7 +34,7 @@ pub fn engine_range(total: u32, hosts: u32, index: u32) -> RangeInclusive<u32> {
 }
 
 /// What the engines of this host tell the others.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LocalEvent {
     /// Every engine of this host has finished its stretch of the recording
     StretchDone,
@@ -42,6 +42,8 @@ pub enum LocalEvent {
     TooSlow(u32),
     /// The replay of this host failed: all hosts stop
     Failed(String),
+    /// How far this host's engines have come
+    Progress(super::progress::Progress),
 }
 
 /// What the other hosts have said, as one state.
@@ -206,6 +208,18 @@ pub fn merge(hosts: Vec<HostResult>, problems: &[String], settings: &ReportSetti
         started_at_ns: None,
     };
     let mut report = build_report(&runs, settings, skipped_rows, ending);
+    if let Some(sc) = report.score.as_mut() {
+        let hosts: Vec<(String, u32, u32)> = parts
+            .iter()
+            .map(|h| (h.agent.clone(), h.first_engine, h.last_engine))
+            .collect();
+        let homes: Vec<EngineRun> = runs
+            .iter()
+            .filter(|r| r.guest_of.is_none())
+            .cloned()
+            .collect();
+        sc.hosts = super::report::host_scores(&homes, &hosts, settings);
+    }
     // The worst host: the measures of the worst engine, over the hosts' totals.
     let totals: Vec<_> = parts
         .iter()
@@ -234,6 +248,9 @@ pub struct HostIdentity {
     pub agent: String,
     pub trace_sha256: String,
     pub version: String,
+    /// The exact build (`crate::constants::BUILD_ID`)
+    #[serde(default)]
+    pub build: String,
 }
 
 /// An error naming every host that differs from the first one, or nothing if all agree.
@@ -253,6 +270,12 @@ pub fn check_identical(hosts: &[HostIdentity]) -> Result<()> {
             wrong.push(format!(
                 "{} runs version {}, {} runs {}",
                 h.agent, h.version, first.agent, first.version
+            ));
+        }
+        if h.build != first.build {
+            wrong.push(format!(
+                "{} runs build {}, {} runs {}",
+                h.agent, h.build, first.agent, first.build
             ));
         }
     }
@@ -302,6 +325,8 @@ pub enum ToController {
     Echo { sent_ns: i64, host_ns: i64 },
     /// The replay of this host failed
     Failed(String),
+    /// How far this host's engines have come (the controller prints it)
+    Progress(super::progress::Progress),
 }
 
 /// A message of the controller to an agent's engine replay.
@@ -347,6 +372,8 @@ pub enum To {
 #[derive(Debug, Default)]
 pub struct Coordinator {
     expected: usize,
+    /// The controller's own build: hosts of another are refused
+    build: Option<String>,
     identities: BTreeMap<String, HostIdentity>,
     prefilled: BTreeSet<String>,
     prepared: BTreeSet<String>,
@@ -371,6 +398,14 @@ impl Coordinator {
         Self {
             expected: hosts,
             ..Default::default()
+        }
+    }
+
+    /// The same, refusing every host whose build is not `build` (the controller's own).
+    pub fn with_build(hosts: usize, build: &str) -> Self {
+        Self {
+            build: Some(build.to_string()),
+            ..Self::new(hosts)
         }
     }
 
@@ -429,6 +464,17 @@ impl Coordinator {
         let all = |m: ToAgent| vec![(To::All, m)];
         Ok(match message {
             ToController::Identity(id) => {
+                // Another build than the controller's: refused at once, before anything else. An error ends the
+                // job without waiting for the host, whose build may not know what to do.
+                if let Some(build) = self.build.as_ref().filter(|b| **b != id.build) {
+                    let why = format!(
+                        "the hosts do not run the controller's build: {agent} runs build {}; the controller runs build {build}",
+                        id.build
+                    );
+                    self.identities.insert(agent.clone(), id);
+                    self.refused = Some(why.clone());
+                    bail!(why);
+                }
                 self.identities.insert(agent.clone(), id);
                 // Its clock first.
                 vec![(To::Agent(agent), ToAgent::Probe(now_ns))]
@@ -451,6 +497,8 @@ impl Coordinator {
                     self.identified()
                 }
             }
+            // The controller prints it; the steps do not change.
+            ToController::Progress(_) => vec![],
             ToController::Failed(why) => {
                 let message = format!("{agent}: {why}");
                 match self.failures.entry(agent) {
@@ -877,6 +925,11 @@ mod tests {
             agent: agent.into(),
             trace_sha256: sha.into(),
             version: "v".into(),
+            build: if agent == "old" {
+                "b0".into()
+            } else {
+                "b1".into()
+            },
         });
         let mut answers = c.on(agent, id, 0).unwrap();
         for _ in 0..100 {
@@ -982,6 +1035,7 @@ mod tests {
             agent: "a".into(),
             trace_sha256: "s".into(),
             version: "v".into(),
+            build: "b1".into(),
         });
         assert_eq!(
             c.on("a", id, 1000).unwrap(),
@@ -1064,6 +1118,7 @@ mod tests {
             gpus_per_engine: 1,
             parts_per_object: 1,
             store_ranks: None,
+            score: None,
         };
         for hosts in [
             vec![host("a", 3), host("b", 1)],
@@ -1092,6 +1147,7 @@ mod tests {
             agent: agent.into(),
             trace_sha256: sha.into(),
             version: version.into(),
+            build: "b1".into(),
         };
         assert!(check_identical(&[host("a", "1", "v"), host("b", "1", "v")]).is_ok());
         let e = check_identical(&[
@@ -1105,6 +1161,57 @@ mod tests {
             e.contains("b has another trace") && e.contains("c runs version w"),
             "{e}"
         );
+    }
+
+    /// B-002: an agent of another build is refused, even with the same version number, and the message names both
+    /// builds.
+    #[test]
+    fn an_agent_of_another_build_is_refused() {
+        let mut c = Coordinator::with_build(2, "b1");
+        identify(&mut c, "a", "1", 0, 10);
+        let old = ToController::Identity(HostIdentity {
+            agent: "old".into(),
+            trace_sha256: "1".into(),
+            version: "v".into(),
+            build: "b0".into(),
+        });
+        let why = c.on("old", old, 0).unwrap_err().to_string();
+        assert!(
+            why.contains("old runs build b0") && why.contains("the controller runs build b1"),
+            "{why}"
+        );
+        assert!(c.problems()[0].contains("old runs build b0"));
+        // The same build everywhere goes on.
+        let mut c = Coordinator::with_build(2, "b1");
+        identify(&mut c, "a", "1", 0, 10);
+        let answer = identify(&mut c, "b", "1", 0, 10);
+        assert!(
+            matches!(&answer[..], [(To::All, ToAgent::Proceed)]),
+            "{answer:?}"
+        );
+        // Agents of two builds are named, also without the controller's.
+        let host = |agent: &str, build: &str| HostIdentity {
+            agent: agent.into(),
+            trace_sha256: "1".into(),
+            version: "v".into(),
+            build: build.into(),
+        };
+        let e = check_identical(&[host("a", "b1"), host("c", "b2")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("c runs build b2, a runs b1"), "{e}");
+    }
+
+    /// The build id of this program: a hash of its source; the commit is only a label for people.
+    #[test]
+    fn the_build_id_is_a_hash_of_the_source() {
+        let id = crate::constants::BUILD_ID;
+        assert!(
+            id.starts_with("src-") && id.len() == 4 + crate::source_id::ID_DIGITS,
+            "{id}"
+        );
+        let label = crate::constants::BUILD_LABEL;
+        assert!(label.starts_with("commit ") || label == "no git", "{label}");
     }
 
     #[test]
