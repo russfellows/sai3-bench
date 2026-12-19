@@ -160,7 +160,7 @@ pub async fn cleanup_prepared_objects(
         let successes = success_count.clone();
         let tracker = live_stats_tracker.clone();
 
-        futs.push(tokio::spawn(async move {
+        futs.push(crate::job_gate::spawn(async move {
             let _permit = sem2.acquire_owned().await.unwrap();
 
             // Start timing for latency tracking

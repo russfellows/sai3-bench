@@ -1,6 +1,6 @@
 [package]
 name = "sai3-bench"
-version = "0.9.0"
+version = "0.9.2"
 edition = "2021"
 rust-version = "1.94.1"
 build   = "build.rs"
@@ -10,7 +10,7 @@ build   = "build.rs"
 # Expected gain: +10-25% throughput based on heap churn analysis (malloc_consolidate hot)
 tikv-jemallocator = "0.6"
 
-# AWS SDK - aligned with s3dlio v0.10.0 (its tested Cargo.lock versions)
+# AWS SDK - aligned with s3dlio v0.10.2 (its tested Cargo.lock versions)
 aws-config = "=1.12.0"
 aws-sdk-s3 = "=1.152.0"
 anyhow = "^1"
@@ -31,9 +31,9 @@ num_cpus = "^1.16"
 # s3dlio: pinned to the released git tag for portable builds.
 # Force full cloud backends (AWS+Azure+GCS) so sai3-bench default build retains
 # az:// and gs:// support even though s3dlio's own default profile is S3-focused.
-s3dlio = { git = "https://github.com/russfellows/s3dlio.git", tag = "v0.10.0", features = ["full-backends"] }
+s3dlio = { git = "https://github.com/russfellows/s3dlio.git", tag = "v0.10.2", features = ["full-backends"] }
 # ⚠️ MUST keep s3dlio-oplog in sync with s3dlio above — both live in the same workspace.
-s3dlio-oplog = { git = "https://github.com/russfellows/s3dlio.git", tag = "v0.10.0" }
+s3dlio-oplog = { git = "https://github.com/russfellows/s3dlio.git", tag = "v0.10.2" }
 
 # High-performance data generation (replaces s3dlio::fill_controlled_data in data_gen_pool.rs)
 # default-features = false: excludes PyO3 python-bindings (not needed in a pure Rust binary)

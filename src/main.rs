@@ -254,8 +254,10 @@ enum Commands {
         #[arg(long)]
         remap: Option<std::path::PathBuf>,
 
-        /// Backpressure configuration file (YAML) for controlling lag thresholds and flap detection
-        /// See docs/REPLAY_BACKPRESSURE.md for configuration options
+        /// Replay settings file (YAML): lag_threshold, recovery_threshold, max_flaps_per_minute,
+        /// drain_timeout, max_concurrent, max_pending. Write them at the top level or under a
+        /// `replay:` key (not both); other keys are an error.
+        /// See docs/USAGE.md, section "10 Replay Backpressure"
         #[arg(long)]
         config: Option<std::path::PathBuf>,
 
@@ -263,13 +265,28 @@ enum Commands {
         #[arg(long, default_value_t = 1.0)]
         speed: f64,
 
-        /// Continue on errors instead of stopping
+        /// Continue on errors instead of stopping. Failed operations are counted and the
+        /// command still exits non-zero after the summary; rows the replay does not support
+        /// are skipped, reported, and leave the exit status 0
         #[arg(long)]
         continue_on_error: bool,
 
         /// Parse and validate op-log, check sort order, then exit (no execution)
         #[arg(long)]
         dry_run: bool,
+
+        /// Keep the order of dependent operations on one object (the default): an operation
+        /// waits for an earlier one on the same object (its destination URI) only if the log
+        /// shows the earlier one had ended when the later one started, and one of the two
+        /// writes or deletes. Reads never wait for reads; operations that overlapped in the
+        /// recording stay concurrent; a failed operation counts as finished
+        #[arg(long, overrides_with = "no_object_order")]
+        object_order: bool,
+
+        /// Do not keep the order of operations on one object: every operation runs at its
+        /// recorded time, whatever else is running on the same object
+        #[arg(long, overrides_with = "object_order")]
+        no_object_order: bool,
     },
     /// Internal: Child worker process (multi-process mode)
     ///
@@ -292,6 +309,11 @@ enum Commands {
     /// Sorts one or more op-log files in chronological order by start timestamp.
     /// Creates new sorted files with ".sorted" suffix before extension.
     /// Original files are not modified.
+    ///
+    /// A TSV file with the 13 op-log columns is copied as it is: every column of every row
+    /// is kept (including HEAD and operations such as GET_RANGE or DELETE_PREFIX); only idx
+    /// is renumbered to the position in the output. Any other input (JSONL, CSV, another
+    /// TSV header) gives a reduced copy, and the command says so.
     ///
     /// Examples:
     ///   sai3-bench sort --files /tmp/ops.tsv.zst
@@ -694,6 +716,8 @@ fn main() -> Result<()> {
             speed,
             continue_on_error,
             dry_run,
+            object_order,
+            no_object_order,
         } => replay_cmd(
             op_log,
             target,
@@ -702,6 +726,7 @@ fn main() -> Result<()> {
             speed,
             continue_on_error,
             dry_run,
+            resolve_object_order(object_order, no_object_order),
         )?,
         Commands::InternalWorker { worker_id, op_log } => {
             // This is a child worker process - read config from stdin, run workload, output to stdout
@@ -1546,6 +1571,29 @@ fn validate_uri(uri: &str) -> Result<String> {
 // Commands implementations - Multi-backend support
 // -----------------------------------------------------------------------------
 
+/// Say what a sort wrote: rows copied as they are, or a reduced copy (and why).
+fn print_sort_report(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    report: &sai3_bench::oplog_merge::OplogCopyReport,
+) {
+    match &report.reduced {
+        None => println!(
+            "Sorted {} -> {}: {} rows copied as they are (only idx is renumbered)",
+            input.display(),
+            output.display(),
+            report.entries
+        ),
+        Some(reason) => println!(
+            "Sorted {} -> {}: {} rows. REDUCED COPY: {}. The thread, client_id, n_objects, first_byte and end columns are written as 0, empty, 1, empty and empty, HEAD is written as STAT, and start is written in RFC 3339 form",
+            input.display(),
+            output.display(),
+            report.entries,
+            reason
+        ),
+    }
+}
+
 fn sort_oplog_files(
     files: &[std::path::PathBuf],
     in_place: bool,
@@ -1571,8 +1619,20 @@ fn sort_oplog_files(
         // Determine output path
         let output_path = if in_place {
             // Create temp file, then rename
-            let temp_path = file_path.with_extension("tmp.zst");
-            oplog_merge::sort_oplog_file(file_path, &temp_path, window_size)
+            // The output is a TSV, compressed or not as the name of the original says. Any other name would no longer
+            // match what is in the file.
+            let name = file_path.to_string_lossy();
+            let temp_path = if name.ends_with(".tsv.zst") {
+                file_path.with_extension("tmp.zst")
+            } else if name.ends_with(".tsv") {
+                file_path.with_extension("tmp")
+            } else {
+                bail!(
+                    "{} cannot be sorted in place: the sorted file is a TSV. Sort it without --in-place",
+                    file_path.display()
+                );
+            };
+            let report = oplog_merge::sort_oplog_file(file_path, &temp_path, window_size)
                 .with_context(|| format!("Failed to sort file: {}", file_path.display()))?;
 
             // Replace original with sorted
@@ -1585,6 +1645,7 @@ fn sort_oplog_files(
             })?;
 
             info!("✓ Sorted in-place: {}", file_path.display());
+            print_sort_report(file_path, file_path, &report);
             continue;
         } else {
             // Create .sorted version
@@ -1602,13 +1663,14 @@ fn sort_oplog_files(
                     .unwrap_or(file_stem);
                 format!("{}.sorted.tsv.zst", base_stem)
             } else {
-                format!("{}.sorted.zst", file_stem)
+                // With .tsv, or no reader of this program accepts the file.
+                format!("{}.sorted.tsv.zst", file_stem)
             };
 
             file_path.with_file_name(sorted_name)
         };
 
-        oplog_merge::sort_oplog_file(file_path, &output_path, window_size)
+        let report = oplog_merge::sort_oplog_file(file_path, &output_path, window_size)
             .with_context(|| format!("Failed to sort file: {}", file_path.display()))?;
 
         info!(
@@ -1616,6 +1678,7 @@ fn sort_oplog_files(
             file_path.display(),
             output_path.display()
         );
+        print_sort_report(file_path, &output_path, &report);
     }
 
     info!("Successfully sorted {} file(s)", files.len());
@@ -3419,6 +3482,18 @@ fn run_workload(
     Ok(())
 }
 
+/// Whether replay keeps the order of operations on one object: `--no-object-order` turns it
+/// off, `--object-order` on, and neither leaves the default.
+fn resolve_object_order(object_order: bool, no_object_order: bool) -> bool {
+    if no_object_order {
+        false
+    } else if object_order {
+        true
+    } else {
+        sai3_bench::constants::DEFAULT_REPLAY_OBJECT_ORDER
+    }
+}
+
 // -----------------------------------------------------------------------------
 // replay_cmd: Replay workload from op-log file (STREAMING v0.5.0+)
 // -----------------------------------------------------------------------------
@@ -3430,11 +3505,14 @@ fn replay_cmd(
     speed: f64,
     continue_on_error: bool,
     dry_run: bool,
+    object_order: bool,
 ) -> Result<()> {
     use sai3_bench::config::ReplayConfig;
     use sai3_bench::oplog_merge;
     use sai3_bench::remap::RemapConfig;
-    use sai3_bench::replay_streaming::{replay_workload_streaming, ReplayRunConfig};
+    use sai3_bench::replay_streaming::{
+        replay_workload_streaming_with, ReplayOptions, ReplayRunConfig, ReplayStopped,
+    };
 
     // Dry-run mode: validate op-log file and check sort order
     if dry_run {
@@ -3511,18 +3589,7 @@ fn replay_cmd(
                     bp_config_path.display()
                 );
             }
-            let file = std::fs::File::open(bp_config_path).with_context(|| {
-                format!(
-                    "Failed to open backpressure config: {}",
-                    bp_config_path.display()
-                )
-            })?;
-            let bp_config: ReplayConfig = serde_yaml::from_reader(file).with_context(|| {
-                format!(
-                    "Failed to parse backpressure config: {}",
-                    bp_config_path.display()
-                )
-            })?;
+            let bp_config = ReplayConfig::from_path(bp_config_path)?;
             println!("  ✓ Backpressure config is valid");
             println!("      lag_threshold: {:?}", bp_config.lag_threshold);
             println!(
@@ -3535,6 +3602,7 @@ fn replay_cmd(
             );
             println!("      drain_timeout: {:?}", bp_config.drain_timeout);
             println!("      max_concurrent: {}", bp_config.max_concurrent);
+            println!("      max_pending: {}", bp_config.max_pending);
         }
 
         println!("\n✓ Dry-run validation complete");
@@ -3553,18 +3621,7 @@ fn replay_cmd(
             "Loading backpressure configuration from: {}",
             bp_config_path.display()
         );
-        let file = std::fs::File::open(bp_config_path).with_context(|| {
-            format!(
-                "Failed to open backpressure config: {}",
-                bp_config_path.display()
-            )
-        })?;
-        let bp_config: ReplayConfig = serde_yaml::from_reader(file).with_context(|| {
-            format!(
-                "Failed to parse backpressure config: {}",
-                bp_config_path.display()
-            )
-        })?;
+        let bp_config = ReplayConfig::from_path(bp_config_path)?;
         info!(
             "Loaded backpressure config: lag_threshold={:?}, recovery_threshold={:?}, max_flaps={}",
             bp_config.lag_threshold, bp_config.recovery_threshold, bp_config.max_flaps_per_minute
@@ -3601,7 +3658,11 @@ fn replay_cmd(
     let max_concurrent = backpressure_config
         .as_ref()
         .map(|c| c.max_concurrent)
-        .unwrap_or(1000);
+        .unwrap_or(sai3_bench::constants::DEFAULT_REPLAY_MAX_CONCURRENT);
+    let max_pending = backpressure_config
+        .as_ref()
+        .map(|c| c.max_pending)
+        .unwrap_or(sai3_bench::constants::DEFAULT_REPLAY_MAX_PENDING);
 
     let config = ReplayRunConfig {
         op_log_path: op_log,
@@ -3614,24 +3675,37 @@ fn replay_cmd(
     };
 
     let rt = RtBuilder::new_multi_thread().enable_all().build()?;
-    let stats = rt.block_on(replay_workload_streaming(config))?;
-
-    // Print summary statistics
-    println!("\nReplay Summary:");
-    println!("  Total operations: {}", stats.total_operations);
-    println!("  Completed: {}", stats.completed_operations);
-    println!("  Failed: {}", stats.failed_operations);
-    println!("  Skipped: {}", stats.skipped_operations);
-
-    // Print backpressure statistics if any mode transitions occurred
-    if stats.mode_transitions > 0 || stats.peak_lag.as_millis() > 0 {
-        println!("\nBackpressure Statistics:");
-        println!("  Mode transitions: {}", stats.mode_transitions);
-        println!("  Peak lag: {:?}", stats.peak_lag);
-        println!("  Time in best-effort mode: {:?}", stats.best_effort_time);
-        if stats.flap_exit {
-            println!("  ⚠️  Exited due to flap limit (mode oscillation detected)");
+    let stats = match rt.block_on(replay_workload_streaming_with(
+        config,
+        ReplayOptions {
+            object_order,
+            max_pending,
+            ..ReplayOptions::default()
+        },
+    )) {
+        Ok(stats) => stats,
+        Err(e) => {
+            // A replay that ended early: show what was done, then exit with the error (which
+            // says how many operations were not attempted)
+            if let Some(stopped) = e.downcast_ref::<ReplayStopped>() {
+                println!("\n{}", stopped.stats.summary());
+            }
+            return Err(e);
         }
+    };
+
+    // Print summary statistics (the lag statistics are always included)
+    println!("\n{}", stats.summary());
+
+    // With --continue-on-error the replay ran to the end, but a failed operation is still a
+    // failure of the replay: exit non-zero, after the summary. Skipped rows (rows the replay
+    // does not support) are reported and do not change the exit status.
+    if stats.failed_operations > 0 {
+        bail!(
+            "{} of {} operations failed (see the warnings above); the replay ran to the end because of --continue-on-error",
+            stats.failed_operations,
+            stats.total_operations
+        );
     }
 
     Ok(())
@@ -3644,6 +3718,37 @@ fn replay_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -------------------------------------------------------------------------
+    // replay --object-order / --no-object-order
+    // -------------------------------------------------------------------------
+
+    fn replay_flags(args: &[&str]) -> (bool, bool) {
+        let mut argv = vec!["sai3-bench", "replay", "--op-log", "x.tsv"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Commands::Replay {
+                object_order,
+                no_object_order,
+                ..
+            } => (object_order, no_object_order),
+            _ => panic!("not a replay command"),
+        }
+    }
+
+    #[test]
+    fn replay_keeps_the_object_order_unless_told_not_to() {
+        let order = |args: &[&str]| {
+            let (yes, no) = replay_flags(args);
+            resolve_object_order(yes, no)
+        };
+        assert!(order(&[]), "the object order is the default");
+        assert!(order(&["--object-order"]), "--object-order stays accepted");
+        assert!(!order(&["--no-object-order"]));
+        // the later of the two wins
+        assert!(!order(&["--object-order", "--no-object-order"]));
+        assert!(order(&["--no-object-order", "--object-order"]));
+    }
 
     // -------------------------------------------------------------------------
     // resolve_util_uri

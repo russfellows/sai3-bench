@@ -228,6 +228,9 @@ impl ParsedUri {
 pub struct RemapEngine {
     config: RemapConfig,
 
+    /// The compiled regex of each `regex` rule, by rule index
+    regexes: HashMap<usize, regex::Regex>,
+
     /// State for round-robin (rule_index → counter)
     round_robin_state: Arc<Mutex<HashMap<usize, usize>>>,
 
@@ -236,13 +239,22 @@ pub struct RemapEngine {
 }
 
 impl RemapEngine {
-    /// Create a new remapping engine from configuration
-    pub fn new(config: RemapConfig) -> Self {
-        Self {
+    /// Create a new remapping engine from configuration. An error if a rule has an invalid regex.
+    pub fn try_new(config: RemapConfig) -> Result<Self> {
+        let mut regexes = HashMap::new();
+        for (idx, rule) in config.rules.iter().enumerate() {
+            if let RemapRule::Regex { regex, .. } = rule {
+                let compiled = regex::Regex::new(regex)
+                    .with_context(|| format!("Invalid regex: {}", regex))?;
+                regexes.insert(idx, compiled);
+            }
+        }
+        Ok(Self {
             config,
+            regexes,
             round_robin_state: Arc::new(Mutex::new(HashMap::new())),
             sticky_state: Arc::new(Mutex::new(HashMap::new())),
-        }
+        })
     }
 
     /// Apply remapping rules to a URI
@@ -277,10 +289,8 @@ impl RemapEngine {
                     }
                 }
 
-                RemapRule::Regex { regex, replace } => {
-                    use regex::Regex;
-                    let re =
-                        Regex::new(regex).with_context(|| format!("Invalid regex: {}", regex))?;
+                RemapRule::Regex { replace, .. } => {
+                    let re = &self.regexes[&rule_idx];
 
                     if re.is_match(uri) {
                         return Ok(re.replace(uri, replace.as_str()).to_string());
@@ -425,7 +435,7 @@ mod tests {
             }],
         };
 
-        let engine = RemapEngine::new(config);
+        let engine = RemapEngine::try_new(config).unwrap();
         let result = engine.remap("s3://src/old/file.dat").unwrap();
         assert_eq!(result, "s3://dest/new/file.dat");
     }
@@ -455,7 +465,7 @@ mod tests {
             }],
         };
 
-        let engine = RemapEngine::new(config);
+        let engine = RemapEngine::try_new(config).unwrap();
 
         let r1 = engine.remap("s3://src/data/file1.dat").unwrap();
         let r2 = engine.remap("s3://src/data/file2.dat").unwrap();
@@ -476,7 +486,7 @@ mod tests {
             }],
         };
 
-        let engine = RemapEngine::new(config);
+        let engine = RemapEngine::try_new(config).unwrap();
         let result = engine.remap("s3://prod-db/data/file.dat").unwrap();
         assert_eq!(result, "s3://staging-db/data/file.dat");
     }
@@ -497,7 +507,7 @@ mod tests {
             }],
         };
 
-        let engine = RemapEngine::new(config);
+        let engine = RemapEngine::try_new(config).unwrap();
         let original = "s3://unchanged/data/file.dat";
         let result = engine.remap(original).unwrap();
         assert_eq!(result, original);

@@ -464,7 +464,7 @@ pub(crate) async fn prepare_parallel(
     let pb_monitor = pb.clone();
     let ops_monitor = live_ops.clone();
     let bytes_monitor = live_bytes.clone();
-    let monitor_handle = tokio::spawn(async move {
+    let monitor_handle = crate::job_gate::spawn(async move {
         let mut last_ops = 0u64;
         let mut last_bytes = 0u64;
         let mut last_time = Instant::now();
@@ -643,7 +643,7 @@ pub(crate) async fn prepare_parallel(
                     let stores = store_cache.clone();
                     let err_tracker = error_tracker.clone();
 
-                    futs.push(tokio::spawn(async move {
+                    futs.push(crate::job_gate::spawn(async move {
                         let _permit = sem2.acquire_owned().await.unwrap();
 
                         let data = match task.fill {
@@ -807,7 +807,7 @@ pub(crate) async fn prepare_parallel(
             let stores = store_cache.clone();
             let err_tracker = error_tracker.clone();
 
-            futs.push(tokio::spawn(async move {
+            futs.push(crate::job_gate::spawn(async move {
                 let _permit = sem2.acquire_owned().await.unwrap();
 
                 let data = match task.fill {

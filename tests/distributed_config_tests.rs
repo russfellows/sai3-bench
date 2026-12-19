@@ -1053,6 +1053,7 @@ fn test_replay_config_default() {
     assert_eq!(config.max_flaps_per_minute, 3);
     assert_eq!(config.drain_timeout, Duration::from_secs(10));
     assert_eq!(config.max_concurrent, 1000);
+    assert_eq!(config.max_pending, 10_000);
 }
 
 #[test]
@@ -1132,6 +1133,7 @@ fn test_replay_config_serialize_deserialize() -> Result<()> {
         max_flaps_per_minute: 4,
         drain_timeout: Duration::from_secs(15),
         max_concurrent: 750,
+        max_pending: 5000,
     };
 
     // Serialize to YAML
@@ -1148,6 +1150,7 @@ fn test_replay_config_serialize_deserialize() -> Result<()> {
     );
     assert_eq!(deserialized.drain_timeout, original.drain_timeout);
     assert_eq!(deserialized.max_concurrent, original.max_concurrent);
+    assert_eq!(deserialized.max_pending, original.max_pending);
 
     Ok(())
 }

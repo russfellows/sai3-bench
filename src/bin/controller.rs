@@ -88,6 +88,10 @@ impl ControllerAgentState {
             // Normal execution
             | (Ready, Preparing)       // Prepare phase starts
             | (Ready, Running)         // No prepare, direct to running
+            // A job whose stages never reach the workload stage (prepare only, cleanup only,
+            // validation only) is complete from wherever the last stage left the agent.
+            | (Ready, Completed)
+            | (Preparing, Completed)
             | (Preparing, Running)     // Prepare → workload
             | (Preparing, Failed)      // v0.8.13: Error during prepare phase
             | (Running, Cleaning)      // v0.8.9: Workload → cleanup
@@ -196,18 +200,30 @@ impl AgentTracker {
         )
     }
 
-    /// Check if agent is active (should be sending updates)
-    fn is_active(&self) -> bool {
-        matches!(
-            self.state,
-            ControllerAgentState::Preparing | ControllerAgentState::Running
-        )
-    }
-
     /// Get time since last message (for timeout detection)
     fn time_since_last_seen(&self) -> std::time::Duration {
         self.last_seen.elapsed()
     }
+}
+
+/// All operations of one kind in a stage, over all agents
+#[derive(Debug, Clone, Default)]
+struct OpFigures {
+    ops: u64,
+    bytes: u64,
+    mean_us: f64,
+    p50_us: f64,
+    p95_us: f64,
+}
+
+/// What the results file of a stage says about the whole stage
+#[derive(Debug, Clone)]
+struct StageFigures {
+    stage_name: String,
+    seconds: f64,
+    get: OpFigures,
+    put: OpFigures,
+    meta: OpFigures,
 }
 
 /// v0.7.5: Aggregator for live stats from multiple agents
@@ -266,6 +282,7 @@ impl LiveStatsAggregator {
         let mut total_put_bytes = 0u64;
         let mut total_meta_ops = 0u64;
         let mut max_elapsed = 0.0f64;
+        let mut max_stage_elapsed = 0.0f64;
 
         // Weighted sums for latency averaging
         //
@@ -310,6 +327,7 @@ impl LiveStatsAggregator {
             total_put_bytes += stats.put_bytes;
             total_meta_ops += stats.meta_ops;
             max_elapsed = max_elapsed.max(stats.elapsed_s);
+            max_stage_elapsed = max_stage_elapsed.max(stats.stage_elapsed_s);
 
             // Weighted latency sums (weight = operation count)
             if stats.get_ops > 0 {
@@ -488,6 +506,7 @@ impl LiveStatsAggregator {
             meta_p90_us,
             meta_p99_us,
             elapsed_s: max_elapsed,
+            stage_elapsed_s: max_stage_elapsed,
             cpu_user_percent,
             cpu_system_percent,
             cpu_iowait_percent,
@@ -535,6 +554,11 @@ struct AggregateStats {
     meta_p50_us: f64,
     meta_p90_us: f64,
     meta_p99_us: f64,
+    /// Longest time an agent has been on the CURRENT stage (the counters above restart with
+    /// each stage, so rates must be over this, not over `elapsed_s`).
+    stage_elapsed_s: f64,
+    /// Largest time any agent reports for the whole job (includes earlier stages; the agent
+    /// also pads it while it keeps reporting after a short job).
     elapsed_s: f64,
     // v0.7.11: CPU utilization metrics (averaged across agents)
     cpu_user_percent: f64,
@@ -563,14 +587,14 @@ impl AggregateStats {
                 format_bandwidth(self.windowed_get_bytes, self.windowed_delta_time),
             )
         } else {
-            let ops_s = if self.elapsed_s > 0.0 {
-                self.total_get_ops as f64 / self.elapsed_s
+            let ops_s = if self.stage_elapsed_s > 0.0 {
+                self.total_get_ops as f64 / self.stage_elapsed_s
             } else {
                 0.0
             };
             (
                 ops_s,
-                format_bandwidth(self.total_get_bytes, self.elapsed_s),
+                format_bandwidth(self.total_get_bytes, self.stage_elapsed_s),
             )
         };
 
@@ -580,19 +604,19 @@ impl AggregateStats {
                 format_bandwidth(self.windowed_put_bytes, self.windowed_delta_time),
             )
         } else {
-            let ops_s = if self.elapsed_s > 0.0 {
-                self.total_put_ops as f64 / self.elapsed_s
+            let ops_s = if self.stage_elapsed_s > 0.0 {
+                self.total_put_ops as f64 / self.stage_elapsed_s
             } else {
                 0.0
             };
             (
                 ops_s,
-                format_bandwidth(self.total_put_bytes, self.elapsed_s),
+                format_bandwidth(self.total_put_bytes, self.stage_elapsed_s),
             )
         };
 
-        let meta_ops_s = if self.elapsed_s > 0.0 {
-            self.total_meta_ops as f64 / self.elapsed_s
+        let meta_ops_s = if self.stage_elapsed_s > 0.0 {
+            self.total_meta_ops as f64 / self.stage_elapsed_s
         } else {
             0.0
         };
@@ -656,6 +680,15 @@ fn format_latency(us: f64) -> String {
         format!("{:.1}ms", us / 1000.0)
     } else {
         format!("{:.0}µs", us)
+    }
+}
+
+/// `count` per second, 0 if no time has passed
+fn per_second(count: u64, seconds: f64) -> f64 {
+    if seconds > 0.0 {
+        count as f64 / seconds
+    } else {
+        0.0
     }
 }
 
@@ -1388,6 +1421,90 @@ async fn controller_autotune(
     Ok(())
 }
 
+/// Look for agents that have been silent for too long.
+///
+/// Every agent that has been accepted and has not finished reports about once a second, also
+/// while it waits at a barrier (agents still starting up are covered by the startup wait).
+/// Silence for `dead_secs` means the agent is gone or stuck: it is marked Disconnected and the
+/// reason (naming the agent and its last stage) is returned so that the run can be stopped.
+/// Returns whether an agent was marked Disconnected, and the reason.
+fn check_agent_silence(
+    agent_trackers: &mut HashMap<String, AgentTracker>,
+    warn_secs: f64,
+    dead_secs: f64,
+) -> (bool, Option<String>) {
+    let mut any_disconnected = false;
+    let mut reason = None;
+    for tracker in agent_trackers.values_mut() {
+        if tracker.is_terminal() {
+            continue; // Completed or Failed: nothing more is expected
+        }
+        if !matches!(
+            tracker.state,
+            ControllerAgentState::Ready
+                | ControllerAgentState::Preparing
+                | ControllerAgentState::Running
+                | ControllerAgentState::Cleaning
+        ) {
+            continue;
+        }
+
+        let elapsed = tracker.time_since_last_seen().as_secs_f64();
+        if elapsed >= dead_secs {
+            let last_stage = tracker
+                .latest_stats
+                .as_ref()
+                .map(|l| l.stage_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "(none yet)".to_string());
+            let message = format!(
+                "Agent {} sent no update for {:.0}s (limit {:.0}s, last stage '{}'); it is gone or stuck",
+                tracker.agent_id, elapsed, dead_secs, last_stage
+            );
+            error!("❌ {}", message);
+            tracker.error_message = Some(message.clone());
+            let _ = tracker.transition_to(ControllerAgentState::Disconnected, "silence timeout");
+            // Disconnected agents never count as completed.
+            any_disconnected = true;
+            reason = Some(message);
+        } else if elapsed >= warn_secs {
+            warn!(
+                "⚠️  Agent {} delayed: no updates for {:.1}s",
+                tracker.agent_id, elapsed
+            );
+        }
+    }
+    (any_disconnected, reason)
+}
+
+/// Capacity of the channel that carries control messages (barrier releases, GOODBYE) to the
+/// per-agent tasks: room for a few full rounds of messages to every agent.
+fn control_broadcast_capacity(num_agents: usize) -> usize {
+    (num_agents * 4).max(64)
+}
+
+/// `LiveStats` that the controller makes up when an agent cannot be reached or ends its
+/// stream without finishing: the main loop then reports `message` for this agent.
+fn agent_failure_stats(agent_id: &str, message: String) -> LiveStats {
+    LiveStats {
+        agent_id: agent_id.to_string(),
+        completed: true,
+        status: 3, // ERROR
+        error_message: message,
+        ..Default::default()
+    }
+}
+
+/// Tell one agent to move past stage barrier `barrier_index` (0-based stage counter).
+fn release_barrier_msg(agent_id: &str, barrier_index: u32) -> ControlMessage {
+    ControlMessage {
+        command: control_message::Command::ReleaseBarrier as i32,
+        agent_id: agent_id.to_string(), // only this agent forwards it
+        barrier_sequence: barrier_index, // stage index (0, 1, 2...)
+        ..Default::default()
+    }
+}
+
 // v0.7.11: Abort workload on all agents (controller failure, user interrupt, etc.)
 async fn abort_all_agents(
     agent_addrs: &[String],
@@ -1399,16 +1516,15 @@ async fn abort_all_agents(
     eprintln!("⚠️  Sending abort signal to all agents...");
 
     // v0.7.13: Transition active agents to Aborting state
-    for addr in agent_addrs {
-        if let Some(tracker) = agent_trackers.get_mut(addr) {
-            if matches!(
-                tracker.state,
-                ControllerAgentState::Ready
-                    | ControllerAgentState::Preparing
-                    | ControllerAgentState::Running
-            ) {
-                let _ = tracker.transition_to(ControllerAgentState::Aborting, "abort RPC sent");
-            }
+    // (trackers are keyed by agent id, so look at all of them, not at the addresses)
+    for tracker in agent_trackers.values_mut() {
+        if matches!(
+            tracker.state,
+            ControllerAgentState::Ready
+                | ControllerAgentState::Preparing
+                | ControllerAgentState::Running
+        ) {
+            let _ = tracker.transition_to(ControllerAgentState::Aborting, "abort RPC sent");
         }
     }
 
@@ -1439,7 +1555,48 @@ async fn abort_all_agents(
     .await;
 }
 
+/// Connect to an agent. A connection that fails is tried again a few times
+/// (`CONTROLLER_CONNECTION_RETRIES`, waiting 0.5 s, 1 s, 2 s): an agent that was started a
+/// moment ago may not be accepting yet, and a controller that started right after it must
+/// not fail with a bare "transport error" because of that.
 async fn mk_client(
+    target: &str,
+    insecure: bool,
+    ca_path: Option<&PathBuf>,
+    sni_domain: &str,
+    keepalive_interval_secs: u64,
+    keepalive_timeout_secs: u64,
+) -> Result<AgentClient<Channel>> {
+    let mut attempt = 0u32;
+    loop {
+        match mk_client_once(
+            target,
+            insecure,
+            ca_path,
+            sni_domain,
+            keepalive_interval_secs,
+            keepalive_timeout_secs,
+        )
+        .await
+        {
+            Ok(client) => return Ok(client),
+            Err(e) if attempt >= sai3_bench::constants::CONTROLLER_CONNECTION_RETRIES => {
+                return Err(e)
+            }
+            Err(e) => {
+                let wait = Duration::from_millis(500 << attempt);
+                debug!(
+                    "Connecting to {} failed ({:#}); trying again in {:?}",
+                    target, e, wait
+                );
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn mk_client_once(
     target: &str,
     insecure: bool,
     ca_path: Option<&PathBuf>,
@@ -2025,6 +2182,7 @@ async fn wait_for_shutdown_signal() -> &'static str {
 async fn run_preflight_validation(
     agent_clients: &mut [(String, AgentClient<Channel>)],
     config_yaml: &str,
+    limit: Duration,
 ) -> Result<()> {
     info!(
         "Running pre-flight validation on {} agents",
@@ -2044,7 +2202,19 @@ async fn run_preflight_validation(
             agent_id: agent_id.clone(),
         };
 
-        match client.pre_flight_validation(request).await {
+        // An agent that never answers must not stall the run: `limit` is the configured
+        // `distributed.agent_ready_timeout` (validation of a huge listing can be slow).
+        let answer = tokio::time::timeout(limit, client.pre_flight_validation(request))
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(format!(
+                    "agent {} did not answer the pre-flight validation within {}s \
+                     (distributed.agent_ready_timeout)",
+                    agent_id,
+                    limit.as_secs()
+                )))
+            });
+        match answer {
             Ok(response) => {
                 let result = response.into_inner();
 
@@ -2969,11 +3139,23 @@ async fn run_distributed_workload(
 
     // v0.8.26: Broadcast channel for sending control messages (like RELEASE_BARRIER) to all agents
     // Each agent task subscribes and filters for its agent_id
+    // One barrier release sends a message per agent in a single loop (plus GOODBYE), so the
+    // channel must hold more than the number of agents or releases not yet read are overwritten.
     let (tx_control_broadcast, _rx_control_broadcast) =
-        tokio::sync::broadcast::channel::<ControlMessage>(64);
+        tokio::sync::broadcast::channel::<ControlMessage>(control_broadcast_capacity(
+            agent_addrs.len(),
+        ));
 
     // v0.8.7: Calculate num_agents once outside the loop (avoid borrowing agent_addrs in async tasks)
     let num_agents = agent_addrs.len() as u32;
+
+    // v0.8.51: Extract ready_timeout from config before spawning tasks
+    // (also the limit for the pre-flight validation and for opening the stream to an agent)
+    let agent_ready_timeout_secs = config
+        .distributed
+        .as_ref()
+        .map(|d| d.agent_ready_timeout)
+        .unwrap_or(120);
 
     // v0.8.23: PRE-FLIGHT VALIDATION - Connect to all agents and validate before spawning streams
     info!(
@@ -3026,7 +3208,18 @@ async fn run_distributed_workload(
         println!("\n🔌 Agent Version Check");
         println!("━━━━━━━━━━━━━━━━━━━━━━");
         for (agent_id, client) in agent_clients.iter_mut() {
-            match client.ping(Empty {}).await {
+            let ping = tokio::time::timeout(
+                Duration::from_secs(sai3_bench::constants::CONTROLLER_PING_TIMEOUT_SECS),
+                client.ping(Empty {}),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(format!(
+                    "no answer within {}s",
+                    sai3_bench::constants::CONTROLLER_PING_TIMEOUT_SECS
+                )))
+            });
+            match ping {
                 Ok(resp) => {
                     let agent_ver = resp.into_inner().version;
                     if agent_ver == controller_version {
@@ -3042,8 +3235,9 @@ async fn run_distributed_workload(
                 Err(e) => {
                     println!("  ❌ {} — ping failed: {}", agent_id, e);
                     bail!(
-                        "Cannot reach agent {} — is sai3bench-agent running?",
-                        agent_id
+                        "Cannot reach agent {} — is sai3bench-agent running? (ping failed: {})",
+                        agent_id,
+                        e
                     );
                 }
             }
@@ -3096,7 +3290,12 @@ async fn run_distributed_workload(
     }
 
     // Run pre-flight validation on all connected agents
-    run_preflight_validation(&mut agent_clients, &config_yaml).await?;
+    run_preflight_validation(
+        &mut agent_clients,
+        &config_yaml,
+        Duration::from_secs(agent_ready_timeout_secs),
+    )
+    .await?;
 
     info!("Pre-flight validation passed - proceeding with workload execution");
 
@@ -3160,13 +3359,6 @@ async fn run_distributed_workload(
         info!("  Single-node mode: {} threads", config.concurrency);
     }
     info!("=================================");
-
-    // v0.8.51: Extract ready_timeout from config before spawning tasks
-    let agent_ready_timeout_secs = config
-        .distributed
-        .as_ref()
-        .map(|d| d.agent_ready_timeout)
-        .unwrap_or(120);
 
     // v0.8.61: Check if using YAML-driven stages (determines whether to send Phase 2 START)
     let using_yaml_stages = config
@@ -3264,7 +3456,12 @@ async fn run_distributed_workload(
         let mut rx_control_broadcast = tx_control_broadcast.subscribe(); // v0.8.26: For barrier release
         let agent_id_for_task = agent_id.clone(); // v0.8.26: For filtering broadcast messages
 
+        let tx_failure = tx.clone();
+        let agent_id_failure = agent_id.clone();
         let handle = tokio::spawn(async move {
+          // Whatever stops this agent's task early is reported to the main loop WITH the
+          // reason and the agent's name, so the run ends at once with a clear message.
+          let outcome: Result<(), anyhow::Error> = async {
             debug!("Connecting to agent at {}", addr);
 
             // Connect to agent
@@ -3285,11 +3482,20 @@ async fn run_distributed_workload(
             let (tx_control, rx_control) = tokio::sync::mpsc::channel::<ControlMessage>(32);
             let control_stream = ReceiverStream::new(rx_control);
 
-            let mut stream = client
-                .execute_workload(control_stream)
-                .await
-                .with_context(|| format!("execute_workload on agent {}", addr))?
-                .into_inner();
+            let mut stream = tokio::time::timeout(
+                tokio::time::Duration::from_secs(agent_ready_timeout_secs),
+                client.execute_workload(control_stream),
+            )
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "agent {} did not accept the workload stream within {}s (distributed.agent_ready_timeout)",
+                    addr,
+                    agent_ready_timeout_secs
+                )
+            })?
+            .with_context(|| format!("execute_workload on agent {}", addr))?
+            .into_inner();
 
             debug!("Agent {} bidirectional stream opened", addr);
 
@@ -3346,12 +3552,9 @@ async fn run_distributed_workload(
                                 break;
                             }
                         } else if stats.status == 3 {
-                            // ERROR
-                            return Err(anyhow!(
-                                "Agent {} rejected config: {}",
-                                agent_id,
-                                stats.error_message
-                            ));
+                            // ERROR: hand the agent's own message to the main loop and stop.
+                            let _ = tx.send(stats);
+                            return Ok(());
                         } else {
                             // Unexpected status during startup - forward and continue
                             let _ = tx.send(stats);
@@ -3359,7 +3562,10 @@ async fn run_distributed_workload(
                     }
                     Ok(Ok(None)) => {
                         // Stream ended unexpectedly
-                        return Err(anyhow!("Agent {} stream ended before READY", agent_id));
+                        return Err(anyhow!(
+                            "Agent {} closed its stream before it answered READY",
+                            agent_id
+                        ));
                     }
                     Ok(Err(e)) => {
                         // gRPC error
@@ -3374,7 +3580,7 @@ async fn run_distributed_workload(
 
             if !ready_received {
                 return Err(anyhow!(
-                    "Agent {} did not send READY within {}s",
+                    "Agent {} did not send READY within {}s (distributed.agent_ready_timeout)",
                     agent_id,
                     ready_timeout.as_secs()
                 ));
@@ -3423,6 +3629,9 @@ async fn run_distributed_workload(
 
             // v0.7.6: Forward messages immediately as they arrive (don't wait for stream completion)
             let mut stats_count = 0;
+            // The agent has said its last word (completed, failed or aborted), or the
+            // controller has said goodbye: only then may the stream end without an error.
+            let mut stream_may_end = false;
             let tx_control_for_loop = tx_control.clone(); // v0.8.26: Clone for use in loop
             let stream_result: Result<(), anyhow::Error> = async {
                 loop {
@@ -3435,6 +3644,9 @@ async fn run_distributed_workload(
                                     debug!("Agent {} sent stats update #{}: {} ops, {} bytes", addr, stats_count,
                                            stats_result.get_ops + stats_result.put_ops + stats_result.meta_ops,
                                            stats_result.get_bytes + stats_result.put_bytes);
+                                    if stats_result.completed || stats_result.status == 3 || stats_result.status == 4 || stats_result.status == 5 {
+                                        stream_may_end = true;
+                                    }
                                     // BUG FIX v0.8.3: unbounded_channel uses send() not send().await
                                     if let Err(e) = tx.send(stats_result) {
                                         error!("Failed to forward stats from agent {}: {}", addr, e);
@@ -3442,12 +3654,23 @@ async fn run_distributed_workload(
                                     }
                                 }
                                 Ok(None) => {
-                                    // Stream ended normally
+                                    if !stream_may_end {
+                                        // The agent closed the stream without saying it was done:
+                                        // nothing more will ever come from it.
+                                        return Err(anyhow::anyhow!(
+                                            "the agent closed its stream before it reported completion"
+                                        ));
+                                    }
                                     debug!("Agent {} stream ended normally", addr);
                                     break;
                                 }
                                 Err(e) => {
-                                    return Err(anyhow::anyhow!("Stream error: {}", e));
+                                    // Plain words first; the technical text (often just "h2 protocol
+                                    // error: error reading a body from connection") after it.
+                                    return Err(anyhow::anyhow!(
+                                        "the agent stopped or the connection to it was lost ({})",
+                                        e
+                                    ));
                                 }
                             }
                         }
@@ -3469,6 +3692,7 @@ async fn run_distributed_workload(
                                         // The agent will close the stream, and we should exit gracefully
                                         if control_msg.command == pb::iobench::control_message::Command::Goodbye as i32 {
                                             debug!("Agent {} received GOODBYE - exiting stream loop", agent_id_for_task);
+                                            stream_may_end = true;
                                             break;
                                         }
                                     }
@@ -3518,7 +3742,7 @@ async fn run_distributed_workload(
                     completed: true,
                     final_summary: None,
                     status: 3, // ERROR
-                    error_message: format!("Agent workload failed: {}", e),
+                    error_message: format!("{}", e),
                     in_prepare_phase: false,
                     prepare_objects_created: 0,
                     prepare_objects_total: 0,
@@ -3557,6 +3781,13 @@ async fn run_distributed_workload(
                 );
             }
             Ok::<(), anyhow::Error>(())
+          }
+          .await;
+          if let Err(ref e) = outcome {
+              error!("Agent {}: {:#}", agent_id_failure, e);
+              let _ = tx_failure.send(agent_failure_stats(&agent_id_failure, format!("{:#}", e)));
+          }
+          outcome
         });
 
         stream_handles.push(handle);
@@ -3570,8 +3801,9 @@ async fn run_distributed_workload(
     let mut agent_trackers: std::collections::HashMap<String, AgentTracker> =
         std::collections::HashMap::new();
 
-    // Initialize trackers for all expected agents (agent_addrs are "host:port" strings)
-    for agent_id in agent_addrs {
+    // Initialize trackers for all expected agents, keyed by the id the agent reports under
+    // (so a missing or failing agent is named by its id in every message)
+    for agent_id in &ids {
         agent_trackers.insert(agent_id.clone(), AgentTracker::new(agent_id.clone()));
     }
 
@@ -3592,7 +3824,11 @@ async fn run_distributed_workload(
     eprintln!("⏳ Waiting for agents to validate configuration...");
     // v0.7.11: Robust startup with retries - scale timeout with agent count
     // Give agents multiple chances to respond (30s base + 5s per agent)
-    let startup_timeout_secs = 30 + (agent_addrs.len() as u64 * 5);
+    // The per-agent `agent_ready_timeout` (which names the slow agent) must be able to end the
+    // wait before this overall limit does, so the limit is never below it.
+    let startup_timeout_secs = (sai3_bench::constants::CONTROLLER_STARTUP_BASE_SECS
+        + (agent_addrs.len() as u64 * sai3_bench::constants::CONTROLLER_STARTUP_PER_AGENT_SECS))
+        .max(agent_ready_timeout_secs + sai3_bench::constants::CONTROLLER_STARTUP_MARGIN_SECS);
     let startup_timeout = tokio::time::Duration::from_secs(startup_timeout_secs);
     let startup_deadline = tokio::time::Instant::now() + startup_timeout;
 
@@ -3600,10 +3836,18 @@ async fn run_distributed_workload(
     let mut progress_interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
     progress_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // A quick stage can report its barrier (with its stage summary) while other agents are
+    // still starting up. Those messages are kept and handled first by the main loop.
+    let mut startup_backlog: std::collections::VecDeque<LiveStats> =
+        std::collections::VecDeque::new();
+
     // v0.7.13: Wait for READY/ERROR status from all agents with state tracking
     'startup: loop {
         tokio::select! {
             Some(stats) = rx_stats.recv() => {
+                if stats.at_barrier || stats.stage_summary.is_some() {
+                    startup_backlog.push_back(stats.clone());
+                }
                 // Get or create tracker for this agent
                 let tracker = agent_trackers
                     .entry(stats.agent_id.clone())
@@ -3752,7 +3996,7 @@ async fn run_distributed_workload(
 
     if !failed_agents.is_empty() {
         eprintln!(
-            "\n❌ {} agent(s) failed configuration validation:",
+            "\n❌ {} agent(s) failed during startup (configuration or first stage):",
             failed_agents.len()
         );
         for (agent_id, error_msg_opt) in &failed_agents {
@@ -3782,7 +4026,7 @@ async fn run_distributed_workload(
         )
         .await;
 
-        anyhow::bail!("{} agent(s) failed startup validation", failed_agents.len());
+        anyhow::bail!("{} agent(s) failed during startup", failed_agents.len());
     }
 
     let ready_count = agent_trackers
@@ -3803,7 +4047,7 @@ async fn run_distributed_workload(
                 .iter()
                 .any(|s| s.barrier.is_some());
             if distributed_config.barrier_sync.enabled || has_stage_barriers {
-                let agent_ids: Vec<String> = agent_addrs.to_vec();
+                let agent_ids: Vec<String> = ids.clone(); // the ids agents report under
                 // Use default phase config (prepare) for initialization
                 // Specific phase configs will be used in wait_for_barrier() calls
                 let default_config = distributed_config.barrier_sync.get_phase_config("prepare");
@@ -3852,7 +4096,10 @@ async fn run_distributed_workload(
     }
 
     // v0.7.13: Show countdown to coordinated start (suspend progress bar during countdown)
-    if total_delay_secs > 0 {
+    // Only for the legacy format. With YAML-driven stages the agents start their first stage
+    // as soon as they have the config (no start time is sent), so a countdown here would only
+    // keep this loop from reading, and releasing, their first barrier for ~10 s.
+    if total_delay_secs > 0 && !using_yaml_stages {
         progress_bar.suspend(|| {
             for remaining in (1..=total_delay_secs).rev() {
                 eprint!("\r⏳ Starting in {}s...  ", remaining);
@@ -3895,7 +4142,7 @@ async fn run_distributed_workload(
     //   - Warn after 60s (agents should send updates every 0.5s normally)
     //   - Mark disconnected after 10 minutes (truly dead, not just slow)
     let timeout_warn_secs = 60.0; // Warn after 1 minute (yellow flag)
-    let timeout_dead_secs = 600.0; // Mark dead after 10 minutes (red flag)
+    let timeout_dead_secs = sai3_bench::constants::CONTROLLER_AGENT_SILENCE_TIMEOUT_SECS as f64; // red flag: the run is stopped
 
     // v0.7.5: Collect final summaries for persistence (extracted from completed LiveStats messages)
     let mut agent_summaries: Vec<WorkloadSummary> = Vec::new();
@@ -3963,6 +4210,8 @@ async fn run_distributed_workload(
     // v0.8.9: Track stage for transition detection (replaces was_in_prepare_phase)
     let mut last_stage = WorkloadStage::StageUnknown;
     let mut last_stage_name = String::new();
+    // Figures of the stage with the highest number whose results are complete
+    let mut last_figures: Option<(u32, StageFigures)> = None;
     let mut stage_elapsed_s: f64 = 0.0;
 
     // v0.8.4: Track prepare phase high-water marks (never decrease during prepare)
@@ -3977,41 +4226,25 @@ async fn run_distributed_workload(
     // This prevents race condition where display and perf_log both call aggregate()
     let mut last_aggregate: Option<AggregateStats> = None;
 
+    // Wall-clock time of the run, for the saved metadata (the agents' own elapsed times include
+    // earlier stages and padding).
+    let run_wall_start = std::time::Instant::now();
+
     // Reset controller perf-log elapsed timing at workload start (after countdown)
     perf_log_tracker.reset_for_stage();
+
+    // Set when the run cannot go on (an agent is gone for good): handled after the loop.
+    let mut fatal_agent_failure: Option<String> = None;
+    // Messages the startup wait set aside are handled before anything new.
+    let mut pending_stats = startup_backlog;
 
     // Process live stats stream
     loop {
         // v0.7.13: Check for stalled agents (timeout detection) using agent_trackers
-        let mut any_disconnected = false;
-        for tracker in agent_trackers.values_mut() {
-            if tracker.is_terminal() {
-                continue; // Skip terminal states (Completed, Failed, Disconnected)
-            }
-
-            if !tracker.is_active() {
-                continue; // Skip non-active states (not Preparing/Running)
-            }
-
-            let elapsed = tracker.time_since_last_seen().as_secs_f64();
-            if elapsed >= timeout_dead_secs {
-                if tracker.state != ControllerAgentState::Disconnected {
-                    error!(
-                        "❌ Agent {} STALLED (no updates for {:.1}s) - marking as DISCONNECTED",
-                        tracker.agent_id, elapsed
-                    );
-                    let _ = tracker.transition_to(ControllerAgentState::Disconnected, "timeout");
-                    // BUG FIX v0.8.3: Do NOT mark as completed - disconnected != completed!
-                    // Previous code called mark_completed() here, causing early exit when all agents timed out
-                    // Now: disconnected agents don't count toward all_completed() check
-                    any_disconnected = true;
-                }
-            } else if elapsed >= timeout_warn_secs {
-                warn!(
-                    "⚠️  Agent {} delayed: no updates for {:.1}s",
-                    tracker.agent_id, elapsed
-                );
-            }
+        let (any_disconnected, silent_agent) =
+            check_agent_silence(&mut agent_trackers, timeout_warn_secs, timeout_dead_secs);
+        if silent_agent.is_some() {
+            fatal_agent_failure = silent_agent;
         }
 
         // Update progress bar if we detected any disconnections
@@ -4027,8 +4260,17 @@ async fn run_distributed_workload(
             ));
         }
 
+        if fatal_agent_failure.is_some() {
+            break;
+        }
+
         tokio::select! {
-            stats_opt = rx_stats.recv() => {
+            stats_opt = async {
+                match pending_stats.pop_front() {
+                    Some(stats) => Some(stats),
+                    None => rx_stats.recv().await,
+                }
+            } => {
                 match stats_opt {
                     Some(mut stats) => {
                         // v0.7.13: Update tracker for this agent
@@ -4064,8 +4306,8 @@ async fn run_distributed_workload(
                                 bytes_written: stats.put_bytes,
                                 errors_encountered: 0,  // Not tracked in LiveStats
                                 operations_completed: stats.get_ops + stats.put_ops + stats.meta_ops,
-                                current_throughput: if stats.elapsed_s > 0.0 {
-                                    (stats.get_ops + stats.put_ops) as f64 / stats.elapsed_s
+                                current_throughput: if stats.stage_elapsed_s > 0.0 {
+                                    (stats.get_ops + stats.put_ops) as f64 / stats.stage_elapsed_s
                                 } else { 0.0 },
                                 phase_elapsed_ms: (stats.stage_elapsed_s * 1000.0) as u64,
                                 objects_deleted: if current_stage == WorkloadStage::StageCleanup {
@@ -4110,22 +4352,7 @@ async fn run_distributed_workload(
                                     // Send RELEASE_BARRIER to all agents via broadcast
                                     // Each agent task filters for messages matching its agent_id
                                     for agent_id in &barrier_info.ready_agents {
-                                        let release_msg = pb::iobench::ControlMessage {
-                                            command: pb::iobench::control_message::Command::ReleaseBarrier as i32,
-                                            config_yaml: String::new(),
-                                            ack_sequence: 0,
-                                            agent_id: agent_id.clone(),  // Specific agent
-                                            path_prefix: String::new(),
-                                            shared_storage: false,
-                                            start_timestamp_ns: 0,
-                                            agent_index: 0,
-                                            num_agents: 0,
-                                            barrier_name: String::new(),  // EMPTY - not used
-                                            barrier_sequence: barrier_info.barrier_index,  // Stage index (0, 1, 2...)
-                                            target_stage_index: 0,    // v0.8.60: For SYNC_STATE
-                                            target_stage_name: String::new(),
-                                            ready_for_next: false,
-                                        };
+                                        let release_msg = release_barrier_msg(agent_id, barrier_info.barrier_index);
                                         // Use broadcast - all agent tasks receive, but only matching one forwards
                                         if let Err(e) = tx_control_broadcast.send(release_msg) {
                                             warn!("Failed to broadcast RELEASE_BARRIER for agent {}: {}", agent_id, e);
@@ -4136,37 +4363,51 @@ async fn run_distributed_workload(
                                     bm.clear_barrier(barrier_index);
                                 }
                             }
+                        } else if stats.at_barrier {
+                            // No barrier is configured (neither `barrier_sync.enabled` nor a stage
+                            // `barrier:` block): stages are NOT synchronised between agents. The
+                            // agent waits at the end of every stage for a release, so release it
+                            // at once. (Without this the run would stall after the first stage.)
+                            let barrier_index = stats.barrier_sequence;
+                            debug!("No barrier configured: releasing agent {} from stage barrier {} at once",
+                                   stats.agent_id, barrier_index);
+                            if let Err(e) = tx_control_broadcast.send(release_barrier_msg(&stats.agent_id, barrier_index)) {
+                                warn!("Failed to broadcast RELEASE_BARRIER for agent {}: {}", stats.agent_id, e);
+                            }
+                        }
 
-                            // v0.8.27: Collect stage summary if present
-                            if let Some(stage_sum) = stats.stage_summary.take() {
-                                let stage_key = (stage_sum.stage_index, stage_sum.stage_name.clone());
-                                info!("Received stage summary from agent '{}' for stage {}: '{}' ({} GET, {} PUT, {} META ops)",
-                                      stats.agent_id, stage_sum.stage_index, stage_sum.stage_name,
-                                      stage_sum.get_ops, stage_sum.put_ops, stage_sum.meta_ops);
+                        // v0.8.27: Collect stage summary if present
+                        if let Some(stage_sum) = stats.stage_summary.take() {
+                            let stage_key = (stage_sum.stage_index, stage_sum.stage_name.clone());
+                            info!("Received stage summary from agent '{}' for stage {}: '{}' ({} GET, {} PUT, {} META ops)",
+                                  stats.agent_id, stage_sum.stage_index, stage_sum.stage_name,
+                                  stage_sum.get_ops, stage_sum.put_ops, stage_sum.meta_ops);
 
-                                // Collect summaries for this stage (with agent_id for proper attribution)
-                                stage_summaries.entry(stage_key.clone())
-                                    .or_default()
-                                    .push((stats.agent_id.clone(), stage_sum));
+                            // Collect summaries for this stage (with agent_id for proper attribution)
+                            stage_summaries.entry(stage_key.clone())
+                                .or_default()
+                                .push((stats.agent_id.clone(), stage_sum));
 
-                                // Check if all agents have reported for this stage
-                                if let Some(summaries) = stage_summaries.get(&stage_key) {
-                                    if summaries.len() >= expected_agents && !stages_written.contains(&stage_key) {
-                                        info!("All {} agents reported for stage {} '{}' - writing TSV immediately",
-                                              expected_agents, stage_key.0, stage_key.1);
+                            // Check if all agents have reported for this stage
+                            if let Some(summaries) = stage_summaries.get(&stage_key) {
+                                if summaries.len() >= expected_agents && !stages_written.contains(&stage_key) {
+                                    info!("All {} agents reported for stage {} '{}' - writing TSV immediately",
+                                          expected_agents, stage_key.0, stage_key.1);
 
-                                        // Write per-stage TSV
-                                        let stage_tsv_name = format!("{:02}_{}_results.tsv", stage_key.0 + 1, stage_key.1);
-                                        let stage_tsv_path = results_dir.path().join(&stage_tsv_name);
+                                    // Write per-stage TSV
+                                    let stage_tsv_name = format!("{:02}_{}_results.tsv", stage_key.0 + 1, stage_key.1);
+                                    let stage_tsv_path = results_dir.path().join(&stage_tsv_name);
 
-                                        match write_stage_summary_tsv(&stage_tsv_path, summaries) {
-                                            Ok(_) => {
-                                                info!("✓ Stage results written: {}", stage_tsv_name);
-                                                stages_written.insert(stage_key.clone());
+                                    match write_stage_summary_tsv(&stage_tsv_path, summaries) {
+                                        Ok(figures) => {
+                                            info!("✓ Stage results written: {}", stage_tsv_name);
+                                            if last_figures.as_ref().is_none_or(|(stage, _)| *stage <= stage_key.0) {
+                                                last_figures = Some((stage_key.0, figures));
                                             }
-                                            Err(e) => {
-                                                error!("Failed to write stage TSV '{}': {}", stage_tsv_name, e);
-                                            }
+                                            stages_written.insert(stage_key.clone());
+                                        }
+                                        Err(e) => {
+                                            error!("Failed to write stage TSV '{}': {}", stage_tsv_name, e);
                                         }
                                     }
                                 }
@@ -4321,8 +4562,11 @@ async fn run_distributed_workload(
                             max_prepare_created = 0;
                             max_prepare_total = 0;
 
-                            // v0.8.25: Wait for prepare barrier if enabled
-                            if let Some(ref mut bm) = barrier_manager {
+                            // v0.8.25: Wait for prepare barrier if enabled.
+                            // Not with YAML-driven stages: their barriers are released from this loop
+                            // (RELEASE_BARRIER), and waiting here would stop this very loop from
+                            // reading the stats that release them.
+                            if let (false, Some(bm)) = (using_yaml_stages, barrier_manager.as_mut()) {
                                 if let Some(ref distributed_config) = config.distributed {
                                     eprintln!("\n🔄 Prepare phase complete - synchronizing agents at barrier...");
                                     progress_bar.suspend(|| {
@@ -4388,10 +4632,9 @@ async fn run_distributed_workload(
 
                             // v0.8.1: Save partial results before aborting
                             // Aggregate whatever stats we have so far for diagnostic purposes
-                            let partial_stats = aggregator.aggregate();
 
                             // Finalize results directory with partial data
-                            if let Err(e) = results_dir.finalize(partial_stats.elapsed_s) {
+                            if let Err(e) = results_dir.finalize(run_wall_start.elapsed().as_secs_f64()) {
                                 error!("Failed to finalize results directory: {}", e);
                             }
 
@@ -4435,10 +4678,9 @@ async fn run_distributed_workload(
                         // v0.7.5: Extract final summary if completed successfully
                         if stats.completed {
                             let _ = tracker.transition_to(ControllerAgentState::Completed, "workload completed");
-                            aggregator.mark_completed(&stats.agent_id);
 
                             // Extract and store final summary for persistence
-                            if let Some(summary) = stats.final_summary {
+                            if let Some(summary) = stats.final_summary.take() {
                                 debug!("Collected final summary from agent {}", summary.agent_id);
                                 agent_summaries.push(summary);
                             } else {
@@ -4446,10 +4688,12 @@ async fn run_distributed_workload(
                             }
 
                             // v0.7.9: Extract and store prepare summary for persistence
-                            if let Some(prep_summary) = stats.prepare_summary {
+                            if let Some(prep_summary) = stats.prepare_summary.take() {
                                 debug!("Collected prepare summary from agent {}", prep_summary.agent_id);
                                 prepare_summaries.push(prep_summary);
                             }
+                            // The final message has the final figures (and says that the agent has completed).
+                            aggregator.update(stats);
                         } else {
                             // Regular update (not completed yet)
                             aggregator.update(stats);
@@ -4542,8 +4786,21 @@ async fn run_distributed_workload(
                         }
                     }
                     None => {
-                        // Channel closed - all agent streams finished
-                        warn!("Stats channel closed unexpectedly - all agent streams ended");
+                        // Channel closed - all agent streams finished. That is only right
+                        // when every agent has finished; otherwise some agent is missing.
+                        let unfinished: Vec<String> = agent_trackers
+                            .values()
+                            .filter(|t| t.state != ControllerAgentState::Completed)
+                            .map(|t| format!("{} ({:?})", t.agent_id, t.state))
+                            .collect();
+                        if !unfinished.is_empty() {
+                            fatal_agent_failure = Some(format!(
+                                "All agent streams ended but these agents never reported completion: {}",
+                                unfinished.join(", ")
+                            ));
+                        } else {
+                            warn!("Stats channel closed unexpectedly - all agent streams ended");
+                        }
                         break;
                     }
                 }
@@ -4611,7 +4868,7 @@ async fn run_distributed_workload(
                     put_p99_us: agg.put_p99_us as u64,
 
                     meta_ops: 0,  // META not windowed in aggregate
-                    meta_iops: if agg.elapsed_s > 0.0 { agg.total_meta_ops as f64 / agg.elapsed_s } else { 0.0 },
+                    meta_iops: if agg.stage_elapsed_s > 0.0 { agg.total_meta_ops as f64 / agg.stage_elapsed_s } else { 0.0 },
                     meta_mean_us: agg.meta_mean_us as u64,
                     meta_p50_us: agg.meta_p50_us as u64,
                     meta_p90_us: agg.meta_p90_us as u64,
@@ -4703,6 +4960,32 @@ async fn run_distributed_workload(
                 anyhow::bail!("Interrupted by {}", sig);
             }
         }
+    }
+
+    // An agent is gone for good (silent for too long, or every stream ended without it
+    // finishing): keep what was measured, stop the other agents and exit with the reason.
+    if let Some(reason) = fatal_agent_failure {
+        progress_bar.finish_with_message(format!("❌ {}", reason));
+        if let Err(e) = results_dir.finalize(run_wall_start.elapsed().as_secs_f64()) {
+            error!("Failed to finalize results directory: {}", e);
+        }
+        let status_summary = check_test_status(&agent_trackers, &agent_summaries);
+        if let Err(e) = write_test_status(&results_dir, &status_summary) {
+            error!("Failed to write STATUS.txt: {}", e);
+        }
+        if let Err(e) = print_test_status(&status_summary, &mut results_dir) {
+            error!("Failed to print test status: {}", e);
+        }
+        eprintln!("Partial results saved to: {}", results_dir.path().display());
+        abort_all_agents(
+            agent_addrs,
+            &mut agent_trackers,
+            insecure,
+            agent_ca,
+            agent_domain,
+        )
+        .await;
+        anyhow::bail!("{}", reason);
     }
 
     // v0.8.29: Send GOODBYE to all agents before disconnecting
@@ -4838,32 +5121,33 @@ async fn run_distributed_workload(
     }
 
     // v0.7.5: Print live aggregate stats for immediate visibility
+    // The figures are those of the LAST stage, taken from its results file: counters restart with every stage, and the
+    // live messages are only snapshots.
     println!("=== Live Aggregate Stats (from streaming) ===");
-    println!(
-        "Total operations: {} GET, {} PUT, {} META",
-        final_stats.total_get_ops, final_stats.total_put_ops, final_stats.total_meta_ops
-    );
-    println!(
-        "GET: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
-        final_stats.total_get_ops as f64 / final_stats.elapsed_s,
-        format_bandwidth(final_stats.total_get_bytes, final_stats.elapsed_s),
-        final_stats.get_mean_us,
-        final_stats.get_p50_us,
-        final_stats.get_p95_us
-    );
-    println!(
-        "PUT: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
-        final_stats.total_put_ops as f64 / final_stats.elapsed_s,
-        format_bandwidth(final_stats.total_put_bytes, final_stats.elapsed_s),
-        final_stats.put_mean_us,
-        final_stats.put_p50_us,
-        final_stats.put_p95_us
-    );
-    println!(
-        "META: {:.0} ops/s (mean: {:.0}µs)",
-        final_stats.total_meta_ops as f64 / final_stats.elapsed_s,
-        final_stats.meta_mean_us
-    );
+    if let Some((_, f)) = &last_figures {
+        println!("(totals and rates: the last stage, '{}')", f.stage_name);
+        println!(
+            "Total operations: {} GET, {} PUT, {} META",
+            f.get.ops, f.put.ops, f.meta.ops
+        );
+        for (name, op) in [("GET", &f.get), ("PUT", &f.put)] {
+            println!(
+                "{name}: {:.0} ops/s, {} (mean: {:.0}µs, p50: {:.0}µs, p95: {:.0}µs)",
+                per_second(op.ops, f.seconds),
+                format_bandwidth(op.bytes, f.seconds),
+                op.mean_us,
+                op.p50_us,
+                op.p95_us
+            );
+        }
+        println!(
+            "META: {:.0} ops/s (mean: {:.0}µs)",
+            per_second(f.meta.ops, f.seconds),
+            f.meta.mean_us
+        );
+    } else {
+        println!("No stage has complete results, so there are no totals and rates to show.");
+    }
 
     // v0.7.11: Display CPU utilization summary if available
     if final_stats.cpu_total_percent > 0.0 {
@@ -4876,7 +5160,9 @@ async fn run_distributed_workload(
         );
     }
 
-    println!("Elapsed: {:.2}s", final_stats.elapsed_s);
+    if let Some((_, f)) = &last_figures {
+        println!("Stage elapsed: {:.2}s", f.seconds);
+    }
     println!();
 
     // v0.7.5: Write per-agent results and create consolidated TSV with histogram aggregation
@@ -5002,7 +5288,7 @@ async fn run_distributed_workload(
     }
 
     // Finalize results directory with elapsed time from final stats
-    results_dir.finalize(final_stats.elapsed_s)?;
+    results_dir.finalize(run_wall_start.elapsed().as_secs_f64())?;
 
     // v0.8.90: Write populate ledger (always-on, regardless of enable_metadata_cache)
     // Per-agent rows + one AGGREGATE row, works for both YAML-stage and legacy modes.
@@ -5967,10 +6253,12 @@ fn create_consolidated_prepare_tsv(
 ///
 /// v0.8.28: Now writes per-bucket rows matching legacy results.tsv format
 /// with size_bucket, bucket_idx, avg_bytes, max_us, etc.
+///
+/// Returns the figures of the stage, so that the screen shows what the file says.
 fn write_stage_summary_tsv(
     path: &std::path::Path,
     summaries_with_agent: &[(String, StageSummary)],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<StageFigures> {
     use hdrhistogram::serialization::Deserializer;
     use hdrhistogram::Histogram;
     use sai3_bench::constants::NUM_BUCKETS;
@@ -6151,7 +6439,7 @@ fn write_stage_summary_tsv(
     )?;
 
     // Aggregate "ALL" rows (bucket_idx 97/98/99 for sorting after per-bucket rows)
-    collect_aggregate_row(
+    let meta = collect_aggregate_row(
         &mut rows,
         "META",
         97,
@@ -6160,7 +6448,7 @@ fn write_stage_summary_tsv(
         total_meta_bytes,
         max_wall_seconds,
     )?;
-    collect_aggregate_row(
+    let get = collect_aggregate_row(
         &mut rows,
         "GET",
         98,
@@ -6169,7 +6457,7 @@ fn write_stage_summary_tsv(
         total_get_bytes,
         max_wall_seconds,
     )?;
-    collect_aggregate_row(
+    let put = collect_aggregate_row(
         &mut rows,
         "PUT",
         99,
@@ -6215,7 +6503,13 @@ fn write_stage_summary_tsv(
         (total_get_bytes + total_put_bytes) as f64 / 1_048_576.0
     );
 
-    Ok(())
+    Ok(StageFigures {
+        stage_name: stage_name.clone(),
+        seconds: max_wall_seconds,
+        get,
+        put,
+        meta,
+    })
 }
 
 /// Create consolidated results.tsv from agent histograms (v0.6.4)
@@ -6536,7 +6830,7 @@ fn collect_aggregate_row(
     total_ops: u64,
     total_bytes: u64,
     wall_seconds: f64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<OpFigures> {
     // Combine all size bucket histograms
     const MIN: u64 = 1;
     const MAX: u64 = 3_600_000_000;
@@ -6552,7 +6846,7 @@ fn collect_aggregate_row(
 
     let count = combined.len();
     if count == 0 {
-        return Ok(());
+        return Ok(OpFigures::default());
     }
 
     // Calculate percentiles from combined histogram
@@ -6590,7 +6884,13 @@ fn collect_aggregate_row(
     );
 
     rows.push((bucket_idx, row));
-    Ok(())
+    Ok(OpFigures {
+        ops: count,
+        bytes: total_bytes,
+        mean_us,
+        p50_us,
+        p95_us,
+    })
 }
 
 // Note: detect_shared_storage() and is_shared_uri() functions removed.
@@ -6685,7 +6985,74 @@ async fn validate_workload_config(config: &sai3_bench::config::Config) -> Result
 // v0.8.22: Unit tests for per-agent multi_endpoint override
 #[cfg(test)]
 mod tests {
+    use super::*;
     use sai3_bench::config::Config;
+
+    fn tracker_silent_for(id: &str, state: ControllerAgentState, secs: u64) -> AgentTracker {
+        let mut t = AgentTracker::new(id.to_string());
+        t.state = state;
+        t.last_seen = Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("clock far enough from its origin");
+        t
+    }
+
+    /// An agent that was accepted and has said nothing for longer than the limit is reported
+    /// by name, whatever it was doing (also while waiting at a barrier, state Running).
+    #[test]
+    fn silent_agent_is_named_and_marked_disconnected() {
+        for state in [
+            ControllerAgentState::Ready,
+            ControllerAgentState::Preparing,
+            ControllerAgentState::Running,
+            ControllerAgentState::Cleaning,
+        ] {
+            let mut trackers = HashMap::new();
+            trackers.insert("a1".to_string(), tracker_silent_for("a1", state, 700));
+            trackers.insert(
+                "a2".to_string(),
+                tracker_silent_for("a2", ControllerAgentState::Running, 1),
+            );
+            let (any, reason) = check_agent_silence(&mut trackers, 60.0, 600.0);
+            assert!(any, "{state:?}");
+            let reason = reason.expect("a reason");
+            assert!(reason.contains("Agent a1") && !reason.contains("a2"), "{reason}");
+            assert_eq!(trackers["a1"].state, ControllerAgentState::Disconnected);
+            assert_eq!(trackers["a2"].state, ControllerAgentState::Running);
+        }
+    }
+
+    /// The limit is on silence, not on the length of the work: an agent that keeps reporting
+    /// is never cut off, however long its stage has been running; finished agents are never silent.
+    #[test]
+    fn reporting_or_finished_agents_are_never_reported_silent() {
+        let mut trackers = HashMap::new();
+        trackers.insert(
+            "busy".to_string(),
+            tracker_silent_for("busy", ControllerAgentState::Running, 30),
+        );
+        trackers.insert(
+            "done".to_string(),
+            tracker_silent_for("done", ControllerAgentState::Completed, 100_000),
+        );
+        trackers.insert(
+            "failed".to_string(),
+            tracker_silent_for("failed", ControllerAgentState::Failed, 100_000),
+        );
+        let (any, reason) = check_agent_silence(&mut trackers, 60.0, 600.0);
+        assert!(!any && reason.is_none());
+    }
+
+    /// Releasing every agent of a barrier in one loop must fit in the channel.
+    #[test]
+    fn control_channel_holds_a_release_for_every_agent() {
+        for agents in [1usize, 2, 63, 64, 65, 500, 5000] {
+            assert!(
+                control_broadcast_capacity(agents) > agents + 1,
+                "{agents} agents: room for a release each plus GOODBYE"
+            );
+        }
+    }
 
     /// Test that per-agent multi_endpoint override correctly replaces global config
     #[test]

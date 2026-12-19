@@ -16,6 +16,7 @@ pub mod constants; // Central constants and defaults (v0.8.0+)
 pub mod cpu_monitor;
 pub mod data_gen_pool; // Thread-local data generator pool for 50+ GB/s performance (v0.8.20+)
 pub mod directory_tree; // Directory structure generation (width/depth model)
+pub mod job_gate; // Stops a distributed job for real: no operation starts any more, the last ones are waited for
 pub mod live_stats; // Live stats tracking for distributed execution (v0.7.5+)
 
 #[cfg(test)]
@@ -26,9 +27,11 @@ pub mod metrics; // Shared metrics infrastructure (v0.5.1+)
 pub mod multiprocess; // Multi-process scaling for parallel I/O (v0.7.3+)
 pub mod multiruntime; // Multi-runtime scaling with separate tokio runtimes (v0.7.3+)
 pub mod oplog_merge; // Op-log merging for multi-worker execution (v0.7.3+)
+pub mod object_order; // Order of operations on one object (replay)
 pub mod oplog_session; // One op-log session per long-lived process (agent) (v0.9.0)
 pub mod perf_log; // Performance log for time-series metrics (v0.8.15+)
 pub mod populate_ledger; // Always-on prepare object count/size ledger (v0.8.90+)
+pub mod precise_timer; // One shared precise timer for replay
 pub mod preflight; // Pre-flight validation for filesystem and object storage (v0.8.23+)
 pub mod prepare; // Prepare phase: object pre-population and directory trees (v0.7.2+)
 pub mod rate_controller; // I/O rate control (v0.7.1+)

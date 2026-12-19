@@ -2140,24 +2140,25 @@ where
 ///
 /// Controls how replay mode handles situations where the target system
 /// cannot sustain the recorded I/O rate. When lag exceeds the threshold,
-/// replay switches to best-effort mode (issuing ops as fast as possible
-/// without timing). If mode flapping is detected (oscillating between
-/// normal and best-effort), replay exits gracefully.
+/// replay reports best-effort mode (a status: an operation never starts before its scheduled
+/// time in either mode, and a late one starts at once). If mode flapping is detected (oscillating between
+/// normal and best-effort), replay stays in best-effort mode and finishes the log.
 ///
 /// # Example
 /// ```yaml
 /// replay:
 ///   lag_threshold: 5s      # Switch to best-effort when 5s behind
 ///   recovery_threshold: 1s # Switch back to normal when caught up to 1s
-///   max_flaps_per_minute: 3 # Exit if mode changes 3+ times per minute
-///   drain_timeout: 10s     # Wait 10s for in-flight ops on exit
+///   max_flaps_per_minute: 3 # Stay in best-effort mode after more than 3 mode switches a minute
+///   drain_timeout: 10s     # When the replay ends early, wait 10s for running ops
 ///   max_concurrent: 1000   # Maximum concurrent operations
 /// ```
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayConfig {
     /// Lag threshold before switching to best-effort mode
-    /// When the gap between scheduled time and wall clock exceeds this,
-    /// timing constraints are abandoned and ops are issued immediately.
+    /// When the lag (actual start minus scheduled start) exceeds this, the replay reports
+    /// best-effort mode. It is a status: operations never start before their scheduled time.
     /// Default: 5 seconds
     #[serde(default = "default_replay_lag_threshold", with = "humantime_serde")]
     pub lag_threshold: std::time::Duration,
@@ -2172,24 +2173,37 @@ pub struct ReplayConfig {
     )]
     pub recovery_threshold: std::time::Duration,
 
-    /// Maximum mode transitions (flaps) per minute before graceful exit
+    /// Maximum mode transitions (flaps) per minute before the replay stays in best-effort mode
     /// Prevents endless oscillation between normal and best-effort modes.
-    /// When exceeded, replay drains in-flight ops and exits with warning.
+    /// When exceeded, the replay stays in best-effort mode for the rest of the log (it says
+    /// so once) and finishes the log.
     /// Default: 3
     #[serde(default = "default_replay_max_flaps")]
     pub max_flaps_per_minute: u32,
 
-    /// Timeout for draining in-flight operations on flap-exit
-    /// After flap limit is hit, wait this long for pending ops to complete.
+    /// How long operations that are already running get to finish when the replay ends early
+    /// (an error without --continue-on-error, an unreadable row, a crashed task). Operations
+    /// that have not started their I/O are not started; running ones that are still not done
+    /// after this time are abandoned. It does not apply to a replay that runs to the end.
     /// Default: 10 seconds
     #[serde(default = "default_replay_drain_timeout", with = "humantime_serde")]
     pub drain_timeout: std::time::Duration,
 
     /// Maximum concurrent operations during replay
-    /// Limits how many operations can be in-flight simultaneously.
+    /// Limits how many operations have their I/O in progress at the same time. An operation
+    /// that is only waiting (for its scheduled time, or for the operations it follows) does
+    /// not count.
     /// Default: 1000
     #[serde(default = "default_replay_max_concurrent")]
     pub max_concurrent: usize,
+
+    /// How many operations the replay reader may have submitted that have not finished
+    /// (waiting for their time, for the operations they follow or for a free place, or
+    /// running). Bounds the memory of a replay; it is not a concurrency limit. Raised to
+    /// `max_concurrent` if smaller.
+    /// Default: 10000
+    #[serde(default = "default_replay_max_pending")]
+    pub max_pending: usize,
 }
 
 impl Default for ReplayConfig {
@@ -2200,7 +2214,108 @@ impl Default for ReplayConfig {
             max_flaps_per_minute: crate::constants::DEFAULT_REPLAY_MAX_FLAPS_PER_MINUTE,
             drain_timeout: crate::constants::DEFAULT_REPLAY_DRAIN_TIMEOUT,
             max_concurrent: crate::constants::DEFAULT_REPLAY_MAX_CONCURRENT,
+            max_pending: crate::constants::DEFAULT_REPLAY_MAX_PENDING,
         }
+    }
+}
+
+/// The keys of the replay settings, in the order the guide lists them.
+pub const REPLAY_CONFIG_KEYS: [&str; 6] = [
+    "lag_threshold",
+    "recovery_threshold",
+    "max_flaps_per_minute",
+    "drain_timeout",
+    "max_concurrent",
+    "max_pending",
+];
+
+impl ReplayConfig {
+    /// Read the settings of `replay --config` from YAML text.
+    ///
+    /// The settings may be written under a `replay:` key (as the guide shows) or at the top
+    /// level; both in one file is an error, as is a key that is not a setting (a misspelling
+    /// would otherwise silently leave the default in place). Missing settings keep their
+    /// defaults and an empty file is all defaults.
+    pub fn from_yaml_str(text: &str) -> anyhow::Result<Self> {
+        use anyhow::{anyhow, bail};
+        use serde_yaml::{Mapping, Value};
+
+        let valid = REPLAY_CONFIG_KEYS.join(", ");
+        let value: Value = serde_yaml::from_str(text).map_err(|e| anyhow!("invalid YAML: {e}"))?;
+        let top = match value {
+            Value::Null => return Ok(Self::default()),
+            Value::Mapping(m) => m,
+            _ => bail!(
+                "the settings must be a YAML mapping of keys ({valid}), optionally under a `replay:` key"
+            ),
+        };
+
+        let key_name = |k: &Value, place: &str| -> anyhow::Result<String> {
+            k.as_str().map(str::to_owned).ok_or_else(|| {
+                anyhow!("{place}: every key must be a string, found {k:?}; valid keys: {valid}")
+            })
+        };
+
+        let mut top_level = Mapping::new();
+        let mut replay_section: Option<Value> = None;
+        for (k, v) in top {
+            let name = key_name(&k, "the settings file")?;
+            if name == "replay" {
+                replay_section = Some(v);
+            } else if REPLAY_CONFIG_KEYS.contains(&name.as_str()) {
+                top_level.insert(k, v);
+            } else {
+                bail!(
+                    "unknown key `{name}` in the replay settings; valid keys: {valid} (they may also be written under a `replay:` key)"
+                );
+            }
+        }
+
+        let settings = match replay_section {
+            None => top_level,
+            Some(section) => {
+                if !top_level.is_empty() {
+                    let names: Vec<&str> = top_level.keys().filter_map(Value::as_str).collect();
+                    bail!(
+                        "the settings are given both under `replay:` and at the top level ({}); use one of the two",
+                        names.join(", ")
+                    );
+                }
+                match section {
+                    Value::Null => Mapping::new(),
+                    Value::Mapping(m) => {
+                        for k in m.keys() {
+                            let name = key_name(k, "`replay:`")?;
+                            if !REPLAY_CONFIG_KEYS.contains(&name.as_str()) {
+                                bail!("unknown key `{name}` under `replay:`; valid keys: {valid}");
+                            }
+                        }
+                        m
+                    }
+                    _ => bail!("`replay:` must be a mapping of the settings ({valid})"),
+                }
+            }
+        };
+
+        serde_yaml::from_value(Value::Mapping(settings))
+            .map_err(|e| anyhow!("invalid replay settings: {e}"))
+    }
+
+    /// Read the settings of `replay --config` from a file; see [`Self::from_yaml_str`].
+    pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "Failed to read the replay settings file: {}",
+                path.display()
+            )
+        })?;
+        Self::from_yaml_str(&text).with_context(|| {
+            format!(
+                "Failed to parse the replay settings file: {}",
+                path.display()
+            )
+        })
     }
 }
 
@@ -2222,6 +2337,10 @@ fn default_replay_drain_timeout() -> std::time::Duration {
 
 fn default_replay_max_concurrent() -> usize {
     crate::constants::DEFAULT_REPLAY_MAX_CONCURRENT
+}
+
+fn default_replay_max_pending() -> usize {
+    crate::constants::DEFAULT_REPLAY_MAX_PENDING
 }
 
 // ============================================================================
