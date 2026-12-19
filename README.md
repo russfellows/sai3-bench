@@ -1,14 +1,12 @@
 # sai3-bench: Multi-Protocol I/O Benchmarking Suite
 
-[![Version](https://img.shields.io/badge/version-0.9.0-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
+[![Version](https://img.shields.io/badge/version-0.9.2-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/russfellows/sai3-bench)
-[![Tests](https://img.shields.io/badge/tests-746%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
+[![Tests](https://img.shields.io/badge/tests-890%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
-**Latest: v0.9.0** — Moves to s3dlio v0.10.0 (faster GET/PUT, stable Azure 1.x SDK); op-log fixes for prepare/cleanup, `direct://`, long-running agents and replay. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
-
-**Next release (unreleased)** — `replay` keeps dependent operations in order, starts them on time, reports lag and its total time, and never ends early without an error; `--remap` with `round_robin` uses every target; distributed runs no longer hang. Some exit codes and settings change: see "Behaviour changes" at the top of [docs/CHANGELOG.md](docs/CHANGELOG.md).
+**Latest: v0.9.2** — Replay fixes: s3dlio 0.10.2, one shared replay timer, dependent operations kept in order (--object-order), and fixes for replay and distributed runs (#91 #97 #100 #102 #106 #107 #108 #109 #110). See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 
