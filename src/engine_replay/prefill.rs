@@ -423,15 +423,15 @@ pub async fn prefill(
             let data = prep.request(*bytes as usize, 0); // in the order of asking
             let bytes = *bytes;
             tasks.spawn(async move {
-                // The wait for the data and the write each have the job's time limit (B-005); in an agent the job
-                // gate applies it to the write.
-                let limit = crate::job_gate::op_limit();
+                // Making the data is no storage operation: it has a generous limit of its own, only against a generator
+                // that never delivers. The write has the job's time limit (in an agent the job gate applies it).
+                let limit = crate::constants::DATA_GENERATION_LIMIT;
                 let data = tokio::time::timeout(limit, data.data())
                     .await
                     .map_err(|_| {
                         anyhow::anyhow!(
-                            "the data of {uri} took longer than the time limit of a storage operation, {} s (op_timeout_secs)",
-                            limit.as_secs_f64()
+                            "the data of {uri} was not made within {} s (data generation)",
+                            limit.as_secs()
                         )
                     })??;
                 match crate::job_gate::limit_outside_gate() {

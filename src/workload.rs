@@ -690,8 +690,16 @@ pub async fn get_object_multi_backend(uri: &str) -> anyhow::Result<bytes::Bytes>
         // Extract file path from URI
         let path_str = uri.strip_prefix("direct://").unwrap_or(uri);
 
-        // Get file size (async metadata fetch - negligible overhead for local files)
-        match tokio::fs::metadata(path_str).await {
+        // Get file size, in a blocking thread within the time limit (past it the GET fails; any other error of the
+        // metadata falls back to a whole-file read)
+        let path = path_str.to_string();
+        match crate::job_gate::blocking_op(
+            "stat",
+            || uri.to_string(),
+            move || std::fs::metadata(path),
+        )
+        .await?
+        {
             Ok(meta) => {
                 let file_size = meta.len();
                 trace!("direct:// file size: {} bytes", file_size);
@@ -1909,6 +1917,7 @@ pub fn collect_endpoint_stats(
 
 /// Public entry: run a config and print a summary-like struct back.
 pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Summary> {
+    // The job's limit (an agent began the job already; its counts stay across stages)
     crate::job_gate::set_op_limit_for_job(cfg.op_limit_secs());
     info!(
         "Starting workload execution: duration={:?}, concurrency={}",

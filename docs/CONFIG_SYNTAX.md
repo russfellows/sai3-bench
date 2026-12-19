@@ -1009,8 +1009,9 @@ op_timeout_secs: 120
 An operation past its limit counts as ended (failed) at once. What is left of it is set aside: the agent keeps track of
 it, and of the buffer it holds, until it returns, and says so in its log. **A timed-out PUT may still land later.** The
 report of the run (`run_ending.json`, `STATUS.txt`) gives, for each agent, how many operations of the job were set
-aside. Reads and writes of local files (`file://`, `direct://`), which can block in a system call, run in blocking
-threads of the agent, so that their limit fires all the same.
+aside, the job's total over all its stages. Reads, writes, listings and folder scans of local files (`file://`,
+`direct://`), which can block in a system call, run in blocking threads of the agent, so that their limit fires all the
+same; their limit starts when they run, not while they wait for a thread.
 
 When a run stops (an abort, a failed host, Ctrl-C), an agent gives the operations under way, and what was set aside,
 10 s to end, then cuts off the rest and takes the next job. Work in a blocking thread cannot be cut off: the agent gives

@@ -49,6 +49,10 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// never answer; a malformed choice is an error.
 pub fn enable() -> Result<()> {
     ENABLED.store(true, Ordering::SeqCst);
+    #[cfg(not(feature = "test-hooks"))]
+    if std::env::var_os(NEVER_ANSWERS_ENV).is_some() {
+        warn!("{NEVER_ANSWERS_ENV} is set but ignored: this build has no test hooks (feature test-hooks)");
+    }
     #[cfg(feature = "test-hooks")]
     if let Ok(chosen) = std::env::var(NEVER_ANSWERS_ENV) {
         let chosen = parse_never_answers(&chosen)?;
@@ -111,6 +115,22 @@ thread_local! {
     static IN_BLOCKING_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Marks this thread as running a storage operation of the gate until dropped, also when the work panics.
+struct InBlockingOp;
+
+impl InBlockingOp {
+    fn set() -> Self {
+        IN_BLOCKING_OP.set(true);
+        InBlockingOp
+    }
+}
+
+impl Drop for InBlockingOp {
+    fn drop(&mut self) {
+        IN_BLOCKING_OP.set(false);
+    }
+}
+
 /// Storage work `f` that may block in a system call (a local file) in a blocking thread of the job, within the job's
 /// time limit. Past it the error names `op` and `what()`, and the thread is a leftover until it returns; whatever it
 /// owns (a buffer) stays with it.
@@ -122,9 +142,15 @@ pub async fn blocking_op<T: Send + 'static>(
     GATE.blocking_op(op, what, f).await
 }
 
-/// The time limit of every storage operation of the job that starts now; None: the default
-pub fn set_op_limit_for_job(secs: Option<u64>) {
+/// A job begins: its count of operations set aside starts at 0, and its time limit of every storage operation is
+/// `secs` (None: the default). Once per job, not per stage.
+pub fn begin_job(secs: Option<u64>) {
     GATE.left_over_in_job.store(0, Ordering::SeqCst);
+    set_op_limit_for_job(secs);
+}
+
+/// The time limit of every storage operation of the job; None: the default. The job's counts stay.
+pub fn set_op_limit_for_job(secs: Option<u64>) {
     GATE.set_op_limit(std::time::Duration::from_secs(
         secs.unwrap_or(DEFAULT_OP_TIMEOUT_SECS),
     ));
@@ -138,8 +164,11 @@ pub fn gate() -> &'static Arc<JobGate> {
 /// Put `store` (for `uri`) behind the gate of this process, if the gate is in use.
 pub fn gated(store: Box<dyn ObjectStore>, uri: &str) -> Box<dyn ObjectStore> {
     if ENABLED.load(Ordering::SeqCst) {
-        let local = uri.starts_with("file://") || uri.starts_with("direct://");
-        Box::new(GatedStore::new(store, Arc::clone(&GATE), local))
+        Box::new(GatedStore::new(
+            store,
+            Arc::clone(&GATE),
+            store_is_local(uri),
+        ))
     } else {
         store
     }
@@ -388,16 +417,18 @@ impl JobGate {
         // The thread cannot be cut off: it counts as work of the job until it returns (a stop waits for it, then gives
         // it up), apart from the operation, which ends at its limit.
         let thread = Counted::new(self, Kind::Task);
+        let (started, has_started) = tokio::sync::oneshot::channel::<()>();
+        let work = tokio::task::spawn_blocking(move || {
+            let _thread = thread;
+            let _in_op = InBlockingOp::set();
+            let _ = started.send(());
+            f()
+        });
+        // The time limit starts when the work runs, not while it waits for a thread of the pool.
+        let _ = has_started.await;
         self.timed(op, what, async move {
-            tokio::task::spawn_blocking(move || {
-                let _thread = thread;
-                IN_BLOCKING_OP.set(true);
-                let result = f();
-                IN_BLOCKING_OP.set(false);
-                result
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("storage operation {op}: its thread failed: {e}"))
+            work.await
+                .map_err(|e| anyhow::anyhow!("storage operation {op}: its thread failed: {e}"))
         })
         .await
     }
@@ -836,7 +867,25 @@ fn timed_out(op: &str, what: &str, limit: std::time::Duration) -> anyhow::Error 
     )
 }
 
+/// The listing of `kind` of `store`
+fn listing_of<'a>(
+    store: &'a dyn ObjectStore,
+    uri: &'a str,
+    kind: Listing,
+) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+    match kind {
+        Listing::Stream { recursive } => store.list_stream(uri, recursive),
+        Listing::WithPrefix => store.list_objects_with_prefix(uri),
+    }
+}
+
+/// A store of local files (`file://`, `direct://`), whose calls may block their thread
+fn store_is_local(uri: &str) -> bool {
+    uri.starts_with("file://") || uri.starts_with("direct://")
+}
+
 /// The two kinds of listing a store has
+#[derive(Clone, Copy)]
 enum Listing {
     Stream { recursive: bool },
     WithPrefix,
@@ -850,6 +899,7 @@ fn gated_listing<'a>(
     kind: Listing,
 ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
     use futures::StreamExt;
+    let local = store.local;
     let (gate, store, uri) = (
         Arc::clone(&store.gate),
         Arc::clone(&store.store),
@@ -859,9 +909,27 @@ fn gated_listing<'a>(
         let (send, mut receive) = tokio::sync::mpsc::channel(LISTING_READ_AHEAD);
         let of_task = Arc::clone(&gate);
         gate.spawn(async move {
-            let mut items = match kind {
-                Listing::Stream { recursive } => store.list_stream(&uri, recursive),
-                Listing::WithPrefix => store.list_objects_with_prefix(&uri),
+            let mut items: Pin<Box<dyn Stream<Item = Result<String>> + Send + '_>> = if local {
+                // A local listing blocks its thread in system calls: it runs in a blocking thread of the job (which
+                // counts until it returns), and each of its steps below has the time limit.
+                let (step, steps) = tokio::sync::mpsc::channel(LISTING_READ_AHEAD);
+                let (store, uri) = (Arc::clone(&store), uri.clone());
+                let handle = tokio::runtime::Handle::current();
+                let thread = Counted::new(&of_task, Kind::Task);
+                tokio::task::spawn_blocking(move || {
+                    let _thread = thread;
+                    handle.block_on(async move {
+                        let mut items = listing_of(store.as_ref(), &uri, kind);
+                        while let Some(item) = items.next().await {
+                            if step.send(item).await.is_err() {
+                                return;
+                            }
+                        }
+                    })
+                });
+                Box::pin(tokio_stream::wrappers::ReceiverStream::new(steps))
+            } else {
+                listing_of(store.as_ref(), &uri, kind)
             };
             loop {
                 let counted = of_task.enter().await;
@@ -1443,6 +1511,17 @@ mod tests {
                     _: &'a str,
                     _: bool,
                 ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+                    if let (Some(b), true) = (&self.blocked, self.in_poll) {
+                        let b = Arc::clone(b);
+                        return Box::pin(futures::stream::once(async move {
+                            let (m, c) = &*b;
+                            let mut released = m.lock().unwrap();
+                            while !*released {
+                                released = c.wait(released).unwrap();
+                            }
+                            Ok("list_stream".to_string())
+                        }));
+                    }
                     if self.list_errors {
                         return Box::pin(futures::stream::iter([
                             Err(anyhow::anyhow!("first")),
@@ -1830,5 +1909,79 @@ mod tests {
             Some(Duration::from_millis(1500))
         );
         assert!(parse_never_answers("put:x@soon").is_err());
+    }
+
+    /// Verification of 7257eb6, point b: the time limit of blocking work starts when it runs, not while it waits for a
+    /// thread of the pool.
+    #[test]
+    fn the_limit_of_blocking_work_starts_when_it_runs() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(TEST_LIMIT, async {
+                let gate = new_gate();
+                gate.set_op_limit(Duration::from_millis(300));
+                // The only blocking thread is busy for longer than the limit.
+                let busy =
+                    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(900)));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let r = gate.blocking_op("read", || "file:///x".into(), || 7).await;
+                assert_eq!(r.unwrap(), 7);
+                busy.await.unwrap();
+            })
+            .await
+            .expect("within the test's time limit");
+        });
+    }
+
+    /// Verification of 7257eb6, point c: the count of operations set aside is the job's, over all its stages.
+    #[test]
+    fn the_count_of_operations_set_aside_is_the_jobs() {
+        begin_job(None);
+        GATE.left_over_in_job.store(3, Ordering::SeqCst);
+        set_op_limit_for_job(Some(DEFAULT_OP_TIMEOUT_SECS));
+        assert_eq!(GATE.left_over_in_job(), 3, "a stage keeps the job's count");
+        begin_job(None);
+        assert_eq!(GATE.left_over_in_job(), 0, "the next job begins at 0");
+    }
+
+    /// Verification of 7257eb6, point d: the mark of a blocking operation is taken off its thread also by a panic.
+    #[test]
+    fn a_panic_takes_the_mark_of_a_blocking_operation_off() {
+        std::thread::spawn(|| {
+            let _ = std::panic::catch_unwind(|| {
+                let _in_op = InBlockingOp::set();
+                panic!("in the work");
+            });
+            assert!(!IN_BLOCKING_OP.get());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Verification of 7257eb6, point d: a local listing whose step blocks its thread meets its time limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_local_listing_meets_its_time_limit() {
+        use futures::StreamExt;
+        tokio::time::timeout(TEST_LIMIT, async {
+            let gate = new_gate();
+            gate.set_op_limit(Duration::from_millis(200));
+            let (echo, release) = Echo::blocking_in_poll();
+            let store = GatedStore::new(Box::new(echo), Arc::clone(&gate), true);
+            let items: Vec<_> = store.list_stream("file:///data/", true).collect().await;
+            assert_eq!(items.len(), 1);
+            let e = items[0].as_ref().unwrap_err().to_string();
+            assert!(
+                e.contains("list on file:///data/") && e.contains("time limit"),
+                "{e}"
+            );
+            drop(release);
+        })
+        .await
+        .expect("within the test's time limit");
     }
 }

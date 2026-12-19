@@ -2325,6 +2325,18 @@ async fn cleanup_deployments(deployments: &Deployments, signals: &SignalWatch) -
 /// For tests of the whole program (feature `test-hooks`): the hook chosen with `CONTROLLER_HOOK_ENV` is `hook`; when it
 /// is, the controller leaves `HOOK.reached` in its working folder.
 fn controller_hook_is(hook: &str) -> bool {
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os(sai3_bench::constants::CONTROLLER_HOOK_ENV).is_some() {
+            SAID.call_once(|| {
+                warn!(
+                    "{} is set but ignored: this build has no test hooks (feature test-hooks)",
+                    sai3_bench::constants::CONTROLLER_HOOK_ENV
+                )
+            });
+        }
+    }
     #[cfg(feature = "test-hooks")]
     {
         if std::env::var(sai3_bench::constants::CONTROLLER_HOOK_ENV).as_deref() == Ok(hook) {

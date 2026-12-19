@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct ProgressWatch {
     limit: Duration,
-    /// Per agent: operations ended when last seen to change, and since when
+    /// Per agent with operations under way: operations ended when last seen to change (or when operations were first
+    /// seen under way), and since when
     seen: HashMap<String, (u64, Instant)>,
 }
 
@@ -34,11 +35,16 @@ impl ProgressWatch {
         completed: u64,
         now: Instant,
     ) -> Option<String> {
+        // Nothing under way is never stuck; the clock of the next operation starts when it is first seen.
+        if in_flight == 0 {
+            self.seen.remove(agent);
+            return None;
+        }
         let entry = self
             .seen
             .entry(agent.to_string())
             .or_insert((completed, now));
-        if completed != entry.0 || in_flight == 0 {
+        if completed != entry.0 {
             *entry = (completed, now);
             return None;
         }
@@ -95,5 +101,22 @@ mod tests {
         );
         // Each agent on its own
         assert_eq!(w.heartbeat("b", 2, 9, at(t0, edge + 1)), None);
+    }
+
+    /// A gap of a trace, or a wait at a barrier: nothing under way and nothing ending for far longer than the limit is
+    /// not stuck; the operation after it has the whole limit from its first heartbeat, and is stuck only past it.
+    #[test]
+    fn a_long_gap_with_nothing_under_way_is_not_stuck() {
+        let mut w = ProgressWatch::new(LIMIT);
+        let t0 = Instant::now();
+        let edge = LIMIT.as_secs() + LIVENESS_MARGIN_SECS;
+        assert_eq!(w.heartbeat("a", 1, 5, t0), None);
+        for s in (1..1000).step_by(10) {
+            assert_eq!(w.heartbeat("a", 0, 6, at(t0, s)), None, "at {s} s");
+        }
+        let start = 1000;
+        assert_eq!(w.heartbeat("a", 1, 6, at(t0, start)), None);
+        assert_eq!(w.heartbeat("a", 1, 6, at(t0, start + edge)), None);
+        assert!(w.heartbeat("a", 1, 6, at(t0, start + edge + 1)).is_some());
     }
 }

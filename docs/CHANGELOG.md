@@ -84,8 +84,10 @@ All notable changes to sai3-bench are documented in this file.
   whose storage operations make no progress for longer than the limit, not only one that falls silent (an agent with
   no storage operation under way, such as one waiting for other hosts or in a gap of a trace, is never stuck). An
   operation past its limit counts as ended at once; what is left of it is set aside and tracked until it returns (a
-  timed-out PUT may still land later), and the run's report gives how many were. Local file reads and writes run in
-  blocking threads so that their limit fires. One limit per job, the same for agents and controller (an engine replay
+  timed-out PUT may still land later), and the run's report gives how many were (the job's total, over all its
+  stages). Local file reads, writes, listings and folder scans run in blocking threads so that their limit fires; the
+  limit starts when such work runs, not while it waits for a thread. Making a prefill's data is no storage operation:
+  it has a generous limit of its own (1 h). The progress watch times an operation from when it is first seen under way. One limit per job, the same for agents and controller (an engine replay
   stage's `op_timeout_secs` is the job's). A converted config's validation stage no longer has a 300 s limit of its
   own. A listing ends at its first error. A job's error threshold now names the error that tipped it over.
 - **Exact builds**: every agent of a distributed job must run the controller's exact build, a hash of the source (the

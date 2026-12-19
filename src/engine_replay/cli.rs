@@ -629,7 +629,7 @@ pub fn run_engines(
     // A replay of its own sets the limit of every storage operation here (else the default); in a job the agent has
     // set the job's limit when the job began (`Config::op_limit_secs`), and the same value is the controller's.
     if matches!(hosts, Hosts::Alone) {
-        crate::job_gate::set_op_limit_for_job(args.op_timeout_secs);
+        crate::job_gate::begin_job(args.op_timeout_secs);
     }
     let Prepared {
         trace,

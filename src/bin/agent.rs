@@ -2797,7 +2797,7 @@ impl Agent for AgentSvc {
                                                 info!("Starting YAML-driven stage execution ({} stages)", stages.len());
 
                                                 // Every storage operation of this job has the job's time limit (B-005).
-                                                sai3_bench::job_gate::set_op_limit_for_job(config.op_limit_secs());
+                                                sai3_bench::job_gate::begin_job(config.op_limit_secs());
                                                 // Execute stage-driven workflow
                                                 let work = execute_stages_workflow(
                                                     stages,

@@ -301,6 +301,10 @@ pub const INCOMPLETE_TSV_MARK: &str = "# INCOMPLETE";
 /// How long writing the report of a run's ending may take; past it the controller says so and exits as the ending says
 pub const ENDING_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long making the data of one prefill write may take: generous, it is no storage operation, and only guards
+/// against a generator that never delivers
+pub const DATA_GENERATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// How long the cleanup of agents deployed over SSH may take when a run ends
 pub const DEPLOY_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 

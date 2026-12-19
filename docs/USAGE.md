@@ -2219,9 +2219,13 @@ fast operations.
 
 # 12 Running Tests
 
-Unit + integration tests:
+Unit + integration tests, the full suite:
 
-cargo test
+cargo test --features test-hooks
+
+The feature `test-hooks` lets the tests make chosen storage operations never answer (or answer late) and make the
+controller pause, clean up slowly or panic at chosen points. Without it those tests are skipped (shown as ignored), so
+the suite is run with it; a release build never has it, and there the hooks' variables are ignored with a warning.
 The gRPC integration test starts a local agent, then checks controller
 connectivity (plaintext). For full TLS tests between hosts, use the examples in
 Sections 3–4.
