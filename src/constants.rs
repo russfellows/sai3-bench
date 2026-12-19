@@ -99,25 +99,18 @@ pub const DEFAULT_DURATION_SECS: u64 = 60;
 /// Default concurrency (number of worker tasks) if not specified
 pub const DEFAULT_CONCURRENCY: usize = 16;
 
-/// Per-operation timeout for object storage calls (GET/PUT/STAT/DELETE).
+/// Time limit of every storage operation (GET, PUT, STAT, DELETE, LIST, an engine replay's reads and writes), unless a
+/// job sets `op_timeout_secs`.
 ///
-/// Prevents workers from hanging indefinitely when a gRPC channel stalls
-/// (e.g. after a GCS load-balancer reset or RAPID transport issue).
-/// A timed-out call is surfaced as an error and handled by the normal
-/// ErrorHandlingConfig logic (skip / retry / abort).
-///
-/// 120s is generous for any healthy storage backend but will catch
-/// pathological hangs that would otherwise freeze an entire stage.
-pub const DEFAULT_OP_TIMEOUT_SECS: u64 = 120;
+/// An operation past it fails with an error that names it and its object, handled like any other failure (the job's
+/// error handling; an engine replay fails). It prevents a stalled channel or a store that never answers from freezing a
+/// stage or a whole run (B-005). Generous, so that a slow but working store is never cut off.
+pub const DEFAULT_OP_TIMEOUT_SECS: u64 = 300;
 
-/// Maximum time to wait for worker tasks to finish after the workload
-/// deadline fires (the "drain" phase).
-///
-/// With DEFAULT_OP_TIMEOUT_SECS = 120s, any in-flight operation will
-/// time out before this budget is reached — so 150s provides a small
-/// safety margin on top.  Workers that still have not finished by then
-/// are aborted and their partial stats are discarded.
-pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 150;
+/// Margin above the operation time limit for the time workers may take to finish after the workload deadline fires (the
+/// "drain" phase): any operation under way has ended or failed by then. Workers that still have not finished are
+/// aborted and their partial stats are discarded.
+pub const WORKER_DRAIN_MARGIN_SECS: u64 = 30;
 
 /// Optimal chunk size for direct:// reads (4 MiB)
 /// Based on testing: 4M chunks achieve 1.73 GiB/s vs 0.01 GiB/s for whole-file
@@ -282,6 +275,18 @@ pub const JOB_STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 
 /// How often a job that has not stopped yet says what it is waiting for
 pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A controller fails an agent with storage operations under way and none ended for longer than the operation time
+/// limit plus this margin (seconds; B-005)
+pub const LIVENESS_MARGIN_SECS: u64 = 10;
+
+/// A stopped job's operations and tasks get this long to end; then those left are cut off, and work that cannot be
+/// cut off (a blocking thread) is given up: the agent says so and takes the next job (B-005).
+pub const JOB_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// For tests of the whole program only: `OP:TEXT,...` makes every storage operation OP (get, put, stat, delete, list,
+/// get_into, ...) on an object whose name contains TEXT never answer, so that it meets its time limit.
+pub const NEVER_ANSWERS_ENV: &str = "SAI3_TEST_ONLY_NEVER_ANSWERS";
 
 /// The result of a finished job is reported without waiting longer than this for operations it has given up (timeouts)
 pub const JOB_RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);

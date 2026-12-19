@@ -304,6 +304,10 @@ message LiveStats {
   // Engine replay on several hosts: one message of the agent to the controller (see engine_replay::multi::ToController,
   // postcard encoded). A message with this set carries nothing else.
   bytes engine_replay = 47;
+  // Liveness (B-005): the agent's storage operations under way, and those ended since it started (successfully or not).
+  // A controller fails an agent with operations under way and none ended for longer than the operation time limit.
+  uint64 ops_in_flight = 48;
+  uint64 ops_completed = 49;
 }
 
 service Agent {

@@ -992,9 +992,27 @@ Comprehensive timeout system prevents indefinite hangs in distributed testing. T
 - **Examples**: `"30s"`, `"5m"`, `"2h"`, `"1d"`
 - **Backward compatible**: Plain integers still work (interpreted as seconds)
 
-### Agent Operation Timeouts
+### Storage Operation Time Limit
 
-Configure per-stage timeouts for agent operations (data creation, workload execution, cleanup):
+Every storage operation (GET, PUT, STAT, DELETE, LIST, an engine replay's reads, writes and deletes) has a time limit:
+`op_timeout_secs` at the top of the job, 300 s by default, generous so that a slow but working store is never cut off.
+An operation past it fails with an error that names it and its object (`storage operation get on file:///... took
+longer than its time limit of 300 s (op_timeout_secs)`), handled like any other failure: the job's `error_handling`
+decides, and an engine replay fails. An engine replay stage may set its own `op_timeout_secs`.
+
+```yaml
+op_timeout_secs: 120
+```
+
+When a run stops (an abort, a failed host, Ctrl-C), an agent gives the operations under way 10 s to end, then cuts
+off the rest and takes the next job. An operation that runs in a blocking thread of the store cannot be cut off: the
+agent says so in its log, as it may still reach the storage. The controller fails an agent whose operations are under
+way and none has ended for longer than `op_timeout_secs` plus 10 s, also while its heartbeats still come.
+
+### Stage Time Limits
+
+A stage with `timeout_secs` that runs longer fails, with `Stage 'NAME' exceeded its time limit of N s (timeout_secs)`.
+None by default, prepare and engine replay prefill included, unless the job sets one.
 
 ```yaml
 distributed:
@@ -1201,9 +1219,9 @@ distributed:
 
 ### Timeout Troubleshooting
 
-**Problem**: "Agent operation timeout exceeded"
+**Problem**: "Stage 'NAME' exceeded its time limit of N s (timeout_secs)"
 
-**Cause**: Agent operation (prepare/execute/cleanup) took longer than `timeout_secs`
+**Cause**: the stage (prepare/execute/cleanup/...) took longer than its `timeout_secs`
 
 **Solution**: Increase stage timeout:
 

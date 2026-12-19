@@ -88,6 +88,7 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         start: None,
         moved: None,
         progress_every: None,
+        op_limit: None,
     }
 }
 
@@ -1493,4 +1494,43 @@ fn a_hung_operation_shows_growing_lateness() {
     let tail = &behind[2..];
     assert!(tail.windows(2).all(|w| w[1] > w[0]), "{behind:?}");
     assert!(done[2..].windows(2).all(|w| w[1] == w[0]), "{done:?}");
+}
+
+/// B-005: a read that never answers fails after the operation time limit, naming the operation and its object, and the
+/// replay ends.
+#[test]
+fn a_read_that_never_answers_fails_after_the_time_limit() {
+    let dir = scratch();
+    let path = dir.path().join("t.tsv");
+    forty_loads(&path);
+    let t = trace(&path);
+    let store = MemoryStore::new();
+    for n in ["a", "b"] {
+        store.insert(&format!("mem://x/engine-0001/{n}"), vec![1; 64]);
+    }
+    store
+        .hang_reads
+        .lock()
+        .unwrap()
+        .push("mem://x/engine-0001/b".into());
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+        delay_ns: 0,
+        guest_of: None,
+    }];
+    let mut p = params(&t, &engines, "mem://x", Timing::Paced);
+    p.op_limit = Some(Duration::from_millis(200));
+    let rt = runtime();
+    let out = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), run_real(p, Arc::new(store))).await
+        })
+        .expect("the replay ends")
+        .unwrap();
+    let e = out.error.expect("it failed");
+    assert!(
+        e.contains("storage operation read on mem://x/engine-0001/b took longer than its time limit of 0.2 s"),
+        "{e}"
+    );
 }

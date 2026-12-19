@@ -4,11 +4,13 @@
 //! [`JobGate::run_command`]), and every task the job starts is started with [`spawn`]. When the job has to stop:
 //!
 //! 1. the gate closes: no operation starts any more, a task that wants to start one waits at the gate;
-//! 2. operations already under way finish, they are not cut off;
-//! 3. then the tasks of the job are ended, and only when the last one is gone does the gate open for the next job.
+//! 2. operations already under way may finish, for up to [`JOB_STOP_GRACE`];
+//! 3. then the tasks of the job are ended and what is left of its operations is cut off. Work that cannot be cut off (a
+//!    blocking thread) is given up: it is counted apart from then on, and the gate says so (B-005). Only then does the
+//!    gate open for the next job.
 //!
-//! There is no time limit anywhere: an operation that never returns keeps the agent busy, because it may still reach
-//! the storage in the middle of the next measurement.
+//! Every operation also has a time limit ([`DEFAULT_OP_TIMEOUT_SECS`], or the job's `op_timeout_secs`): past it, it fails
+//! with an error that names it and its object.
 //!
 //! A future that is dropped (for example after a timeout) does not always end the operation below it: file operations
 //! run on in their blocking thread. So the rest of such an operation is moved to a task of its own and counted until it
@@ -17,8 +19,8 @@
 //! Outside an agent the gate is not used ([`enable`] is never called): stores are returned as they are.
 
 use crate::constants::{
-    CUSTOM_COMMAND_KILL_DELAY, JOB_STOP_POLL_INTERVAL, JOB_STOP_REPORT_INTERVAL,
-    LISTING_READ_AHEAD, PRE_STAT_ROUNDS,
+    CUSTOM_COMMAND_KILL_DELAY, DEFAULT_OP_TIMEOUT_SECS, JOB_STOP_GRACE, JOB_STOP_POLL_INTERVAL,
+    JOB_STOP_REPORT_INTERVAL, LISTING_READ_AHEAD, NEVER_ANSWERS_ENV, PRE_STAT_ROUNDS,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -30,7 +32,7 @@ use s3dlio::object_store::{
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -42,9 +44,27 @@ use tracing::{info, warn};
 static GATE: LazyLock<Arc<JobGate>> = LazyLock::new(|| Arc::new(JobGate::default()));
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Use the gate for every store created from now on (called once, when an agent starts).
+/// Use the gate for every store created from now on (called once, when an agent starts). For tests of the whole
+/// program, [`NEVER_ANSWERS_ENV`] chooses operations that never answer.
 pub fn enable() {
     ENABLED.store(true, Ordering::SeqCst);
+    if let Ok(chosen) = std::env::var(NEVER_ANSWERS_ENV) {
+        let chosen: Vec<String> = chosen.split(',').map(str::to_string).collect();
+        warn!("{NEVER_ANSWERS_ENV}: these storage operations never answer: {chosen:?} (for tests only)");
+        GATE.set_never_answers(&chosen);
+    }
+}
+
+/// The time limit of a storage operation in this process (see [`JobGate::set_op_limit`])
+pub fn op_limit() -> std::time::Duration {
+    GATE.op_limit()
+}
+
+/// The time limit of every storage operation of the job that starts now; None: the default
+pub fn set_op_limit_for_job(secs: Option<u64>) {
+    GATE.set_op_limit(std::time::Duration::from_secs(
+        secs.unwrap_or(DEFAULT_OP_TIMEOUT_SECS),
+    ));
 }
 
 /// The gate of this process
@@ -78,39 +98,59 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let counted = Counted::new(&GATE, Kind::Operation);
-    tokio::task::spawn_blocking(move || {
-        let _counted = counted;
-        work()
-    })
+    GATE.spawn_blocking(work)
+}
+
+/// Counts of a job's work under way
+#[derive(Debug, Default, Clone)]
+struct Counters {
+    /// Storage operations under way
+    operations: Arc<AtomicUsize>,
+    /// Tasks of the job that have not ended
+    tasks: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
 pub struct JobGate {
     closed: watch::Sender<bool>,
-    /// Storage operations under way
-    operations: AtomicUsize,
-    /// Tasks of the job that have not ended
-    tasks: AtomicUsize,
+    counters: Mutex<Counters>,
+    /// Work of earlier jobs given up because it could not be ended (it may still reach the storage)
+    abandoned: Mutex<Vec<Counters>>,
     handles: Mutex<Vec<AbortHandle>>,
+    /// What is left of operations whose caller gave up, running in tasks of their own
+    rests: Mutex<Vec<AbortHandle>>,
     /// Validations of a target under way. They belong to no job, so no job waits for them, but none starts meanwhile.
-    validations: AtomicUsize,
+    validations: Arc<AtomicUsize>,
+    /// Operations that have ended (successfully or not): how a controller sees progress
+    completed: Arc<AtomicU64>,
+    /// Operations cut off by stops, since the agent started
+    cut_off: AtomicU64,
     /// Process groups of custom commands that are running
     commands: Mutex<Vec<i32>>,
     /// When the gate was closed
     since: Mutex<Option<Instant>>,
+    op_limit_ms: AtomicU64,
+    stop_grace_ms: AtomicU64,
+    /// For tests: `op:text` of operations that never answer
+    never_answers: Mutex<Vec<(String, String)>>,
 }
 
 impl Default for JobGate {
     fn default() -> Self {
         Self {
             closed: watch::channel(false).0,
-            operations: AtomicUsize::new(0),
-            tasks: AtomicUsize::new(0),
+            counters: Mutex::new(Counters::default()),
+            abandoned: Mutex::new(Vec::new()),
             handles: Mutex::new(Vec::new()),
-            validations: AtomicUsize::new(0),
+            rests: Mutex::new(Vec::new()),
+            validations: Arc::new(AtomicUsize::new(0)),
+            completed: Arc::new(AtomicU64::new(0)),
+            cut_off: AtomicU64::new(0),
             commands: Mutex::new(Vec::new()),
             since: Mutex::new(None),
+            op_limit_ms: AtomicU64::new(DEFAULT_OP_TIMEOUT_SECS * 1000),
+            stop_grace_ms: AtomicU64::new(JOB_STOP_GRACE.as_millis() as u64),
+            never_answers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -122,36 +162,137 @@ enum Kind {
     Validation,
 }
 
-/// One operation or task, counted until this is dropped
+/// One operation or task, counted until this is dropped (in the counters of the job it was started in)
 #[derive(Debug)]
 #[must_use]
-pub struct Counted(Arc<JobGate>, Kind);
+pub struct Counted {
+    counter: Arc<AtomicUsize>,
+    /// For an operation: counts it as ended
+    completed: Option<Arc<AtomicU64>>,
+}
 
 impl Counted {
     fn new(gate: &Arc<JobGate>, kind: Kind) -> Self {
-        gate.counter(kind).fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(gate), kind)
+        let counter = gate.counter(kind);
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter,
+            completed: matches!(kind, Kind::Operation).then(|| Arc::clone(&gate.completed)),
+        }
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.counter(self.1).fetch_sub(1, Ordering::SeqCst);
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        if let Some(c) = &self.completed {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
 impl JobGate {
-    fn counter(&self, kind: Kind) -> &AtomicUsize {
+    fn counter(&self, kind: Kind) -> Arc<AtomicUsize> {
+        let c = self.counters.lock().expect("gate");
         match kind {
-            Kind::Operation => &self.operations,
-            Kind::Task => &self.tasks,
-            Kind::Validation => &self.validations,
+            Kind::Operation => Arc::clone(&c.operations),
+            Kind::Task => Arc::clone(&c.tasks),
+            Kind::Validation => Arc::clone(&self.validations),
         }
     }
 
-    /// Storage operations under way, those whose caller has given up included
+    /// Storage operations of the job under way, those whose caller has given up included (not those given up)
     pub fn operations(&self) -> usize {
-        self.operations.load(Ordering::SeqCst)
+        self.counters
+            .lock()
+            .expect("gate")
+            .operations
+            .load(Ordering::SeqCst)
+    }
+
+    fn tasks(&self) -> usize {
+        self.counters
+            .lock()
+            .expect("gate")
+            .tasks
+            .load(Ordering::SeqCst)
+    }
+
+    /// Operations and tasks of earlier jobs that were given up and have not ended yet
+    pub fn abandoned(&self) -> usize {
+        let mut a = self.abandoned.lock().expect("gate");
+        a.retain(|c| c.operations.load(Ordering::SeqCst) + c.tasks.load(Ordering::SeqCst) > 0);
+        a.iter()
+            .map(|c| c.operations.load(Ordering::SeqCst) + c.tasks.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    /// Operations cut off by stops since the agent started (they may go on in the store's own blocking threads)
+    pub fn cut_off(&self) -> u64 {
+        self.cut_off.load(Ordering::SeqCst)
+    }
+
+    /// Operations that have ended since the agent started: progress, as a controller sees it
+    pub fn completed(&self) -> u64 {
+        self.completed.load(Ordering::SeqCst)
+    }
+
+    pub fn op_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.op_limit_ms.load(Ordering::SeqCst))
+    }
+
+    /// The time limit of every storage operation from now on
+    pub fn set_op_limit(&self, limit: std::time::Duration) {
+        self.op_limit_ms
+            .store(limit.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.stop_grace_ms.load(Ordering::SeqCst))
+    }
+
+    /// How long a stopped job's work may take to end before it is cut off
+    pub fn set_stop_grace(&self, grace: std::time::Duration) {
+        self.stop_grace_ms
+            .store(grace.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// For tests: operations `op:text` (an operation's name and a part of its object) never answer.
+    pub fn set_never_answers(&self, chosen: &[String]) {
+        *self.never_answers.lock().expect("gate") = chosen
+            .iter()
+            .filter_map(|c| c.split_once(':'))
+            .map(|(o, t)| (o.to_string(), t.to_string()))
+            .collect();
+    }
+
+    fn never_answers(&self, op: &str, what: &str) -> bool {
+        self.never_answers
+            .lock()
+            .expect("gate")
+            .iter()
+            .any(|(o, t)| o == op && what.contains(t.as_str()))
+    }
+
+    /// One storage operation `op` on `what`, within the time limit. Past it, the error names both; what is left of the
+    /// operation goes on, counted, in a task of its own.
+    async fn timed<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: &str,
+        what: &str,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let work: Pin<Box<dyn Future<Output = Result<T>> + Send>> = if self.never_answers(op, what)
+        {
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(work)
+        };
+        let limit = self.op_limit();
+        match tokio::time::timeout(limit, self.operation(work)).await {
+            Ok(result) => result,
+            Err(_) => Err(timed_out(op, what, limit)),
+        }
     }
 
     /// Validations under way
@@ -192,7 +333,7 @@ impl JobGate {
         format!(
             "{} storage operation(s) and {} task(s) of it have not ended, {seconds:.0} s after the stop",
             self.operations(),
-            self.tasks.load(Ordering::SeqCst)
+            self.tasks()
         )
     }
 
@@ -225,8 +366,22 @@ impl JobGate {
         let counted = self.enter().await;
         Operation {
             work: Some((Box::pin(work), counted)),
+            gate: Arc::clone(self),
         }
         .await
+    }
+
+    /// See the function [`spawn_blocking`].
+    pub fn spawn_blocking<F, R>(self: &Arc<Self>, work: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let counted = Counted::new(self, Kind::Operation);
+        tokio::task::spawn_blocking(move || {
+            let _counted = counted;
+            work()
+        })
     }
 
     /// See the function [`spawn`].
@@ -254,7 +409,8 @@ impl JobGate {
     pub async fn run_job<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         let stopped = async {
             self.wait_closed().await;
-            self.wait_for_operations().await;
+            // Operations under way may end, for a while; then the work is given up and `finish` ends the rest.
+            let _ = tokio::time::timeout(self.stop_grace(), self.wait_for_operations()).await;
         };
         let result = tokio::select! {
             biased;
@@ -283,23 +439,65 @@ impl JobGate {
         }
     }
 
-    /// Wait until no operation and no task of the job is left. The gate stays closed, see [`JobGate::reopen`].
+    /// End the job: wait until no operation and no task of it is left, for up to the stop grace; then cut off the
+    /// tasks and what is left of operations, and give up work that cannot be cut off. The gate stays closed, see
+    /// [`JobGate::reopen`].
     pub async fn finish(&self) {
         self.close();
+        let deadline = Instant::now() + self.stop_grace();
         let mut reported = Instant::now();
         loop {
-            self.wait_for_operations().await;
-            // Nothing is under way, so ending the tasks cuts off no operation. A task may have started another one
-            // meanwhile, therefore this is repeated.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ended = tokio::time::timeout(left, self.wait_for_operations())
+                .await
+                .is_ok();
+            // Nothing is under way (or the grace is over): ending the tasks cuts off no operation that could still
+            // end by itself. A task may have started another one meanwhile, therefore this is repeated.
             for handle in self.handles.lock().expect("gate").drain(..) {
                 handle.abort();
             }
-            if self.tasks.load(Ordering::SeqCst) == 0 && self.operations() == 0 {
+            if !ended {
+                let rests: Vec<AbortHandle> = self.rests.lock().expect("gate").drain(..).collect();
+                let cut = rests.iter().filter(|h| !h.is_finished()).count();
+                for handle in rests {
+                    handle.abort();
+                }
+                if cut > 0 {
+                    self.cut_off.fetch_add(cut as u64, Ordering::SeqCst);
+                    warn!(
+                        "The job is stopped: {cut} storage operation(s) that did not end within {:.0} s are cut off. One that runs in a blocking thread of the store may still reach the storage.",
+                        self.stop_grace().as_secs_f64()
+                    );
+                }
+            }
+            if self.tasks() == 0 && self.operations() == 0 {
+                return;
+            }
+            if Instant::now() >= deadline {
+                // What was cut off has had a moment to go; what is left cannot be ended.
+                tokio::time::sleep(JOB_STOP_POLL_INTERVAL).await;
+                if self.tasks() > 0 || self.operations() > 0 {
+                    self.abandon();
+                }
                 return;
             }
             tokio::time::sleep(JOB_STOP_POLL_INTERVAL).await;
             self.report(&mut reported);
         }
+    }
+
+    /// Give up the work of the job that could not be ended: count it apart, so that it keeps no next job out.
+    fn abandon(&self) {
+        let old = std::mem::take(&mut *self.counters.lock().expect("gate"));
+        let (ops, tasks) = (
+            old.operations.load(Ordering::SeqCst),
+            old.tasks.load(Ordering::SeqCst),
+        );
+        warn!(
+            "The job is stopped, but {ops} storage operation(s) and {tasks} task(s) of it did not end within {:.0} s and cannot be cut off (blocking work): they are given up and may still reach the storage. The agent takes the next job.",
+            self.stop_grace().as_secs_f64()
+        );
+        self.abandoned.lock().expect("gate").push(old);
     }
 
     /// Open the gate for the next job.
@@ -389,6 +587,7 @@ type OperationWork<T> = (Pin<Box<dyn Future<Output = T> + Send>>, Counted);
 
 struct Operation<T: Send + 'static> {
     work: Option<OperationWork<T>>,
+    gate: Arc<JobGate>,
 }
 
 impl<T: Send + 'static> Future for Operation<T> {
@@ -405,10 +604,16 @@ impl<T: Send + 'static> Drop for Operation<T> {
     fn drop(&mut self) {
         if let Some((work, counted)) = self.work.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
+                let rest = runtime.spawn(async move {
                     let _ = work.await;
                     drop(counted);
                 });
+                // A stopped job cuts it off after its grace (`finish`).
+                let mut rests = self.gate.rests.lock().expect("gate");
+                if rests.len() == rests.capacity() {
+                    rests.retain(|h| !h.is_finished());
+                }
+                rests.push(rest.abort_handle());
             }
         }
     }
@@ -434,8 +639,36 @@ macro_rules! gated_call {
     ($self:ident, [$store:ident $(, $name:ident = $value:expr)*] $call:expr) => {{
         let $store = Arc::clone(&$self.store);
         $(let $name = $value;)*
-        $self.gate.operation(async move { $call.await }).await
+        let what: Vec<String> = vec![$(format!("{:?}", &$name).trim_matches('"').to_string()),*];
+        $self
+            .gate
+            .timed(&method_of(stringify!($call)), &what.join(", "), async move { $call.await })
+            .await
     }};
+}
+
+/// The name of the method in a call `s.method(...)`
+fn method_of(call: &str) -> String {
+    let call: String = call.split_whitespace().collect();
+    call.split_once('.')
+        .map_or(call.as_str(), |(_, rest)| rest)
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The error of an operation past its time limit
+fn timed_out(op: &str, what: &str, limit: std::time::Duration) -> anyhow::Error {
+    let on = if what.is_empty() {
+        String::new()
+    } else {
+        format!(" on {what}")
+    };
+    anyhow::anyhow!(
+        "storage operation {op}{on} took longer than its time limit of {} s (op_timeout_secs)",
+        limit.as_secs_f64()
+    )
 }
 
 /// The two kinds of listing a store has
@@ -467,7 +700,12 @@ fn gated_listing<'a>(
             };
             loop {
                 let counted = of_task.enter().await;
-                let item = items.next().await;
+                let limit = of_task.op_limit();
+                let item = match tokio::time::timeout(limit, items.next()).await {
+                    Ok(item) => item,
+                    // Past the limit the listing ends with the error.
+                    Err(_) => Some(Err(timed_out("list", &uri, limit))),
+                };
                 drop(counted);
                 let end = item.is_none();
                 if send.send(item).await.is_err() || end {
@@ -565,7 +803,14 @@ impl ObjectStore for GatedStore {
     /// The buffer belongs to the caller, so this one ends when the caller gives up.
     async fn get_into(&self, uri: &str, dst: &mut [u8], progress: &ReceiveProgress) -> Result<()> {
         let _counted = self.gate.enter().await;
-        self.store.get_into(uri, dst, progress).await
+        if self.gate.never_answers("get_into", uri) {
+            std::future::pending::<()>().await;
+        }
+        let limit = self.gate.op_limit();
+        match tokio::time::timeout(limit, self.store.get_into(uri, dst, progress)).await {
+            Ok(result) => result,
+            Err(_) => Err(timed_out("get_into", uri, limit)),
+        }
     }
 
     async fn head(&self, uri: &str) -> Result<Option<HeadMetadata>> {
@@ -936,10 +1181,37 @@ mod tests {
             .contains("stopped"));
     }
 
-    /// A store in which every method says that it was reached
+    /// A store in which every method says that it was reached; with `blocked`, `get` first waits in a blocking thread
+    /// until it is released (an operation that cannot be dropped)
     #[derive(Default)]
     struct Echo {
         sizes: Mutex<Vec<String>>,
+        blocked: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    }
+
+    /// Releases a blocked `get` of an [`Echo`] when dropped, whatever the test did, so that the test's runtime can shut
+    /// down: it waits for its blocking threads.
+    struct Release(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    impl Echo {
+        /// An Echo whose `get` never answers until the [`Release`] is dropped
+        fn blocking() -> (Self, Release) {
+            let b = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            (
+                Self {
+                    blocked: Some(Arc::clone(&b)),
+                    ..Self::default()
+                },
+                Release(b),
+            )
+        }
     }
 
     macro_rules! echo {
@@ -949,6 +1221,17 @@ mod tests {
             impl ObjectStore for Echo {
                 $(async fn $name(&self, $($arg: $kind),*) -> Result<$result> {
                     $(let _ = $arg;)*
+                    if let (Some(b), "get") = (&self.blocked, stringify!($name)) {
+                        let b = Arc::clone(b);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let (m, c) = &*b;
+                            let mut released = m.lock().unwrap();
+                            while !*released {
+                                released = c.wait(released).unwrap();
+                            }
+                        })
+                        .await;
+                    }
                     anyhow::bail!(concat!("reached ", stringify!($name)))
                 })*
                 fn list_stream<'a>(
@@ -1082,5 +1365,120 @@ mod tests {
         assert_eq!(echo.sizes.lock().unwrap().len(), uris.len() + 1);
         assert_eq!(s.pre_stat_objects(&uris, 10).await.unwrap()[&uris[7]], 5);
         assert_eq!(gate.operations(), 0);
+    }
+
+    /// Every test of a time limit or a stop fails after this long instead of hanging the suite.
+    const TEST_LIMIT: Duration = Duration::from_secs(20);
+
+    /// B-005: an operation that does not end within its time limit fails, naming the operation and its object; what
+    /// is left of it is still counted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operation_past_its_time_limit_fails_and_names_itself() {
+        tokio::time::timeout(TEST_LIMIT, async {
+            let (echo, _release) = Echo::blocking();
+            let uri = "file:///data/never".to_string();
+            let gate = new_gate();
+            gate.set_op_limit(Duration::from_millis(200));
+            let store = GatedStore::new(Box::new(echo), Arc::clone(&gate));
+            let t0 = Instant::now();
+            let e = store.get(&uri).await.unwrap_err().to_string();
+            assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+            assert!(
+                e.contains("get on") && e.contains(&uri) && e.contains("time limit of 0.2 s"),
+                "{e}"
+            );
+            assert_eq!(
+                gate.operations(),
+                1,
+                "what is left of it may still reach the storage"
+            );
+        })
+        .await
+        .expect("within the test's time limit");
+    }
+
+    /// B-005: a stopped job gives up an operation that does not end after the grace, the gate says so, and nothing it
+    /// abandoned keeps the next job out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_within_its_grace_and_frees_the_gate() {
+        tokio::time::timeout(TEST_LIMIT, async {
+            let (echo, _release) = Echo::blocking();
+            let uri = "file:///data/never".to_string();
+            let gate = new_gate();
+            gate.set_stop_grace(Duration::from_millis(300));
+            let store = Arc::new(GatedStore::new(Box::new(echo), Arc::clone(&gate)));
+            let (g, s, u) = (Arc::clone(&gate), Arc::clone(&store), uri.clone());
+            let job = tokio::spawn(async move { g.run_job(async move { s.get(&u).await }).await });
+            while gate.operations() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let t0 = Instant::now();
+            gate.close();
+            assert!(tokio::time::timeout(Duration::from_secs(5), job)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none());
+            tokio::time::timeout(Duration::from_secs(5), gate.finish())
+                .await
+                .expect("a bounded stop");
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            // Cut off and said so; what is left in the store's own thread is out of the gate's sight.
+            assert_eq!(
+                (gate.operations(), gate.cut_off(), gate.abandoned()),
+                (0, 1, 0)
+            );
+            gate.reopen();
+            assert_eq!(gate.operation(async { 7 }).await, 7);
+        })
+        .await
+        .expect("within the test's time limit");
+    }
+
+    /// B-005: blocking work cannot be ended; after the grace it is abandoned the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocking_work_is_abandoned_after_the_grace() {
+        tokio::time::timeout(TEST_LIMIT, async {
+            let gate = new_gate();
+            gate.set_stop_grace(Duration::from_millis(200));
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let _work = gate.spawn_blocking(move || rx.recv());
+            gate.close();
+            tokio::time::timeout(Duration::from_secs(5), gate.finish())
+                .await
+                .expect("a bounded stop");
+            assert_eq!((gate.operations(), gate.abandoned()), (0, 1));
+            tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(gate.abandoned(), 0, "it has ended since");
+        })
+        .await
+        .expect("within the test's time limit");
+    }
+
+    /// For tests of the whole program: an operation on a chosen object never answers (and so meets its time limit).
+    #[tokio::test]
+    async fn a_chosen_operation_never_answers() {
+        tokio::time::timeout(TEST_LIMIT, async {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a"), b"x").unwrap();
+            let uri = format!("file://{}/a", dir.path().display());
+            let gate = new_gate();
+            gate.set_op_limit(Duration::from_millis(100));
+            gate.set_never_answers(&["get:/a".to_string()]);
+            let store = GatedStore::new(
+                crate::workload::create_store_for_uri_unlogged(&uri).unwrap(),
+                Arc::clone(&gate),
+            );
+            assert!(store.stat(&uri).await.is_ok());
+            assert!(store
+                .get(&uri)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("time limit"));
+        })
+        .await
+        .expect("within the test's time limit");
     }
 }

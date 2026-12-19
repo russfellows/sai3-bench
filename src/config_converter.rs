@@ -545,6 +545,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: Default::default(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         }
     }
 
@@ -706,6 +707,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: Default::default(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         let original_duration = config.duration;
@@ -793,6 +795,7 @@ mod tests {
             s3dlio_optimization: None,
             distributed_env: Default::default(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         convert_config(&mut config).expect("Should convert config");

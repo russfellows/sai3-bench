@@ -3086,6 +3086,40 @@ mod hosts {
         assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
     }
 
+    /// B-005: on two hosts, the second host's reads never answer. They fail after the time limit, naming the object;
+    /// the run ends with that error and a report, and both hosts stop and take the next job.
+    #[test]
+    fn reads_that_never_answer_end_the_replay_on_every_host() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path();
+        let a = agents(
+            work,
+            2,
+            &trace_text(0),
+            &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "get_into:chunk-")],
+        );
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 30s\n      op_timeout_secs: 2\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let cwd = ctl_cwd(refs[0], "never");
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &cwd);
+        let out = ctl.finish(super::B005_LIMIT, || agent_logs(&refs));
+        assert!(!out.status.success(), "{}", text_of(&out, &refs));
+        let r = report(&out, &cwd);
+        let why = r["error"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("took longer than its time limit of 2 s") && why.contains("chunk-"),
+            "{r}"
+        );
+        for agent in &refs {
+            super::wait_until_free(agent, super::B005_LIMIT);
+        }
+    }
+
     /// B-002: any distributed job is refused before it starts on any agent when an agent runs another build than the
     /// controller, with both named; an agent that reports no build is called an older build. The agent of the right
     /// build never begins.
@@ -3296,4 +3330,141 @@ mod hosts {
         }
         assert!(!target.join("engine-0001/chunk-0000").exists());
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// B-005: an operation that never returns, and stage time limits
+// ---------------------------------------------------------------------------------------
+
+/// Every test of B-005 ends within this, so that a hang fails instead of stopping the suite.
+const B005_LIMIT: Duration = Duration::from_secs(120);
+
+/// Wait until `agent` says its job is over and nothing of it is left: it takes the next job.
+fn wait_until_free(agent: &Agent, limit: Duration) {
+    let t0 = Instant::now();
+    while !agent
+        .agent_log()
+        .contains("No operation and no task of the job is left")
+    {
+        assert!(
+            t0.elapsed() < limit,
+            "the agent is not free:\n{}",
+            agent.agent_log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The STATUS.txt of a results folder under `dir`, if any
+fn walkdir_status(dir: &Path) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "STATUS.txt") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// A job file whose GETs time out after 2 s and whose first error ends the stage
+fn strict_job(path: &Path, agent: &Agent, data: &Path, stages: &str) -> PathBuf {
+    let cfg = write_cfg_for(path, &specs(&[agent]), data, Barrier::None, stages, "");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        format!("op_timeout_secs: 2\nerror_handling:\n  max_total_errors: 1\n{text}"),
+    )
+    .unwrap();
+    cfg
+}
+
+/// B-005: in a plain workload, GETs that never answer fail after the job's time limit with an error that names them;
+/// the run ends with that error and a STATUS, and the agent cuts off what is left and takes the next job.
+#[test]
+fn a_get_that_never_answers_fails_the_run_and_frees_the_agent() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start_env(
+        &work.join("a1"),
+        "agent-1",
+        &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "get:prepared-")],
+    );
+    let cfg = strict_job(&work.join("job.yaml"), &agent, &data, &exec(1, 30));
+    let cwd = ctl_cwd(&agent, "never");
+    let t0 = Instant::now();
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B005_LIMIT,
+        &[],
+    );
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(60), "{text}");
+    assert!(
+        text.contains("took longer than its time limit of 2 s") && text.contains("prepared-"),
+        "{text}"
+    );
+    // The results folder holds a STATUS (where it is said is a matter of B-006, the report of every ending)
+    assert!(
+        walkdir_status(&cwd).is_some(),
+        "no STATUS.txt under {}:\n{text}",
+        cwd.display()
+    );
+    wait_until_free(&agent, B005_LIMIT);
+}
+
+/// B-005: a stage with `timeout_secs` that runs longer fails, naming the stage and its limit.
+#[test]
+fn a_stage_past_its_time_limit_fails() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let stage = "    - {name: long, order: 1, type: execute, duration: 60s, completion: duration, timeout_secs: 2}\n";
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        stage,
+        "",
+    );
+    let t0 = Instant::now();
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &ctl_cwd(&agent, "stage-limit"),
+        B005_LIMIT,
+        &[],
+    );
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(45), "{text}");
+    assert!(
+        text.contains("Stage 'long' exceeded its time limit of 2 s"),
+        "{text}"
+    );
+    wait_until_free(&agent, B005_LIMIT);
 }

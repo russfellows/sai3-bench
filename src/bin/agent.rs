@@ -2160,6 +2160,7 @@ impl Agent for AgentSvc {
                                                 barrier_sequence: 0,
                                                 stage_summary: None,
                                                 engine_replay: Vec::new(),
+                                                ops_completed: 0, ops_in_flight: 0,
                                             };
 
                                             if tx_stats.send(running_msg).await.is_err() {
@@ -2232,6 +2233,7 @@ impl Agent for AgentSvc {
                                         barrier_sequence: 0,
                                         stage_summary: None,
                                         engine_replay: Vec::new(),
+                                        ops_completed: 0, ops_in_flight: 0,
                                     };
 
                                     if tx_stats.send(completed_msg).await.is_err() {
@@ -2291,6 +2293,7 @@ impl Agent for AgentSvc {
                                         barrier_sequence: 0,
                                         stage_summary: None,
                                         engine_replay: Vec::new(),
+                                        ops_completed: 0, ops_in_flight: 0,
                                     };
 
                                     if tx_stats.send(error_msg).await.is_err() {
@@ -2465,6 +2468,9 @@ impl Agent for AgentSvc {
                                 barrier_sequence: 0,
                                 stage_summary: None,
                                 engine_replay: Vec::new(),
+                                // B-005: what a controller needs to see progress
+                                ops_in_flight: sai3_bench::job_gate::gate().operations() as u64,
+                                ops_completed: sai3_bench::job_gate::gate().completed(),
                             };
                             sequence += 1;
 
@@ -2573,6 +2579,7 @@ impl Agent for AgentSvc {
                                                     barrier_sequence: 0,
                                                     stage_summary: None,
                                                     engine_replay: Vec::new(),
+                                                    ops_completed: 0, ops_in_flight: 0,
                                                 };
 
                                                 if let Err(e) = tx_stats_for_control.send(ack_msg).await {
@@ -2788,6 +2795,8 @@ impl Agent for AgentSvc {
 
                                                 info!("Starting YAML-driven stage execution ({} stages)", stages.len());
 
+                                                // Every storage operation of this job has the job's time limit (B-005).
+                                                sai3_bench::job_gate::set_op_limit_for_job(config.op_timeout_secs);
                                                 // Execute stage-driven workflow
                                                 let work = execute_stages_workflow(
                                                     stages,
@@ -2888,6 +2897,7 @@ impl Agent for AgentSvc {
                                             barrier_sequence: 0,
                                             stage_summary: None,
                                             engine_replay: Vec::new(),
+                                            ops_completed: 0, ops_in_flight: 0,
                                         };
 
                                         if let Err(e) = tx_stats_for_control.send(aborted_msg).await {
@@ -3008,6 +3018,7 @@ impl Agent for AgentSvc {
                                             barrier_sequence: 0,
                                             stage_summary: None,
                                             engine_replay: Vec::new(),
+                                            ops_completed: 0, ops_in_flight: 0,
                                         };
 
                                         if let Err(e) = tx_stats_for_control.send(preflight_msg).await {
@@ -3240,6 +3251,7 @@ impl Agent for AgentSvc {
                                         barrier_sequence: 0,
                                         stage_summary: None,
                                         engine_replay: Vec::new(),
+                                        ops_completed: 0, ops_in_flight: 0,
                                     };
 
                                     let _ = tx_stats_for_control.send(error_msg).await;
@@ -3315,6 +3327,7 @@ impl Agent for AgentSvc {
                                 barrier_sequence: 0,
                                 stage_summary: None,
                                 engine_replay: Vec::new(),
+                                ops_completed: 0, ops_in_flight: 0,
                             };
 
                             let _ = tx_stats_for_control.send(timeout_msg).await;
@@ -3947,324 +3960,346 @@ async fn execute_stages_workflow(
         let mut stage_put_bins: Option<sai3_bench::workload::SizeBins> = None;
         let mut stage_meta_bins: Option<sai3_bench::workload::SizeBins> = None;
 
-        // Execute stage based on type
-        match &stage.config {
-            sai3_bench::config::StageSpecificConfig::Prepare { .. } => {
-                info!("Executing PREPARE stage: {}", stage.name);
+        // Execute stage based on type. A stage with `timeout_secs` that runs longer fails (B-005); none by default.
+        let stage_body = async {
+            match &stage.config {
+                sai3_bench::config::StageSpecificConfig::Prepare { .. } => {
+                    info!("Executing PREPARE stage: {}", stage.name);
 
-                // Execute prepare logic (similar to existing prepare phase)
-                if let Some(ref prepare_config) = config.prepare {
-                    use sai3_bench::live_stats::WorkloadStage;
-                    let expected_objects: u64 =
-                        prepare_config.ensure_objects.iter().map(|e| e.count).sum();
-                    tracker.set_stage(WorkloadStage::Prepare, expected_objects);
+                    // Execute prepare logic (similar to existing prepare phase)
+                    if let Some(ref prepare_config) = config.prepare {
+                        use sai3_bench::live_stats::WorkloadStage;
+                        let expected_objects: u64 =
+                            prepare_config.ensure_objects.iter().map(|e| e.count).sum();
+                        tracker.set_stage(WorkloadStage::Prepare, expected_objects);
 
-                    use std::collections::HashMap;
-                    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-                    let prepare_multi_ep_cache: sai3_bench::workload::MultiEndpointCache =
-                        StdArc::new(StdMutex::new(HashMap::new()));
+                        use std::collections::HashMap;
+                        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+                        let prepare_multi_ep_cache: sai3_bench::workload::MultiEndpointCache =
+                            StdArc::new(StdMutex::new(HashMap::new()));
 
-                    match sai3_bench::workload::prepare_objects(
-                        prepare_config,
-                        Some(&config.workload),
-                        Some(tracker.clone()),
-                        config.multi_endpoint.as_ref(),
-                        &prepare_multi_ep_cache,
-                        config.concurrency,
-                        agent_index,
-                        num_agents,
-                        shared_storage,
-                        if config.enable_metadata_cache {
-                            Some(&results_dir)
-                        } else {
-                            None
-                        }, // v0.8.89: Conditional metadata cache
-                        if config.enable_metadata_cache {
-                            Some(&config)
-                        } else {
-                            None
-                        }, // v0.8.89: Conditional cache hash
-                    )
-                    .await
-                    {
-                        Ok((prepared, manifest, prepare_metrics)) => {
-                            info!("Prepare stage complete: {} objects", prepared.len());
-                            prepared_objects = prepared;
-                            tree_manifest = manifest;
-
-                            // v0.8.28: Capture per-bucket histogram data for stage summary
-                            // PREPARE only has PUT ops (object creation)
-                            stage_put_hists = Some(prepare_metrics.put_hists.clone());
-                            stage_put_bins = Some(prepare_metrics.put_bins.clone());
-
-                            // v0.8.90: Write per-agent populate ledger (always-on, before send which moves prepare_metrics)
-                            let ledger_row = sai3_bench::populate_ledger::LedgerRow {
-                                timestamp: chrono::Utc::now().to_rfc3339(),
-                                test_name: "distributed".to_string(),
-                                agent_id: agent_id.clone(),
-                                stage: stage.name.clone(),
-                                objects_created: prepare_metrics.objects_created,
-                                objects_existed: prepare_metrics.objects_existed,
-                                total_bytes: prepare_metrics.put.bytes,
-                                wall_seconds: prepare_metrics.wall_seconds,
-                            };
-                            if let Err(e) =
-                                sai3_bench::populate_ledger::append_row(&results_dir, &ledger_row)
-                            {
-                                warn!("Failed to write populate ledger: {}", e);
+                        match sai3_bench::workload::prepare_objects(
+                            prepare_config,
+                            Some(&config.workload),
+                            Some(tracker.clone()),
+                            config.multi_endpoint.as_ref(),
+                            &prepare_multi_ep_cache,
+                            config.concurrency,
+                            agent_index,
+                            num_agents,
+                            shared_storage,
+                            if config.enable_metadata_cache {
+                                Some(&results_dir)
                             } else {
-                                info!(
-                                    "Populate ledger: {} objects, {} bytes (avg {:.0} bytes/obj)",
-                                    ledger_row.objects_created,
-                                    ledger_row.total_bytes,
-                                    ledger_row.avg_bytes()
-                                );
-                            }
+                                None
+                            }, // v0.8.89: Conditional metadata cache
+                            if config.enable_metadata_cache {
+                                Some(&config)
+                            } else {
+                                None
+                            }, // v0.8.89: Conditional cache hash
+                        )
+                        .await
+                        {
+                            Ok((prepared, manifest, prepare_metrics)) => {
+                                info!("Prepare stage complete: {} objects", prepared.len());
+                                prepared_objects = prepared;
+                                tree_manifest = manifest;
 
-                            // Send prepare metrics via channel (for legacy flow compatibility)
-                            let _ = tx_prepare.send(prepare_metrics).await;
-                            // NOTE: Do NOT reset tracker here - stats must persist until
-                            // stage summary is computed at barrier. reset_for_stage() at
-                            // the start of the NEXT stage will clear stats.
-                        }
-                        Err(e) => {
-                            return Err(format!("Prepare stage '{}' failed: {}", stage.name, e));
-                        }
-                    }
-                } else {
-                    warn!(
-                        "PREPARE stage '{}' configured but config.prepare is None",
-                        stage.name
-                    );
-                }
-            }
+                                // v0.8.28: Capture per-bucket histogram data for stage summary
+                                // PREPARE only has PUT ops (object creation)
+                                stage_put_hists = Some(prepare_metrics.put_hists.clone());
+                                stage_put_bins = Some(prepare_metrics.put_bins.clone());
 
-            sai3_bench::config::StageSpecificConfig::Execute { duration } => {
-                info!(
-                    "Executing EXECUTE stage: {} (duration: {:?})",
-                    stage.name, duration
-                );
-
-                // Set stage for progress tracking
-                use sai3_bench::live_stats::WorkloadStage;
-                tracker.set_stage(WorkloadStage::Workload, 0); // time-based
-
-                // The op-log session was started when the job was accepted (control reader) and
-                // stays active across stages and jobs; it is finalized once at agent shutdown.
-
-                // Override config.duration with stage duration
-                // NOTE: This is stage-local — the timer will be reset fresh inside workload::run()
-                // using Instant::now() at call time, independent of any previous stage elapsed time.
-                config.duration = *duration;
-                let exec_drain_budget = sai3_bench::constants::DEFAULT_WORKER_DRAIN_TIMEOUT_SECS;
-                info!(
-                    "⏱  Execute stage timer reset: duration={:.1}s, drain_budget={}s, \
-                       total_max_wall={:.1}s (timer starts NOW inside workload::run)",
-                    duration.as_secs_f64(),
-                    exec_drain_budget,
-                    duration.as_secs_f64() + exec_drain_budget as f64,
-                );
-
-                // Run workload
-                let exec_start = std::time::Instant::now();
-                match sai3_bench::workload::run(&config, tree_manifest.clone()).await {
-                    Ok(summary) => {
-                        info!(
-                            "Execute stage complete in {:.1}s (configured: {:.1}s)",
-                            exec_start.elapsed().as_secs_f64(),
-                            duration.as_secs_f64()
-                        );
-
-                        // v0.8.28: Capture per-bucket histogram data for stage summary
-                        // EXECUTE has GET, PUT, and META ops
-                        stage_get_hists = Some(summary.get_hists.clone());
-                        stage_put_hists = Some(summary.put_hists.clone());
-                        stage_meta_hists = Some(summary.meta_hists.clone());
-                        stage_get_bins = Some(summary.get_bins.clone());
-                        stage_put_bins = Some(summary.put_bins.clone());
-                        stage_meta_bins = Some(summary.meta_bins.clone());
-                    }
-                    Err(e) => {
-                        error!(
-                            "Execute stage '{}' failed after {:.1}s: {}",
-                            stage.name,
-                            exec_start.elapsed().as_secs_f64(),
-                            e
-                        );
-                        return Err(format!("Execute stage '{}' failed: {}", stage.name, e));
-                    }
-                }
-            }
-
-            sai3_bench::config::StageSpecificConfig::Cleanup { .. } => {
-                info!("Executing CLEANUP stage: {}", stage.name);
-
-                use sai3_bench::live_stats::WorkloadStage;
-                tracker.set_stage(WorkloadStage::Cleanup, prepared_objects.len() as u64);
-
-                if let Some(ref prepare_config) = config.prepare {
-                    let cleanup_mode = prepare_config.cleanup_mode;
-
-                    if let Err(e) = sai3_bench::cleanup::cleanup_prepared_objects(
-                        &prepared_objects,
-                        tree_manifest.as_ref(),
-                        agent_index,
-                        num_agents,
-                        cleanup_mode,
-                        Some(tracker.clone()),
-                    )
-                    .await
-                    {
-                        return Err(format!("Cleanup stage '{}' failed: {}", stage.name, e));
-                    }
-
-                    info!("Cleanup stage complete");
-                } else {
-                    warn!(
-                        "CLEANUP stage '{}' configured but config.prepare is None",
-                        stage.name
-                    );
-                }
-            }
-
-            sai3_bench::config::StageSpecificConfig::Custom { command, args } => {
-                info!(
-                    "Executing CUSTOM stage: {} (command: {} {:?})",
-                    stage.name, command, args
-                );
-
-                use sai3_bench::live_stats::WorkloadStage;
-                tracker.set_stage(WorkloadStage::Custom, 0);
-
-                // Execute custom command
-                let mut own = tokio::process::Command::new(command);
-                own.args(args);
-                let output = gate().run_command(own).await.map_err(|e| {
-                    format!("Custom command '{}' failed to execute: {}", command, e)
-                })?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(format!(
-                        "Custom command '{}' exited with status {}: {}",
-                        command, output.status, stderr
-                    ));
-                }
-
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if !stdout.is_empty() {
-                    info!("Custom command output: {}", stdout.trim());
-                }
-
-                info!("Custom stage complete");
-            }
-
-            sai3_bench::config::StageSpecificConfig::Hybrid {
-                max_duration,
-                expected_tasks,
-            } => {
-                info!(
-                    "Executing HYBRID stage: {} (max_duration: {:?}, expected_tasks: {:?})",
-                    stage.name, max_duration, expected_tasks
-                );
-
-                // Hybrid stage: prepare (if needed) + execute + cleanup (if needed)
-                // For now, just run execute portion with optional duration override
-                use sai3_bench::live_stats::WorkloadStage;
-                tracker.set_stage(WorkloadStage::Workload, expected_tasks.unwrap_or(0) as u64);
-
-                // Override duration if specified
-                if let Some(duration) = max_duration {
-                    config.duration = *duration;
-                }
-
-                // Run workload
-                match sai3_bench::workload::run(&config, tree_manifest.clone()).await {
-                    Ok(_summary) => {
-                        info!("Hybrid stage complete");
-                    }
-                    Err(e) => {
-                        return Err(format!("Hybrid stage '{}' failed: {}", stage.name, e));
-                    }
-                }
-            }
-
-            sai3_bench::config::StageSpecificConfig::EngineReplay(replay) => {
-                info!("Executing ENGINE REPLAY stage: {}", stage.name);
-                engine_replay_stage(
-                    replay,
-                    &agent_id,
-                    agent_index,
-                    num_agents,
-                    &tx_stats,
-                    &agent_state,
-                )
-                .await?;
-                info!("Engine replay stage complete");
-            }
-
-            sai3_bench::config::StageSpecificConfig::Validation => {
-                info!(
-                    "Executing VALIDATION stage: {} (timeout: {:?}s)",
-                    stage.name, stage.timeout_secs
-                );
-
-                // v0.8.88: Query KV-cache checkpoint per ensure_objects spec and report
-                // coverage.  This adds observability without changing the pass/fail
-                // outcome (validation is still barrier-only at this point).
-                if let Some(ref prepare_config) = config.prepare {
-                    let config_hash = sai3_bench::metadata_cache::generate_config_hash(&config);
-                    for (spec_idx, spec) in prepare_config.ensure_objects.iter().enumerate() {
-                        let multi_endpoint_uris = config
-                            .multi_endpoint
-                            .as_ref()
-                            .map(|cfg| cfg.endpoints.as_slice());
-                        match spec.get_base_uri(multi_endpoint_uris) {
-                            Ok(endpoint_uri) => {
-                                match sai3_bench::metadata_cache::query_checkpoint_coverage(
-                                    &endpoint_uri,
-                                    Some(agent_index),
-                                    &config_hash,
-                                    spec.count,
-                                )
-                                .await
-                                {
-                                    Ok(Some(cov)) => {
-                                        if cov.covers_all {
-                                            info!("  ✅ Spec[{}] KV cache: {}/{} objects Created (covers all)",
-                                                spec_idx, cov.created_count, spec.count);
-                                        } else {
-                                            warn!("  ⚠️  Spec[{}] KV cache: {}/{} Created, {}/{} Planned, {}/{} Failed",
-                                                spec_idx,
-                                                cov.created_count, spec.count,
-                                                cov.planned_count, spec.count,
-                                                cov.failed_count, spec.count);
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        info!("  ℹ️  Spec[{}] No checkpoint found at {} — listing will run at prepare time",
-                                            spec_idx, endpoint_uri);
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "  ⚠️  Spec[{}] Checkpoint query error (non-fatal): {}",
-                                            spec_idx, e
-                                        );
-                                    }
+                                // v0.8.90: Write per-agent populate ledger (always-on, before send which moves prepare_metrics)
+                                let ledger_row = sai3_bench::populate_ledger::LedgerRow {
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                    test_name: "distributed".to_string(),
+                                    agent_id: agent_id.clone(),
+                                    stage: stage.name.clone(),
+                                    objects_created: prepare_metrics.objects_created,
+                                    objects_existed: prepare_metrics.objects_existed,
+                                    total_bytes: prepare_metrics.put.bytes,
+                                    wall_seconds: prepare_metrics.wall_seconds,
+                                };
+                                if let Err(e) = sai3_bench::populate_ledger::append_row(
+                                    &results_dir,
+                                    &ledger_row,
+                                ) {
+                                    warn!("Failed to write populate ledger: {}", e);
+                                } else {
+                                    info!(
+                                        "Populate ledger: {} objects, {} bytes (avg {:.0} bytes/obj)",
+                                        ledger_row.objects_created,
+                                        ledger_row.total_bytes,
+                                        ledger_row.avg_bytes()
+                                    );
                                 }
+
+                                // Send prepare metrics via channel (for legacy flow compatibility)
+                                let _ = tx_prepare.send(prepare_metrics).await;
+                                // NOTE: Do NOT reset tracker here - stats must persist until
+                                // stage summary is computed at barrier. reset_for_stage() at
+                                // the start of the NEXT stage will clear stats.
                             }
                             Err(e) => {
-                                warn!(
-                                    "  ⚠️  Spec[{}] Could not determine endpoint URI: {}",
-                                    spec_idx, e
-                                );
+                                return Err(format!(
+                                    "Prepare stage '{}' failed: {}",
+                                    stage.name, e
+                                ));
                             }
+                        }
+                    } else {
+                        warn!(
+                            "PREPARE stage '{}' configured but config.prepare is None",
+                            stage.name
+                        );
+                    }
+                }
+
+                sai3_bench::config::StageSpecificConfig::Execute { duration } => {
+                    info!(
+                        "Executing EXECUTE stage: {} (duration: {:?})",
+                        stage.name, duration
+                    );
+
+                    // Set stage for progress tracking
+                    use sai3_bench::live_stats::WorkloadStage;
+                    tracker.set_stage(WorkloadStage::Workload, 0); // time-based
+
+                    // The op-log session was started when the job was accepted (control reader) and
+                    // stays active across stages and jobs; it is finalized once at agent shutdown.
+
+                    // Override config.duration with stage duration
+                    // NOTE: This is stage-local — the timer will be reset fresh inside workload::run()
+                    // using Instant::now() at call time, independent of any previous stage elapsed time.
+                    config.duration = *duration;
+                    let exec_drain_budget = sai3_bench::job_gate::op_limit().as_secs()
+                        + sai3_bench::constants::WORKER_DRAIN_MARGIN_SECS;
+                    info!(
+                        "⏱  Execute stage timer reset: duration={:.1}s, drain_budget={}s, \
+                           total_max_wall={:.1}s (timer starts NOW inside workload::run)",
+                        duration.as_secs_f64(),
+                        exec_drain_budget,
+                        duration.as_secs_f64() + exec_drain_budget as f64,
+                    );
+
+                    // Run workload
+                    let exec_start = std::time::Instant::now();
+                    match sai3_bench::workload::run(&config, tree_manifest.clone()).await {
+                        Ok(summary) => {
+                            info!(
+                                "Execute stage complete in {:.1}s (configured: {:.1}s)",
+                                exec_start.elapsed().as_secs_f64(),
+                                duration.as_secs_f64()
+                            );
+
+                            // v0.8.28: Capture per-bucket histogram data for stage summary
+                            // EXECUTE has GET, PUT, and META ops
+                            stage_get_hists = Some(summary.get_hists.clone());
+                            stage_put_hists = Some(summary.put_hists.clone());
+                            stage_meta_hists = Some(summary.meta_hists.clone());
+                            stage_get_bins = Some(summary.get_bins.clone());
+                            stage_put_bins = Some(summary.put_bins.clone());
+                            stage_meta_bins = Some(summary.meta_bins.clone());
+                        }
+                        Err(e) => {
+                            error!(
+                                "Execute stage '{}' failed after {:.1}s: {}",
+                                stage.name,
+                                exec_start.elapsed().as_secs_f64(),
+                                e
+                            );
+                            return Err(format!("Execute stage '{}' failed: {}", stage.name, e));
                         }
                     }
                 }
 
-                info!("Validation stage complete (pre-flight checks already passed)");
+                sai3_bench::config::StageSpecificConfig::Cleanup { .. } => {
+                    info!("Executing CLEANUP stage: {}", stage.name);
+
+                    use sai3_bench::live_stats::WorkloadStage;
+                    tracker.set_stage(WorkloadStage::Cleanup, prepared_objects.len() as u64);
+
+                    if let Some(ref prepare_config) = config.prepare {
+                        let cleanup_mode = prepare_config.cleanup_mode;
+
+                        if let Err(e) = sai3_bench::cleanup::cleanup_prepared_objects(
+                            &prepared_objects,
+                            tree_manifest.as_ref(),
+                            agent_index,
+                            num_agents,
+                            cleanup_mode,
+                            Some(tracker.clone()),
+                        )
+                        .await
+                        {
+                            return Err(format!("Cleanup stage '{}' failed: {}", stage.name, e));
+                        }
+
+                        info!("Cleanup stage complete");
+                    } else {
+                        warn!(
+                            "CLEANUP stage '{}' configured but config.prepare is None",
+                            stage.name
+                        );
+                    }
+                }
+
+                sai3_bench::config::StageSpecificConfig::Custom { command, args } => {
+                    info!(
+                        "Executing CUSTOM stage: {} (command: {} {:?})",
+                        stage.name, command, args
+                    );
+
+                    use sai3_bench::live_stats::WorkloadStage;
+                    tracker.set_stage(WorkloadStage::Custom, 0);
+
+                    // Execute custom command
+                    let mut own = tokio::process::Command::new(command);
+                    own.args(args);
+                    let output = gate().run_command(own).await.map_err(|e| {
+                        format!("Custom command '{}' failed to execute: {}", command, e)
+                    })?;
+
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!(
+                            "Custom command '{}' exited with status {}: {}",
+                            command, output.status, stderr
+                        ));
+                    }
+
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if !stdout.is_empty() {
+                        info!("Custom command output: {}", stdout.trim());
+                    }
+
+                    info!("Custom stage complete");
+                }
+
+                sai3_bench::config::StageSpecificConfig::Hybrid {
+                    max_duration,
+                    expected_tasks,
+                } => {
+                    info!(
+                        "Executing HYBRID stage: {} (max_duration: {:?}, expected_tasks: {:?})",
+                        stage.name, max_duration, expected_tasks
+                    );
+
+                    // Hybrid stage: prepare (if needed) + execute + cleanup (if needed)
+                    // For now, just run execute portion with optional duration override
+                    use sai3_bench::live_stats::WorkloadStage;
+                    tracker.set_stage(WorkloadStage::Workload, expected_tasks.unwrap_or(0) as u64);
+
+                    // Override duration if specified
+                    if let Some(duration) = max_duration {
+                        config.duration = *duration;
+                    }
+
+                    // Run workload
+                    match sai3_bench::workload::run(&config, tree_manifest.clone()).await {
+                        Ok(_summary) => {
+                            info!("Hybrid stage complete");
+                        }
+                        Err(e) => {
+                            return Err(format!("Hybrid stage '{}' failed: {}", stage.name, e));
+                        }
+                    }
+                }
+
+                sai3_bench::config::StageSpecificConfig::EngineReplay(replay) => {
+                    info!("Executing ENGINE REPLAY stage: {}", stage.name);
+                    engine_replay_stage(
+                        replay,
+                        &agent_id,
+                        agent_index,
+                        num_agents,
+                        &tx_stats,
+                        &agent_state,
+                    )
+                    .await?;
+                    info!("Engine replay stage complete");
+                }
+
+                sai3_bench::config::StageSpecificConfig::Validation => {
+                    info!(
+                        "Executing VALIDATION stage: {} (timeout: {:?}s)",
+                        stage.name, stage.timeout_secs
+                    );
+
+                    // v0.8.88: Query KV-cache checkpoint per ensure_objects spec and report
+                    // coverage.  This adds observability without changing the pass/fail
+                    // outcome (validation is still barrier-only at this point).
+                    if let Some(ref prepare_config) = config.prepare {
+                        let config_hash = sai3_bench::metadata_cache::generate_config_hash(&config);
+                        for (spec_idx, spec) in prepare_config.ensure_objects.iter().enumerate() {
+                            let multi_endpoint_uris = config
+                                .multi_endpoint
+                                .as_ref()
+                                .map(|cfg| cfg.endpoints.as_slice());
+                            match spec.get_base_uri(multi_endpoint_uris) {
+                                Ok(endpoint_uri) => {
+                                    match sai3_bench::metadata_cache::query_checkpoint_coverage(
+                                        &endpoint_uri,
+                                        Some(agent_index),
+                                        &config_hash,
+                                        spec.count,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(cov)) => {
+                                            if cov.covers_all {
+                                                info!("  ✅ Spec[{}] KV cache: {}/{} objects Created (covers all)",
+                                                    spec_idx, cov.created_count, spec.count);
+                                            } else {
+                                                warn!("  ⚠️  Spec[{}] KV cache: {}/{} Created, {}/{} Planned, {}/{} Failed",
+                                                    spec_idx,
+                                                    cov.created_count, spec.count,
+                                                    cov.planned_count, spec.count,
+                                                    cov.failed_count, spec.count);
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            info!("  ℹ️  Spec[{}] No checkpoint found at {} — listing will run at prepare time",
+                                                spec_idx, endpoint_uri);
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "  ⚠️  Spec[{}] Checkpoint query error (non-fatal): {}",
+                                                spec_idx, e
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "  ⚠️  Spec[{}] Could not determine endpoint URI: {}",
+                                        spec_idx, e
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    info!("Validation stage complete (pre-flight checks already passed)");
+                }
             }
+            Ok::<(), String>(())
+        };
+        match stage.timeout_secs {
+            Some(secs) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(secs), stage_body).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(format!(
+                            "Stage '{}' exceeded its time limit of {} s (timeout_secs)",
+                            stage.name, secs
+                        ))
+                    }
+                }
+            }
+            None => stage_body.await?,
         }
 
         // Check completion criteria
@@ -6030,6 +6065,7 @@ workload:
             s3dlio_optimization: None,
             distributed_env: env_map,
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         apply_distributed_env(&config);
@@ -6076,6 +6112,7 @@ workload:
             s3dlio_optimization: None,
             distributed_env: env_map,
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         apply_distributed_env(&config);
@@ -6116,6 +6153,7 @@ workload:
             s3dlio_optimization: None,
             distributed_env: std::collections::HashMap::new(),
             dynamic_put_pool: false,
+            op_timeout_secs: None,
         };
 
         // Should complete without panic

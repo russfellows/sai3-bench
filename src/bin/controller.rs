@@ -3856,6 +3856,7 @@ async fn run_distributed_workload(
                     barrier_sequence: 0,
                     stage_summary: None,
                     engine_replay: Vec::new(),
+                    ops_completed: 0, ops_in_flight: 0,
                 };
                 let _ = tx.send(error_stats); // BUG FIX v0.8.3: unbounded_channel uses send() not send().await
             }
@@ -4330,6 +4331,13 @@ async fn run_distributed_workload(
 
     // Set when the run cannot go on (an agent is gone for good): handled after the loop.
     let mut fatal_agent_failure: Option<String> = None;
+    // B-005: an agent whose storage operations make no progress fails the run, not only an agent that falls silent.
+    let mut progress_watch =
+        sai3_bench::liveness::ProgressWatch::new(std::time::Duration::from_secs(
+            config
+                .op_timeout_secs
+                .unwrap_or(sai3_bench::constants::DEFAULT_OP_TIMEOUT_SECS),
+        ));
     // An engine replay stage: the controller joins the hosts (see sai3_bench::engine_replay::multi)
     let mut engine_coord = sai3_bench::engine_replay::multi::Coordinator::with_build(
         expected_agents,
@@ -4422,6 +4430,16 @@ async fn run_distributed_workload(
                             continue;
                         }
                         tracker.latest_stats = Some(stats.clone());
+                        if let Some(why) = progress_watch.heartbeat(
+                            &stats.agent_id,
+                            stats.ops_in_flight,
+                            stats.ops_completed,
+                            std::time::Instant::now(),
+                        ) {
+                            error!("❌ {}", why);
+                            tracker.error_message = Some(why.clone());
+                            fatal_agent_failure.get_or_insert(why);
+                        }
 
                         // v0.8.9: Compute current_stage early for state transitions
                         let current_stage = WorkloadStage::try_from(stats.current_stage)

@@ -66,6 +66,12 @@ All notable changes to sai3-bench are documented in this file.
   recomputed (no reads; no load or read of that engine starts during the recompute, its writes and deletes go on) and the receiving node writes what the request wrote into
   `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
   GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
+- **No run hangs on an operation that never returns** (B-005): every storage operation has a time limit
+  (`op_timeout_secs`, 300 s by default, replacing the fixed 120 s of the workload) and fails past it, naming itself and
+  its object; a stage's `timeout_secs` is enforced; a stopped job cuts off what does not end within 10 s and the agent
+  takes the next job (saying so when an operation runs on in a blocking thread); and the controller fails an agent
+  whose operations make no progress for longer than the limit, not only one that falls silent. A job's error
+  threshold now names the error that tipped it over.
 - **Exact builds**: every agent of a distributed job must run the controller's exact build, a hash of the source (the
   same with or without git; the commit is shown with it). Otherwise the job starts on no agent, and the controller
   names every such agent and both builds. See "Builds of controller and agents" in docs/USAGE.md.

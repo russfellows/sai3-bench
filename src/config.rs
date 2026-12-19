@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Config {
+    /// Time limit of every storage operation, in seconds [default: `DEFAULT_OP_TIMEOUT_SECS`, 300]. An operation past
+    /// it fails with an error that names it and its object.
+    #[serde(default)]
+    pub op_timeout_secs: Option<u64>,
+
     /// Total wall time to run (e.g. "60s", "5m"). Defaults to 60s if omitted.
     #[serde(default = "default_duration", with = "humantime_serde")]
     pub duration: std::time::Duration,
