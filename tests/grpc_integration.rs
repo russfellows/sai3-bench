@@ -3,18 +3,18 @@
 // Integration test for the gRPC Agent and Controller binaries (PLAINTEXT mode).
 // We only exercise `ping` here to avoid requiring AWS credentials or S3 access.
 
-use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Child, Command as StdCommand};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bind to 127.0.0.1:0 to discover a free ephemeral port, then drop the listener.
-fn pick_free_port() -> io::Result<u16> {
-    let l = TcpListener::bind("127.0.0.1:0")?;
-    let port = l.local_addr()?.port();
-    drop(l);
-    Ok(port)
+/// The port an agent reports in its line "sai3bench-agent listening (PLAINTEXT) on 127.0.0.1:PORT": started with
+/// port 0, it binds a free port itself, so no other process can take it first.
+fn reported_port(text: &str) -> Option<u16> {
+    text.lines().find_map(|l| {
+        l.split_once("listening (PLAINTEXT) on 127.0.0.1:")
+            .and_then(|(_, p)| p.trim().parse().ok())
+    })
 }
 
 /// Wait until the TCP port is connectable (agent is accepting) or timeout.
@@ -33,14 +33,13 @@ fn wait_for_port(addr: &str, timeout: Duration) -> bool {
 /// then runs the controller `ping` with `--insecure`.
 #[test]
 fn agent_and_controller_ping() {
-    // 1) Allocate a free port and compose the listen address
-    let port = pick_free_port().expect("failed to pick a free port");
-    let addr = format!("127.0.0.1:{port}");
-
-    // 2) Start the agent on that address (PLAINTEXT)
+    // 1) Start the agent on port 0 (PLAINTEXT): it binds a free port itself and says which
+    let dir = tempfile::tempdir().unwrap();
+    let said = dir.path().join("agent.out");
     let agent: Child = StdCommand::new(assert_cmd::cargo::cargo_bin!("sai3bench-agent"))
         .arg("--listen")
-        .arg(&addr)
+        .arg("127.0.0.1:0")
+        .stdout(std::fs::File::create(&said).unwrap())
         .spawn()
         .expect("failed to spawn sai3bench-agent");
 
@@ -55,6 +54,20 @@ fn agent_and_controller_ping() {
         }
     }
     let _guard = Guard(Some(agent));
+
+    // 2) Its port, as it says
+    let start = Instant::now();
+    let port = loop {
+        if let Some(p) = reported_port(&std::fs::read_to_string(&said).unwrap_or_default()) {
+            break p;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "agent did not say its port"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    let addr = format!("127.0.0.1:{port}");
 
     // 3) Wait for the agent to be listening (up to 3 seconds)
     assert!(

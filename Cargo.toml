@@ -93,6 +93,7 @@ rust_xlsxwriter = "^0.79"  # Excel file generation
 walkdir = "^2"  # Directory traversal
 
 [build-dependencies]
+sha2 = "^0.10"     # the build id (src/source_id.rs)
 tonic-build = "^0.13"
 prost-build = "^0.13"
 

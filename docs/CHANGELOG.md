@@ -7,6 +7,28 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.10] - 2026-12-18
+
+### Added
+
+- **Exact builds**: every agent of a distributed job must run the controller's exact build, a hash of the source (the
+  same with or without git; the commit is shown with it). Otherwise the job starts on no agent, and the controller
+  names every such agent and both builds. See "Builds of controller and agents" in docs/USAGE.md.
+- **Agents on port 0**: `--listen HOST:0` binds a free port, and the agent's "listening" line gives it.
+- **Progress of an engine replay** while it runs: every 60 s (`--progress-secs`) a line for each engine with the share
+  of its operations done (or "done") and how far it is behind the recording, sampled on a timer so that an engine
+  waiting on an operation that never ends is seen falling behind, and a warning next to an engine projected, at its
+  pace over the last few reports, to miss the limit of its stretch. On several hosts the controller prints each line
+  once. See "Progress" in
+  docs/USAGE.md.
+- **Scores** in the engine replay report (`--decode-tokens-per-sec`, with `--recompute-tokens-per-sec`,
+  `--kv-bytes-per-token` and a requests file next to the trace): GPU time saved as a share of the possible saving
+  (provisional pass mark 90 %), output tokens per second against no storage cache and perfect storage, and an estimated
+  time to the first token, per engine, per host and overall. GPU time = output tokens / decode speed + tokens
+  recomputed / recompute speed + the time the engine had loads under way. The time to the first token is valid only
+  while the replay keeps the recording's schedule. `--output-tokens-from` uses another recording's output tokens, so that
+  setups compare on the same work. See "Scores" in docs/USAGE.md.
+
 ## [0.9.8] - 2026-12-18
 
 ### Added
@@ -77,6 +99,20 @@ All notable changes to sai3-bench are documented in this file.
   with a space check, a refusal of folders that are not empty and a guarded `--clear`. Engine replay
   checks (with metadata only) that those objects exist, with their sizes, before it starts.
 
+### Changed
+
+- Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
+  thread per waiting operation. With more than 512 waiting operations the old code could not even
+  start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
+- `sai3-bench sort` and the multi-process op-log merge keep `thread`, `client_id`, `n_objects`,
+  `first_byte` and `end` of TSV input (they wrote 0 and empty values); only `idx` is renumbered.
+
+### Fixed
+
+- The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
+  earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
+  an error.
+
 ## [0.9.2] - 2026-12-18
 
 ### Behaviour changes: read these before upgrading
@@ -108,11 +144,6 @@ All notable changes to sai3-bench are documented in this file.
 
 - **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
   versions. The AWS SDK and smithy crates stay at the versions in s3dlio v0.10.2's own `Cargo.lock`.
-- Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
-  thread per waiting operation. With more than 512 waiting operations the old code could not even
-  start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
-- `sai3-bench sort` and the multi-process op-log merge keep `thread`, `client_id`, `n_objects`,
-  `first_byte` and `end` of TSV input (they wrote 0 and empty values); only `idx` is renumbered.
 
 ### Fixed
 
@@ -185,9 +216,6 @@ All notable changes to sai3-bench are documented in this file.
   measured its lag, so a large write looked slow by that time. The data is now generated up to a second before the write is
   scheduled, in up to 1 GiB of memory. A write that does not fit generates its data when it is its turn, and that time
   shows as lag.
-- The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
-  earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
-  an error.
 
 ### Distributed runs
 

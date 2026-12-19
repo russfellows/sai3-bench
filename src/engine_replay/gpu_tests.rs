@@ -82,6 +82,7 @@ fn settings(parts: u32) -> ReportSettings {
         gpus_per_engine: parts,
         store_ranks: None,
         parts_per_object: parts,
+        score: None,
     }
 }
 

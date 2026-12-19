@@ -168,6 +168,8 @@ pub struct MemoryStore {
     pub delay: std::time::Duration,
     /// URIs whose writes fail
     pub fail_writes: Mutex<Vec<String>>,
+    /// URIs whose reads never return
+    pub hang_reads: Mutex<Vec<String>>,
 }
 
 impl MemoryStore {
@@ -200,6 +202,9 @@ impl MemoryStore {
 impl EngineStore for MemoryStore {
     async fn read_into(&self, uri: &str, dst: &mut [u8]) -> Result<()> {
         self.pause().await;
+        if self.hang_reads.lock().unwrap().iter().any(|u| u == uri) {
+            std::future::pending::<()>().await;
+        }
         let objects = self.objects.lock().unwrap();
         let data = objects
             .get(uri)

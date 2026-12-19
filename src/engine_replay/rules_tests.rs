@@ -516,6 +516,7 @@ fn report_of(s: Stretch, out: &StretchOutcome) -> Report {
         gpus_per_engine: 1,
         parts_per_object: 1,
         store_ranks: None,
+        score: None,
     };
     let ending = Ending {
         cannot_keep_up: out.cannot_keep_up.clone(),

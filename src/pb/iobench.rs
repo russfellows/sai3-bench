@@ -5,6 +5,11 @@ pub struct Empty {}
 pub struct PingReply {
     #[prost(string, tag = "1")]
     pub version: ::prost::alloc::string::String,
+    /// The exact build (a hash of the source) and its commit, for people; empty from agents built before they were sent
+    #[prost(string, tag = "2")]
+    pub build: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub build_label: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RunGetRequest {

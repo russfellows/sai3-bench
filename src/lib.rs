@@ -20,7 +20,8 @@ pub mod data_gen_pool; // Thread-local data generator pool for 50+ GB/s performa
 pub mod directory_tree; // Directory structure generation (width/depth model)
 pub mod engine_replay; // Engine replay: loads, engines, report (see docs/USAGE.md)
 pub mod job_gate; // Stops a distributed job for real: no operation starts any more, the last ones are waited for
-pub mod live_stats; // Live stats tracking for distributed execution (v0.7.5+)
+pub mod live_stats;
+pub mod source_id; // Live stats tracking for distributed execution (v0.7.5+)
 
 #[cfg(test)]
 mod config_tests; // Unit tests for config module (base_uri handling, etc.)
