@@ -1,12 +1,12 @@
 # sai3-bench: Multi-Protocol I/O Benchmarking Suite
 
-[![Version](https://img.shields.io/badge/version-0.9.6-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
+[![Version](https://img.shields.io/badge/version-0.9.8-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/russfellows/sai3-bench)
-[![Tests](https://img.shields.io/badge/tests-1012%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
+[![Tests](https://img.shields.io/badge/tests-1053%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
-**Latest: v0.9.6** — s3dlio 0.10.4: AWS_S3_ADDRESSING_STYLE=virtual now works for S3 targets, plus cargo fmt and clippy clean-up. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
+**Latest: v0.9.8** — Engine replay on several hosts, with returns on another node and several GPUs per engine, plus fixes. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 

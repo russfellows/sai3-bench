@@ -18,6 +18,12 @@ pub mod cli;
 pub mod core;
 pub mod direct;
 mod folder;
+#[cfg(test)]
+mod gpu_tests;
+pub mod moved;
+#[cfg(test)]
+mod moved_tests;
+pub mod multi;
 pub mod prefill;
 pub mod real_driver;
 pub mod report;
@@ -26,16 +32,18 @@ pub mod store;
 pub mod trace;
 pub mod virtual_driver;
 
+use serde::{Deserialize, Serialize};
 use trace::OpKind;
 
 /// What happened to one operation. Times are ns since the engine started replaying.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpRecord {
     pub engine: u32,
     /// `idx` of the trace row
     pub idx: u64,
     pub kind: OpKind,
-    /// Load number of the trace (0: none)
+    /// Load number of the trace (0: none). For a write, the load of its request: the latest load boundary, start or
+    /// end, before it.
     pub load: u32,
     /// The recorded time it belongs to, ns since the starting point: its own start, and for a read of a load the start
     /// of that load
@@ -53,10 +61,19 @@ pub struct OpRecord {
     pub data_wait_ns: i64,
     /// The error, if the operation failed
     pub error: Option<String>,
+    /// Done by a guest engine (the receiving node of moved requests), not by the engine of that number
+    #[serde(default)]
+    pub guest: bool,
+    /// A write of a request whose load moved to another node
+    #[serde(default)]
+    pub of_moved: bool,
+    /// The GPU of the engine that did it (0 with one GPU)
+    #[serde(default)]
+    pub gpu: u8,
 }
 
 /// A load as it happened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadRecord {
     pub engine: u32,
     /// Load number of the trace
@@ -71,6 +88,16 @@ pub struct LoadRecord {
     pub recorded_end_ns: i64,
     /// Actual end (end of the last read), when all its reads ended
     pub end_ns: Option<i64>,
+    /// It landed on another node (see `moved`)
+    #[serde(default)]
+    pub moved: bool,
+    /// Bytes its reads would read
+    #[serde(default)]
+    pub bytes: u64,
+    /// A moved load on per-node storage: the time the engine stalls to recompute it (bytes / bytes per token / tokens
+    /// per second); 0 otherwise
+    #[serde(default)]
+    pub recompute_ns: i64,
 }
 
 impl LoadRecord {
@@ -87,7 +114,7 @@ impl LoadRecord {
 
 /// A write that was due but never started (the replay stopped at an error first, or an earlier
 /// operation on its object was due only after the stop).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnstartedWrite {
     pub engine: u32,
     pub idx: u64,
@@ -96,7 +123,7 @@ pub struct UnstartedWrite {
 }
 
 /// Everything one engine did.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineRun {
     pub engine: u32,
     /// The engine's starting point, ns since the start of the trace
@@ -122,6 +149,9 @@ pub struct EngineRun {
     /// When it began and ended the measured stretch of the recording (`--recorded-duration`), if it did
     pub stretch_begin_ns: Option<i64>,
     pub stretch_end_ns: Option<i64>,
+    /// A guest (see `real_driver::EngineSetup::guest_of`): the receiving node of this home engine's moved requests
+    #[serde(default)]
+    pub guest_of: Option<u32>,
 }
 
 impl EngineRun {
@@ -154,8 +184,8 @@ impl Stretch {
 }
 
 /// The storage was too slow: an engine did not come to the end of its stretch in time. A result, but not a measurement.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CannotKeepUp(pub String);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CannotKeepUp(pub String, pub u32);
 
 impl std::fmt::Display for CannotKeepUp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -179,11 +209,17 @@ impl std::error::Error for ClientLimited {}
 
 impl CannotKeepUp {
     fn new(engine: u32, s: &Stretch) -> Self {
-        Self(format!(
+        let message = format!(
             "engine {engine:04} did not finish its {:.1} s of recorded time (warm-up included) in {} times that time",
             (s.warmup_ns + s.length_ns) as f64 / 1e9,
             s.max_slowdown
-        ))
+        );
+        Self(message, engine)
+    }
+
+    /// The engine that was too slow
+    pub fn engine(&self) -> u32 {
+        self.1
     }
 }
 

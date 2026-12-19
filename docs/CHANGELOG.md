@@ -7,6 +7,33 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.8] - 2026-12-18
+
+### Added
+
+- **Engine replay on several hosts**: an `engine_replay` stage of a distributed job. Each agent replays a contiguous
+  share of the engine numbers; the work of each engine depends only on its number and the total, not on the number of
+  hosts. Agents with another trace (SHA-256) or program version are refused before any I/O. Prefill per host or by one
+  host for all. All hosts start at one moment, corrected for their clocks (more than 10 ms apart makes the result
+  invalid). With `recorded_duration` all engines on all hosts go on until all have finished, and one host that is too
+  slow stops all (exit status 3); a host that fails or is lost stops all at once, and the report still says why. Each
+  host's clock is measured with probes and reported with its uncertainty. One `engine_replay` stage per job. The
+  controller makes one report from everything the engines did, with each host's part and the worst host, and writes
+  `engine_replay_report.json`. See "Engine replay on several hosts" in docs/USAGE.md.
+- **One engine on several GPUs** in engine replay (`--gpus-per-engine G`, `--store-ranks 1`; the same for
+  `replay-prefill` and as stage settings). Every object becomes G parts `NAME.gpuK` of the recorded size divided by G,
+  rounded up to 4 KiB (the same bytes on every target); every operation one per GPU, each GPU with its own reads and
+  writes at once, and buffers and threads for them; a load ends with its last GPU's share. The report always names the
+  GPUs per engine, store ranks and parts per object, counts parts and chunks, and adds how far apart the GPUs start
+  and end measured loads and their writes, the slowest GPU, and the most reads at once per GPU and per engine. See "One engine on several GPUs" in
+  docs/USAGE.md.
+- **Returns on another node** in engine replay (`--moved-share`, `--moved-seed`, `--moved-storage per-node|shared`,
+  `--recompute-tokens-per-sec`, `--kv-bytes-per-token`, `--recompute-source`; the same as stage settings). A stated
+  share of the loads lands on another node, chosen by seed, engine and load only. On per-node storage the load is
+  recomputed (no reads; no load or read of that engine starts during the recompute, its writes and deletes go on) and the receiving node writes what the request wrote into
+  `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
+  GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
+
 ## [0.9.6] - 2026-12-18
 
 ### Dependencies

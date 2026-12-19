@@ -45,6 +45,12 @@ pub struct ReportSettings {
     pub backlog_sample_ns: i64,
     /// Measure this stretch of the recording instead of a window of time
     pub stretch: Option<Stretch>,
+    /// Returns that land on another node, if any
+    pub moved: Option<super::moved::MovedSettings>,
+    /// GPUs per engine, the ranks that store the cache (None: every GPU) and parts per object (1 when stored once)
+    pub gpus_per_engine: u32,
+    pub store_ranks: Option<u32>,
+    pub parts_per_object: u32,
 }
 
 impl ReportSettings {
@@ -304,6 +310,8 @@ pub struct Ending {
     pub direct_io: Option<DirectCounts>,
     /// The storage was too slow for the stretch of the recording: a result of its own kind
     pub cannot_keep_up: Option<CannotKeepUp>,
+    /// When the engines' clocks started, ns since the Unix epoch (a real replay)
+    pub started_at_ns: Option<i64>,
 }
 
 /// The whole report.
@@ -332,6 +340,116 @@ pub struct Report {
     pub planned_ops: u64,
     /// Operations that were never started (issuing stopped, or the replay failed)
     pub not_started_ops: u64,
+    /// A replay on several hosts: each host's part (see `super::multi`)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<HostReport>,
+    /// For each measure, the host where it is worst
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worst_hosts: Vec<WorstHost>,
+    /// Returns that landed on another node
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MovedReport>,
+    /// One engine on several GPUs
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<GpuReport>,
+    /// Always: GPUs per engine, the ranks that store the cache (None: every GPU) and parts per object. With more than one
+    /// part, the counts of reads, writes and failures are of parts.
+    pub gpus_per_engine: u32,
+    pub store_ranks: Option<u32>,
+    pub parts_per_object: u32,
+}
+
+/// One engine on several GPUs (see `Trace::split_for_gpus`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GpuReport {
+    pub gpus_per_engine: u32,
+    /// Parts of each object: the recorded size divided by this, rounded up to 4 KiB, the last part taking the rest
+    /// (the same bytes on every target). 1 when the cache is stored once.
+    pub parts_per_object: u32,
+    /// Measured loads: how far apart the GPUs' first starts and last ends are (ns)
+    pub read_start_spread: Dist,
+    pub read_end_spread: Dist,
+    /// Writes (each recorded write is one part per GPU): the same
+    pub write_start_spread: Dist,
+    pub write_end_spread: Dist,
+    /// For each GPU, the share of the measured loads it finished last
+    pub last_to_finish: Vec<f64>,
+    /// For each engine, the GPU that finished last most often, and how often (share of its loads)
+    pub slowest: Vec<SlowestGpu>,
+    /// The most reads in flight at once: of one GPU, and of one engine
+    pub most_reads_per_gpu: u64,
+    pub most_reads_per_engine: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SlowestGpu {
+    pub engine: u32,
+    pub gpu: u32,
+    pub share: f64,
+}
+
+/// Returns that landed on another node (see `super::moved`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MovedReport {
+    pub share: f64,
+    pub seed: u64,
+    pub storage: super::moved::MovedStorage,
+    pub recompute_tokens_per_sec: Option<f64>,
+    pub recompute_source: Option<String>,
+    pub kv_bytes_per_token: Option<u64>,
+    /// Measured loads that moved; every count below covers these loads
+    pub loads: u64,
+    /// Per-node storage: the reads the home node did not do, their bytes, and the time recomputed instead
+    pub reads_not_issued: u64,
+    pub bytes_not_read: u64,
+    /// The time the engines stalled to recompute them (bytes / bytes per token / tokens per second)
+    pub recompute_ns: i64,
+    /// How much longer those loads took than their recompute: waits for earlier operations on their objects
+    pub recompute_wait_ns: i64,
+    /// Per-node storage: what the receiving nodes wrote of the moved requests (never read again)
+    pub extra_writes: u64,
+    pub extra_write_bytes: u64,
+    /// Per-node storage: the same writes done by the home engine too, only so that its later loads find their objects.
+    /// In a real system they would exist only on the receiving node, and the home node's later loads would partly
+    /// recompute: these are not real traffic, and the replay understates the cost of moved sessions.
+    pub home_writes_kept: u64,
+    pub home_write_bytes_kept: u64,
+    /// Of those, how many failed: not failures of the real traffic, and not in `failures_total`
+    pub home_writes_kept_failed: u64,
+    /// The recompute time avoided, less the load time, as a share of the recompute time, over the measured loads; a
+    /// load recomputed on another node saves nothing. Without the moved loads, for comparison. Only with a recompute
+    /// speed and bytes per token.
+    pub gpu_time_saved: Option<f64>,
+    pub gpu_time_saved_without_moves: Option<f64>,
+}
+
+/// One host's part of a replay on several hosts.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HostReport {
+    pub agent: String,
+    pub first_engine: u32,
+    pub last_engine: u32,
+    /// How much later than the first host its engines' clocks started, on the controller's clock. This shows how exactly
+    /// each host kept the start it was given; that the hosts' clocks agree is known only to within the uncertainty below.
+    pub start_offset_ns: i64,
+    /// How far the host's clock is ahead of the controller's, as measured before the start
+    pub clock_offset_ns: Option<i64>,
+    /// The uncertainty of that measurement: half the round trip of the best of several probes
+    pub clock_uncertainty_ns: Option<i64>,
+    /// Its engines together
+    pub overall: EngineReport,
+    pub client_limited: Option<String>,
+    pub error: Option<String>,
+    pub direct_io: Option<DirectCounts>,
+}
+
+/// The host with the worst value of one measure.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct WorstHost {
+    pub measure: &'static str,
+    pub agent: String,
+    pub value: f64,
+    pub unit: &'static str,
 }
 
 /// Compute the report from what the engines did.
@@ -341,17 +459,32 @@ pub fn build_report(
     skipped_rows: u64,
     ending: Ending,
 ) -> Report {
-    let mut engines: Vec<EngineReport> = runs
+    // Guests (the receiving nodes of moved requests) come after the engines; they are not engines of their own.
+    let split = runs.partition_point(|r| r.guest_of.is_none());
+    if runs[split..].iter().any(|r| r.guest_of.is_none()) {
+        return Report {
+            error: Some(
+                "the report needs the guests (receiving nodes) after the engines".to_string(),
+            ),
+            ..Report::default()
+        };
+    }
+    let (homes, guests) = runs.split_at(split);
+    let real = real_traffic(runs, settings);
+    let real_homes = &real[..homes.len()];
+    let mut engines: Vec<EngineReport> = real_homes
         .iter()
         .map(|r| engine_report(std::slice::from_ref(r), settings, Some(r)))
         .collect();
     engines.sort_by_key(|e| e.engine);
-    let overall = engine_report(runs, settings, None);
+    let overall = engine_report(&real, settings, None);
     let planned: u64 = runs.iter().map(|r| r.planned_ops).sum();
     let started: u64 = runs.iter().map(|r| r.ops.len() as u64).sum();
-    let failures = runs.iter().flat_map(|r| &r.ops);
+    // Failures of the real traffic only: a failed write kept for consistency has its own line.
+    let failures = real.iter().flat_map(|r| &r.ops);
     let client_limited = client_limited(&engines, &overall);
     let keeps_up = ending.cannot_keep_up.is_none();
+    let measured = engines_measured(homes, settings);
     Report {
         complete: ending.error.is_none() && keeps_up,
         error: ending
@@ -359,7 +492,7 @@ pub fn build_report(
             .or(ending.cannot_keep_up.map(|e| e.to_string())),
         stretch: settings
             .stretch
-            .map(|s| stretch_report(runs, &s, !keeps_up)),
+            .map(|s| stretch_report(homes, &s, !keeps_up)),
         direct_io: ending.direct_io,
         client_limited,
         worst: worst(&engines),
@@ -370,12 +503,275 @@ pub fn build_report(
         skipped_rows,
         planned_ops: planned,
         not_started_ops: planned.saturating_sub(started),
+        hosts: Vec::new(),
+        worst_hosts: Vec::new(),
+        moved: settings
+            .moved
+            .as_ref()
+            .map(|m| moved_report(m, homes, guests, &measured)),
+        gpus: (settings.parts_per_object > 1).then(|| gpu_report(settings, real_homes, &measured)),
+        gpus_per_engine: settings.gpus_per_engine,
+        store_ranks: settings.store_ranks,
+        parts_per_object: settings.parts_per_object,
+    }
+}
+
+/// The real traffic of `runs`, in the same order: on per-node storage, the home writes of moved requests are kept only
+/// for consistency (a real home node would not have them), so they are left out; the receiving nodes' writes are real.
+/// A guest (receiving node) is measured in its home engine's window.
+pub fn real_traffic(runs: &[EngineRun], settings: &ReportSettings) -> Vec<EngineRun> {
+    let per_node = settings
+        .moved
+        .as_ref()
+        .is_some_and(|m| m.storage == super::moved::MovedStorage::PerNode);
+    runs.iter()
+        .map(|r| match r.guest_of {
+            None if per_node => EngineRun {
+                ops: r.ops.iter().filter(|o| !o.of_moved).cloned().collect(),
+                ..r.clone()
+            },
+            None => r.clone(),
+            Some(h) => {
+                let home = runs.iter().find(|x| x.guest_of.is_none() && x.engine == h);
+                EngineRun {
+                    stretch_begin_ns: home.and_then(|h| h.stretch_begin_ns),
+                    stretch_end_ns: home.and_then(|h| h.stretch_end_ns),
+                    stopped_at_ns: home.and_then(|h| h.stopped_at_ns).or(r.stopped_at_ns),
+                    ..r.clone()
+                }
+            }
+        })
+        .collect()
+}
+
+/// How the GPUs of each engine kept together.
+fn gpu_report(
+    settings: &ReportSettings,
+    runs: &[EngineRun],
+    measured: &std::collections::HashSet<(u32, u32)>,
+) -> GpuReport {
+    use std::collections::BTreeMap;
+    let g = settings.parts_per_object as usize;
+    // (first start, last end) per GPU, of each group of parts
+    type Spans = BTreeMap<(u32, u64), Vec<(i64, i64)>>;
+    let mut reads: Spans = BTreeMap::new();
+    let mut writes: Spans = BTreeMap::new();
+    for o in runs.iter().flat_map(|r| &r.ops) {
+        let (map, key) = match o.kind {
+            OpKind::Read if measured.contains(&(o.engine, o.load)) => {
+                (&mut reads, (o.engine, u64::from(o.load)))
+            }
+            OpKind::Write if measured.contains(&(o.engine, o.load)) => {
+                (&mut writes, (o.engine, o.idx))
+            }
+            _ => continue,
+        };
+        let spans = map
+            .entry(key)
+            .or_insert_with(|| vec![(i64::MAX, i64::MIN); g]);
+        let s = &mut spans[usize::from(o.gpu)];
+        *s = (s.0.min(o.start_ns), s.1.max(o.end_ns));
+    }
+    let spread = |map: &Spans| -> (Dist, Dist) {
+        let complete = map.values().filter(|s| s.iter().all(|x| x.0 != i64::MAX));
+        let (starts, ends): (Vec<i64>, Vec<i64>) = complete
+            .map(|s| {
+                let first = s.iter().map(|x| x.0);
+                let last = s.iter().map(|x| x.1);
+                (
+                    first.clone().max().unwrap_or(0) - first.min().unwrap_or(0),
+                    last.clone().max().unwrap_or(0) - last.min().unwrap_or(0),
+                )
+            })
+            .unzip();
+        (Dist::of(starts), Dist::of(ends))
+    };
+    let (read_start_spread, read_end_spread) = spread(&reads);
+    let (write_start_spread, write_end_spread) = spread(&writes);
+    // Which GPU finished each load last (the first of equals)
+    let mut last = vec![0u64; g];
+    let mut per_engine: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    for ((engine, _), s) in reads
+        .iter()
+        .filter(|(_, s)| s.iter().all(|x| x.0 != i64::MAX))
+    {
+        let gpu = (0..g)
+            .max_by_key(|&k| (s[k].1, std::cmp::Reverse(k)))
+            .unwrap_or(0);
+        last[gpu] += 1;
+        per_engine.entry(*engine).or_insert_with(|| vec![0; g])[gpu] += 1;
+    }
+    let loads = last.iter().sum::<u64>().max(1) as f64;
+    let slowest = per_engine
+        .into_iter()
+        .map(|(engine, counts)| {
+            let (gpu, n) = counts
+                .iter()
+                .enumerate()
+                .max_by_key(|(k, n)| (**n, std::cmp::Reverse(*k)))
+                .unwrap();
+            SlowestGpu {
+                engine,
+                gpu: gpu as u32,
+                share: *n as f64 / counts.iter().sum::<u64>().max(1) as f64,
+            }
+        })
+        .collect();
+    let in_flight = |filter: &dyn Fn(&OpRecord) -> bool| -> u64 {
+        runs.iter()
+            .map(|r| {
+                let ops = r.ops.iter().filter(|o| o.kind == OpKind::Read && filter(o));
+                most_at_once(ops.map(|o| (o.start_ns, o.end_ns)), i64::MIN, i64::MAX)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let most_reads_per_engine = in_flight(&|_| true);
+    let most_reads_per_gpu = (0..g as u8)
+        .map(|k| in_flight(&|o| o.gpu == k))
+        .max()
+        .unwrap_or(0);
+    GpuReport {
+        gpus_per_engine: settings.gpus_per_engine,
+        parts_per_object: settings.parts_per_object,
+        read_start_spread,
+        read_end_spread,
+        write_start_spread,
+        write_end_spread,
+        last_to_finish: last.iter().map(|n| *n as f64 / loads).collect(),
+        slowest,
+        most_reads_per_gpu,
+        most_reads_per_engine,
+    }
+}
+
+/// The loads that are measured, as (engine, load number).
+fn engines_measured(
+    runs: &[EngineRun],
+    settings: &ReportSettings,
+) -> std::collections::HashSet<(u32, u32)> {
+    runs.iter()
+        .flat_map(|r| {
+            let e = engine_report(std::slice::from_ref(r), settings, Some(r));
+            e.measured_loads
+                .into_iter()
+                .map(move |l| (r.engine, l.load))
+        })
+        .collect()
+}
+
+fn moved_report(
+    m: &super::moved::MovedSettings,
+    runs: &[EngineRun],
+    guests: &[EngineRun],
+    measured: &std::collections::HashSet<(u32, u32)>,
+) -> MovedReport {
+    use super::moved::MovedStorage;
+    let per_node = m.storage == MovedStorage::PerNode;
+    // Everything below covers the same loads: the moved loads that were measured.
+    let moved: Vec<&LoadRecord> = runs
+        .iter()
+        .flat_map(|r| &r.loads)
+        .filter(|l| l.moved && measured.contains(&(l.engine, l.number)))
+        .collect();
+    let of_measured = |engine: u32, load: u32| measured.contains(&(engine, load));
+    let ok_write = |o: &&OpRecord| o.kind == OpKind::Write && o.error.is_none();
+    // The receiving nodes' writes of the measured moved requests, and the same writes kept at home
+    let extra: Vec<&OpRecord> = guests
+        .iter()
+        .flat_map(|g| {
+            g.ops
+                .iter()
+                .filter(move |o| g.guest_of.is_some_and(|h| of_measured(h, o.load)))
+        })
+        .filter(ok_write)
+        .collect();
+    let kept: Vec<&OpRecord> = runs
+        .iter()
+        .flat_map(|r| {
+            r.ops
+                .iter()
+                .filter(|o| o.of_moved && of_measured(r.engine, o.load))
+        })
+        .filter(ok_write)
+        .collect();
+    let recompute_ns: i64 = if per_node {
+        moved.iter().map(|l| l.recompute_ns).sum()
+    } else {
+        0
+    };
+    // GPU time saved over the measured loads: the recompute time avoided, less the load time; a load recomputed on
+    // another node stalls its engine for its recompute time and saves nothing.
+    let saved = |with_moved: bool| -> Option<f64> {
+        let ns_per_byte = m.ns_per_byte()?;
+        let (mut avoided, mut all) = (0.0, 0.0);
+        for l in runs.iter().flat_map(|r| &r.loads) {
+            let Some(end) = l.end_ns else { continue };
+            if !measured.contains(&(l.engine, l.number)) || (l.moved && !with_moved) {
+                continue;
+            }
+            let recompute = l.bytes as f64 * ns_per_byte;
+            let cost = if l.moved && per_node {
+                l.recompute_ns as f64
+            } else {
+                (end - l.start_ns) as f64
+            };
+            avoided += recompute - cost;
+            all += recompute;
+        }
+        (all > 0.0).then(|| avoided / all)
+    };
+    MovedReport {
+        share: m.rule.share,
+        seed: m.rule.seed,
+        storage: m.storage,
+        recompute_tokens_per_sec: m.recompute_tokens_per_sec,
+        recompute_source: m.recompute_source.clone(),
+        kv_bytes_per_token: m.kv_bytes_per_token,
+        loads: moved.len() as u64,
+        reads_not_issued: if per_node {
+            moved.iter().map(|l| u64::from(l.reads)).sum()
+        } else {
+            0
+        },
+        bytes_not_read: if per_node {
+            moved.iter().map(|l| l.bytes).sum()
+        } else {
+            0
+        },
+        recompute_ns,
+        recompute_wait_ns: if per_node {
+            moved
+                .iter()
+                .filter_map(|l| l.end_ns.map(|e| (e - l.start_ns - l.recompute_ns).max(0)))
+                .sum()
+        } else {
+            0
+        },
+        extra_writes: extra.len() as u64,
+        extra_write_bytes: extra.iter().map(|o| o.bytes).sum(),
+        home_writes_kept: if per_node { kept.len() as u64 } else { 0 },
+        home_write_bytes_kept: if per_node {
+            kept.iter().map(|o| o.bytes).sum()
+        } else {
+            0
+        },
+        home_writes_kept_failed: if per_node {
+            runs.iter()
+                .flat_map(|r| &r.ops)
+                .filter(|o| o.of_moved && o.kind == OpKind::Write && o.error.is_some())
+                .count() as u64
+        } else {
+            0
+        },
+        gpu_time_saved: saved(true),
+        gpu_time_saved_without_moves: saved(false),
     }
 }
 
 /// Was the client the limit, for all engines together or for any one of them? One engine that waits for its client has no valid
 /// result either, however many others there are to hide it.
-fn client_limited(engines: &[EngineReport], overall: &EngineReport) -> Option<String> {
+pub(crate) fn client_limited(engines: &[EngineReport], overall: &EngineReport) -> Option<String> {
     let limited: Vec<(&EngineReport, String)> = engines
         .iter()
         .filter_map(|e| e.started_late.client_limited(&e.counts).map(|why| (e, why)))
@@ -425,7 +821,7 @@ fn stretch_report(runs: &[EngineRun], s: &Stretch, cannot_keep_up: bool) -> Stre
 }
 
 /// The engine with the largest value of each measure (the first one of equals).
-fn worst(engines: &[EngineReport]) -> Vec<Worst> {
+pub(crate) fn worst(engines: &[EngineReport]) -> Vec<Worst> {
     type Measure = (&'static str, &'static str, fn(&EngineReport) -> Option<f64>);
     let measures: [Measure; 7] = [
         ("load time p99", "ms", |e| to_ms(e.loads.all.p99_ns)),
@@ -509,7 +905,7 @@ fn time_window(runs: &[EngineRun], settings: &ReportSettings) -> (i64, i64) {
 }
 
 /// The report of `runs` taken together (one engine, or all).
-fn engine_report(
+pub(crate) fn engine_report(
     runs: &[EngineRun],
     settings: &ReportSettings,
     single: Option<&EngineRun>,
@@ -573,7 +969,9 @@ fn engine_report(
                         if settings.stretch.is_none() && l.start_ns < from {
                             under_way.push(t);
                         }
-                        if l.reads as usize > settings.large_load_reads {
+                        // Recorded chunks, not parts
+                        let chunks = l.reads as usize / settings.parts_per_object.max(1) as usize;
+                        if chunks > settings.large_load_reads {
                             large_times.push(t);
                         }
                     }
@@ -846,7 +1244,7 @@ fn overs_line(overs: &[Over]) -> String {
         .join(", ")
 }
 
-fn write_section(out: &mut String, title: &str, e: &EngineReport) {
+fn write_section(out: &mut String, title: &str, e: &EngineReport, parts: u32) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "{title}");
     let _ = writeln!(
@@ -955,6 +1353,24 @@ fn write_section(out: &mut String, title: &str, e: &EngineReport) {
         ms(e.started_late.data_wait_sum_ns)
     );
     let c = &e.counts;
+    if parts > 1 {
+        // Every recorded operation is one per part.
+        let p = u64::from(parts);
+        let _ = writeln!(
+            out,
+            "  operations:      parts read {} ({}), parts written {} ({}), parts deleted {}, failed parts {}; recorded chunks: {} read, {} written, {} deleted",
+            c.reads,
+            mib(c.read_bytes),
+            c.writes,
+            mib(c.write_bytes),
+            c.deletes,
+            c.failures,
+            c.reads / p,
+            c.writes / p,
+            c.deletes / p
+        );
+        return;
+    }
     let _ = writeln!(
         out,
         "  operations:      reads {} ({}), writes {} ({}), deletes {}, failures {}",
@@ -994,6 +1410,20 @@ pub fn render_text(report: &Report) -> String {
     }
     let _ = writeln!(out, "Engine replay report");
     let _ = writeln!(out, "  engines: {}", report.engines.len());
+    let _ = writeln!(
+        out,
+        "  GPUs per engine: {}, store ranks: {}, parts per object: {}{}",
+        report.gpus_per_engine,
+        report
+            .store_ranks
+            .map_or("every GPU".to_string(), |r| r.to_string()),
+        report.parts_per_object,
+        if report.parts_per_object > 1 {
+            " (counts of reads, writes and failures are of parts; chunks are given too)"
+        } else {
+            ""
+        }
+    );
     for e in &report.engines {
         let _ = writeln!(
             out,
@@ -1025,11 +1455,17 @@ pub fn render_text(report: &Report) -> String {
     if report.failures_total > 0 {
         let _ = writeln!(
             out,
-            "  FAILED operations in the whole replay, warm-up included: {}",
+            "  FAILED operations{} in the whole replay, warm-up included: {}",
+            if report.parts_per_object > 1 {
+                " (parts)"
+            } else {
+                ""
+            },
             report.failures_total
         );
     }
-    write_section(&mut out, "All engines", &report.overall);
+    let parts = report.parts_per_object;
+    write_section(&mut out, "All engines", &report.overall, parts);
     if report.engines.len() > 1 {
         let _ = writeln!(out, "Worst engine for each measure");
         for w in &report.worst {
@@ -1040,8 +1476,147 @@ pub fn render_text(report: &Report) -> String {
             );
         }
     }
+    if let Some(m) = &report.moved {
+        let pct = |v: Option<f64>| {
+            v.map_or("not known (no recompute speed)".to_string(), |v| {
+                format!("{:.1} %", v * 100.0)
+            })
+        };
+        let _ = writeln!(
+            out,
+            "Returns on another node: {:.1} % of the loads (seed {}), {:?} storage: {} measured loads moved",
+            m.share * 100.0,
+            m.seed,
+            m.storage,
+            m.loads
+        );
+        if m.storage == super::moved::MovedStorage::PerNode {
+            let _ = writeln!(
+                out,
+                "  recomputed instead of read: {} reads, {} bytes, {:.3} s of stalled engines (and {:.3} s of waits on earlier operations); the receiving nodes wrote {} objects, {} bytes (extra, real traffic, in the totals)",
+                m.reads_not_issued,
+                m.bytes_not_read,
+                m.recompute_ns as f64 / 1e9,
+                m.recompute_wait_ns as f64 / 1e9,
+                m.extra_writes,
+                m.extra_write_bytes
+            );
+            let _ = writeln!(
+                out,
+                "  kept for consistency, NOT real traffic and not in the totals: the home engines also wrote those {} objects, {} bytes, so that their later loads find them (a real home node would not have them and would partly recompute: this replay understates the cost of moved sessions)",
+                m.home_writes_kept,
+                m.home_write_bytes_kept
+            );
+            if m.home_writes_kept_failed > 0 {
+                let _ = writeln!(
+                    out,
+                    "  FAILED writes kept for consistency (not in the failures of the real traffic): {}",
+                    m.home_writes_kept_failed
+                );
+            }
+        }
+        if let (Some(t), Some(b)) = (m.recompute_tokens_per_sec, m.kv_bytes_per_token) {
+            let _ = writeln!(
+                out,
+                "  recompute speed {t} tokens/s at {b} bytes per token ({})",
+                m.recompute_source.as_deref().unwrap_or("source not given")
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  GPU time saved: {} (without the moved loads: {})",
+            pct(m.gpu_time_saved),
+            pct(m.gpu_time_saved_without_moves)
+        );
+    }
+    if let Some(gp) = &report.gpus {
+        let ms = |d: &Dist, p: &str| {
+            let v = match p {
+                "p50" => d.p50_ns,
+                "p99" => d.p99_ns,
+                _ => d.max_ns,
+            };
+            v.map_or("-".to_string(), |v| format!("{:.3}", v as f64 / 1e6))
+        };
+        let _ = writeln!(
+            out,
+            "GPUs: {} per engine; every object in {} parts of the recorded size / {}, rounded up to 4 KiB, the same bytes on every target",
+            gp.gpus_per_engine, gp.parts_per_object, gp.parts_per_object
+        );
+        for (what, s, e) in [
+            ("loads", &gp.read_start_spread, &gp.read_end_spread),
+            ("writes", &gp.write_start_spread, &gp.write_end_spread),
+        ] {
+            let _ = writeln!(
+                out,
+                "  {what}: the GPUs began within {} / {} / {} ms and ended within {} / {} / {} ms (p50 / p99 / max)",
+                ms(s, "p50"),
+                ms(s, "p99"),
+                ms(s, "max"),
+                ms(e, "p50"),
+                ms(e, "p99"),
+                ms(e, "max")
+            );
+        }
+        let shares: Vec<String> = gp
+            .last_to_finish
+            .iter()
+            .enumerate()
+            .map(|(k, s)| format!("GPU {k} {:.1} %", s * 100.0))
+            .collect();
+        let _ = writeln!(out, "  finished a load last: {}", shares.join(", "));
+        for s in &gp.slowest {
+            let _ = writeln!(
+                out,
+                "  engine {:04}: slowest GPU {} ({:.1} % of its loads)",
+                s.engine,
+                s.gpu,
+                s.share * 100.0
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  most reads at once: {} on one GPU, {} on one engine",
+            gp.most_reads_per_gpu, gp.most_reads_per_engine
+        );
+    }
+    if !report.hosts.is_empty() {
+        let _ = writeln!(out, "Hosts: {}", report.hosts.len());
+        for h in &report.hosts {
+            let _ = writeln!(
+                out,
+                "  {}: engines {:04} to {:04}, started {:.3} ms after the first, clock {:+.3} ms ± {:.3} ms{}{}",
+                h.agent,
+                h.first_engine,
+                h.last_engine,
+                h.start_offset_ns as f64 / 1e6,
+                h.clock_offset_ns.unwrap_or(0) as f64 / 1e6,
+                h.clock_uncertainty_ns.unwrap_or(0) as f64 / 1e6,
+                h.client_limited.as_ref().map_or(String::new(), |c| format!(", LIMITED BY THE CLIENT: {c}")),
+                h.error.as_ref().map_or(String::new(), |e| format!(", NOT VALID: {e}")),
+            );
+        }
+        if report.hosts.len() > 1 {
+            let _ = writeln!(out, "Worst host for each measure");
+            for w in &report.worst_hosts {
+                let _ = writeln!(
+                    out,
+                    "  {}: {}, {:.3} {}",
+                    w.measure, w.agent, w.value, w.unit
+                );
+            }
+        }
+        for h in &report.hosts {
+            write_section(&mut out, &format!("Host {}", h.agent), &h.overall, parts);
+        }
+    }
     for e in &report.engines {
-        write_section(&mut out, &format!("Engine {:04}", e.engine.unwrap_or(0)), e);
+        write_section(
+            &mut out,
+            &format!("Engine {:04}", e.engine.unwrap_or(0)),
+            e,
+            parts,
+        );
     }
     out
 }
@@ -1161,6 +1736,10 @@ mod tests {
             slow_load_secs: vec![0.5, 1.0, 2.0],
             backlog_sample_ns: 10_000_000_000,
             stretch: None,
+            moved: None,
+            gpus_per_engine: 1,
+            parts_per_object: 1,
+            store_ranks: None,
         }
     }
 
@@ -1179,6 +1758,9 @@ mod tests {
             bytes,
             data_wait_ns: 0,
             error: None,
+            guest: false,
+            of_moved: false,
+            gpu: 0,
         }
     }
 
@@ -1291,6 +1873,9 @@ mod tests {
             recorded_start_ns: rec,
             recorded_end_ns: rec + S / 4,
             end_ns: end,
+            bytes: 0,
+            moved: false,
+            recompute_ns: 0,
         };
         let run = EngineRun {
             engine: 1,
@@ -1351,6 +1936,9 @@ mod tests {
                 recorded_start_ns: t.1,
                 recorded_end_ns: t.2,
                 end_ns: t.3,
+                bytes: 0,
+                moved: false,
+                recompute_ns: 0,
             }],
             planned_ops: 1, // more to come: the window ends at its set end
             end_ns: t.3.unwrap_or(0),
@@ -1571,6 +2159,7 @@ mod tests {
                 ..Default::default()
             }),
             cannot_keep_up: None,
+            started_at_ns: None,
         };
         let r = build_report(&[run.clone()], &window(0, 60 * S), 0, ending);
         assert!(!r.complete);

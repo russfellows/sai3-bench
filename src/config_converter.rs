@@ -292,6 +292,9 @@ fn generate_minimal_stages_yaml(stages: &[StageConfig]) -> Result<String> {
             StageSpecificConfig::Validation => {
                 writeln!(yaml, "    type: validation")?;
             }
+            StageSpecificConfig::EngineReplay(_) => {
+                anyhow::bail!("an engine replay stage has no older form to convert from or to");
+            }
             StageSpecificConfig::Prepare { expected_objects } => {
                 writeln!(yaml, "    type: prepare")?;
                 if let Some(count) = expected_objects {

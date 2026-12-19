@@ -416,7 +416,8 @@ replay log cannot be written, for example on a full disk, the replay goes on, th
 
 `--replay-log FILE` (zstd if the name ends in `.zst`) writes one TSV row per operation, off the hot path:
 `engine, idx, op, load, due_ns, ready_ns, could_start_ns, start_ns, end_ns, bytes, error`, with times in ns since the
-replay started. (`idx` is the trace row's `idx`; `ready_ns` is 0 for an operation that waited for nothing.)
+replay started. (`idx` is the trace row's `idx`; `ready_ns` is 0 for an operation that waited for nothing; `load` of a
+write is the load of its request, the latest load start or end before it.)
 
 ### Example
 
@@ -461,6 +462,129 @@ sai3-bench replay-prefill --present FILE --target URI --engines N [--start-from 
   recursively and never touches anything outside those folders.
 - At the end each folder is listed and checked against the list (names and sizes). The exit status is non-zero on any
   difference and after any failed write.
+
+### Engine replay on several hosts
+
+An `engine_replay` stage of a distributed job runs an engine replay on every agent, each with its own share of the engine
+numbers. Each agent has a contiguous share; shares differ by at most one engine. Everything an engine does depends only on
+its number and the total number of engines, so 16 engines on 2 hosts and on 4 hosts are the same work, engine by engine.
+
+```yaml
+distributed:
+  agents:
+    - { address: "host1:7761", id: "host1" }
+    - { address: "host2:7761", id: "host2" }
+  stages:
+    - name: replay
+      order: 1
+      type: engine_replay
+      completion: tasks_done
+      op_log: /data/trace.tsv.zst      # the same file on every host
+      target: "direct:///mnt/kv"       # each engine uses <target>/engine-NNNN/
+      engines: 16                      # on all hosts together
+      start_from: 40m
+      start_to: 75m
+      warmup: 5m
+      recorded_duration: 30m
+      prefill: per_host                # none (default), per_host or one_host
+      present: /data/trace.present.tsv.zst
+```
+
+The other settings are those of `replay --engines`, with `_` for `-` (`reads_per_engine`, `max_slowdown`, `simulate`, ...),
+except `report`: the controller writes the report.
+
+What happens, in order:
+
+1. Every agent sends the SHA-256 of its trace and its program version. If any differ, the job is refused before any storage
+   is touched, naming the hosts that differ.
+2. `prefill: per_host` makes each agent write the objects present at its own engines' starting points (for storage on each
+   host); `one_host` makes the first agent write them for all engines (for shared storage). Every agent then checks its
+   own engines' folders, as `replay --engines` does.
+3. Before that, the controller measures each agent's clock with five probes and keeps the one with the shortest round
+   trip: the offset of the agent's clock, give or take half that round trip. When all are ready, it sets one start,
+   half a second ahead, and sends it to each agent on that agent's own clock. Each agent logs when its engines' clocks
+   started (on its real clock). The report gives each host's start after the first one, its clock offset and the
+   uncertainty of that offset. The start times show how exactly each host kept the start it was given (more than 10 ms
+   apart makes the result invalid); that the hosts' clocks agree is known only to within the stated uncertainty,
+   typically well under a millisecond in one rack. Engines start minutes apart in the recording anyway.
+4. With `recorded_duration`, every engine on every host goes on until all have finished their stretch, as on one host. An
+   engine that is too slow on any host stops all of them, and the controller exits with status 3.
+5. Each agent sends everything its engines did to the controller, which makes one report from all of it, exactly as one
+   host would for all engines (percentiles from all values, never averaged), and adds each host's part and the worst
+   host for each measure. It is printed and written to `engine_replay_report.json` and `.txt` in the results directory.
+   The exit status is that of `replay --engines`: 3 cannot keep up, 4 limited by the client, 1 anything else wrong.
+
+A host that fails (a storage error, an interrupt) or is lost, a stop of the job, or a refusal ends the replay on every host
+at once; the report is still written, says that the run is not valid, and names the host. No host accepts another job
+before every operation of its part has ended. A job can have one `engine_replay` stage. With `simulate`, the hosts give
+the same report as one host would.
+
+### One engine on several GPUs
+
+A model spread over G GPUs (tensor parallel) stores its cache in parts: every GPU writes and reads its own part of each
+chunk, and one request makes all of them read at once.
+
+| Option (stage setting) | Meaning |
+|---|---|
+| `--gpus-per-engine G` (`gpus_per_engine`) | 1 (default), 2, 4 or 8 |
+| `--store-ranks 1` (`store_ranks: 1`) | The cache is stored once for all GPUs (a compressed cache, MLA): one object per chunk, as with one GPU |
+
+Every recorded object becomes G objects `NAME.gpu0` to `NAME.gpu{G-1}` in the engine's folder. Each is the recorded size
+divided by G, rounded up to 4 KiB, and the last takes the rest: the bytes are the recorded ones, and the same on every
+target, so that results stay comparable. An object too small for that is refused. Every read, write and delete becomes
+one per GPU, on its own part; the order rules hold for each part. Each GPU has its own reads and writes at once
+(`--reads-per-engine` and `--writes-per-engine` are per GPU), so an engine has up to G times as many, and as many
+buffers and threads (the startup lines give the memory this needs). A load's parts are
+due on all GPUs at the same moment; each GPU's share ends with its last part, and the load with the last share.
+`replay-prefill` and the check of what is present take the same options and work on the parts.
+
+The report adds how far apart the GPUs began and ended each measured load and each write of its request (p50, p99, max;
+not the writes kept for consistency), which GPU finished a load last and how often, the slowest GPU of each engine, and
+the most reads at once on one GPU and on one engine. Its header always gives the GPUs per engine, the store ranks and
+the parts per object. With more than one part, its counts of reads, writes and failures are of parts, and a large load
+is one of more than so many recorded chunks.
+
+The only recording of an engine on several GPUs we have is a summary of one capture (four GPUs, seven loads): the GPUs
+began within 2.5 ms and ended within 0.8 ms of each other, loads took about 182 ms, and 16 reads were in flight. A
+replay with `--gpus-per-engine 4` on the same drives can be compared with those figures for plausibility only; it is
+not a check against a replayed recording.
+
+### Returns on another node
+
+Every engine replay assumes session affinity: a session's requests go to the node that has its cache. A stated share of
+them lands on another node all the same (a failed, drained or busy node):
+
+| Option (stage setting) | Meaning |
+|---|---|
+| `--moved-share F` (`moved_share`) | Share of the loads that move, 0 to 1 (default 0) |
+| `--moved-seed N` (`moved_seed`) | Which loads: the choice depends only on the seed, the engine number and the load number, so it is the same on any number of hosts and at any speed (default 0) |
+| `--moved-storage per-node\|shared` (`moved_storage: per_node\|shared`) | Where a moved load's data is |
+| `--recompute-tokens-per-sec T`, `--kv-bytes-per-token B`, `--recompute-source TEXT` | How fast the GPU recomputes, and where that figure comes from (needed for `per-node`) |
+
+A moved load of engine N goes to engine N + E/2 (counted round, of E engines). With an even number of engines on two
+hosts or more, that engine is always on another host; on several hosts an odd number of engines is refused for
+`per_node`.
+
+* **per-node**: the receiving node does not have the data, so it recomputes it. The load reads nothing, and the engine
+  stalls for the recompute time, the bytes the load would have read divided by bytes per token and tokens per second
+  (paced timing only): a recompute takes the whole GPU, so no load or read of that engine starts during it, however it
+  became free to start; they wait until it is over. Writes and deletes are not held: the server does them in the
+  background, not the GPU. The home engine still writes what the request wrote, so that its later loads find their
+  objects. **This understates the cost of moved sessions:** in a real system those objects would exist only on the
+  receiving node, and the home node's later loads of that session would partly recompute. The report counts these home
+  writes separately ("kept for consistency"); they are not real traffic. The receiving node keeps what it computed: a guest engine on the receiving engine's host writes those objects
+  into `<target>/engine-NNNN-moved/` (N the receiving engine), at their recorded times on the home engine's clock. They
+  are never read or deleted in this replay, and the report counts them as extra writes. Clear those folders before the
+  next run (`replay-prefill --clear` does not).
+* **shared**: the receiving node reads the same objects from the shared target. The reads are issued as before (from the
+  home host: the storage sees the same load); the report counts the moved loads.
+
+The report adds the measured moved loads and, for exactly those, the reads not issued and their bytes, the recompute
+time (from the formula; longer waits on earlier operations are shown apart), the receiving nodes' writes and the home
+writes kept for consistency. The totals, figures and failures of the report hold the real traffic: the receiving nodes' writes
+are in them, the home writes kept for consistency are not (their failures have their own line). It also gives the GPU time saved over the measured loads with and without the moved ones: the recompute time avoided, less
+the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
+source are in the report.
 
 ## Controller Autotune (v0.8.70+)
 

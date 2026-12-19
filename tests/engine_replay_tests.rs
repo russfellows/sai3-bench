@@ -84,6 +84,9 @@ fn params(t: &Arc<Trace>, engines: &[EngineSetup], target: &str, timing: Timing)
         continue_on_error: false,
         log: None,
         interrupt: None,
+        link: None,
+        start: None,
+        moved: None,
     }
 }
 
@@ -190,6 +193,7 @@ fn two_engines_from_the_middle(scheme: &str, sizes: [u64; 3]) {
             number: n,
             start_point_ns: range.start_ns_of(u64::from(n - 1)),
             delay_ns: 0,
+            guest_of: None,
         })
         .collect();
     assert_eq!(engines[0].start_point_ns, 60 * SEC);
@@ -247,6 +251,7 @@ fn setup_one_engine_at_minute_one() -> (tempfile::TempDir, Arc<Trace>, Vec<Engin
         number: 1,
         start_point_ns: 60 * SEC,
         delay_ns: 0,
+        guest_of: None,
     }];
     let root = dir.path().join("data");
     make_start_state(&t, &root, &engines);
@@ -309,6 +314,7 @@ fn a_missing_folder_is_fine_when_nothing_is_expected() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     verify(&t, &dir.path().join("no-such-root"), &engines).unwrap();
 }
@@ -331,6 +337,7 @@ fn the_first_failed_operation_stops_the_replay() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let root = dir.path().join("data");
     std::fs::create_dir_all(root.join("engine-0001")).unwrap();
@@ -372,6 +379,7 @@ fn with_continue_on_error_the_replay_goes_on() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let root = dir.path().join("data");
     std::fs::create_dir_all(root.join("engine-0001")).unwrap();
@@ -408,6 +416,7 @@ fn the_replay_log_is_written() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let root = dir.path().join("data");
     let log = dir.path().join("replay.tsv.zst");
@@ -462,6 +471,7 @@ fn many_engines_with_writes_at_the_same_moment() {
             number,
             start_point_ns: 0,
             delay_ns: 0,
+            guest_of: None,
         })
         .collect();
     let target = format!("file://{}", dir.path().join("data").display());
@@ -512,6 +522,7 @@ fn a_load_under_way_at_the_end_of_the_measured_time_is_finished() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     p.stop_issuing_at = Some(Duration::from_millis(50));
@@ -619,6 +630,7 @@ fn being_behind_is_schedule_slip_and_not_start_delay() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     p.reads = 1;
@@ -740,6 +752,7 @@ fn an_operation_that_crashes_stops_the_replay_with_an_error() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let p = params(&t, &engines, "mem://x", Timing::Paced);
     let store: Arc<dyn EngineStore> = Arc::new(Crashes(MemoryStore::new()));
@@ -810,6 +823,7 @@ fn every_read_slot_is_in_flight_even_if_reads_block_their_threads() {
             number,
             start_point_ns: 0,
             delay_ns: 0,
+            guest_of: None,
         })
         .collect();
     let store = Arc::new(BlocksItsThread::default());
@@ -1085,6 +1099,7 @@ fn a_recorded_stretch_on_the_real_clock() {
         number: 1 + (d > 0) as u32,
         start_point_ns: 0,
         delay_ns: d * MS,
+        guest_of: None,
     });
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     // Loads 6 to 15 are recorded from 60 ms to 160 ms.
@@ -1135,6 +1150,7 @@ fn a_store_that_is_too_slow_for_the_stretch_stops_soon() {
         number,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     });
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     p.stretch = Some(Stretch {
@@ -1239,6 +1255,7 @@ fn no_write_of_a_burst_waits_for_its_data() {
         number: 1,
         start_point_ns: 0,
         delay_ns: 0,
+        guest_of: None,
     }];
     let mut p = params(&t, &engines, "mem://x", Timing::Paced);
     p.writes = 128;
@@ -1342,4 +1359,40 @@ fn a_replay_that_needs_more_memory_than_there_is_does_not_start() {
         "{text}"
     );
     assert!(!data.exists(), "nothing was started");
+}
+
+/// With G GPUs per engine every GPU has its own reads and writes at once: buffers and threads are sized for G parts per
+/// engine, each of a part's size, so that no read waits for fresh memory.
+#[test]
+fn four_gpus_get_buffers_and_threads_for_their_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.tsv");
+    write_trace(
+        &path,
+        &[
+            ("PUT", 0, "a", 0, 1_000_000, 4 << 20),
+            ("GET", 1, "a", 2_000_000, 3_000_000, 4 << 20),
+        ],
+    );
+    let t = trace(&path);
+    let engines = [EngineSetup {
+        number: 1,
+        start_point_ns: 0,
+        delay_ns: 0,
+        guest_of: None,
+    }];
+    let one = params(&t, &engines, "file:///x", Timing::Paced);
+    let four = params(
+        &Arc::new(t.split_for_gpus(4).unwrap()),
+        &engines,
+        "file:///x",
+        Timing::Paced,
+    );
+    let (m1, m4) = (one.memory(), four.memory());
+    assert_eq!(m4.read_buffers, 4 * m1.read_buffers);
+    assert_eq!(m4.write_buffers, 4 * m1.write_buffers);
+    assert!(m4.read_buffer_bytes >= 1 << 20 && m4.read_buffer_bytes < m1.read_buffer_bytes);
+    let (t1, t4) = (one.threads(), four.threads());
+    assert_eq!(t4.workers - t1.workers, 3 * 4);
+    assert_eq!(t4.blocking - t1.blocking, 3 * 4);
 }

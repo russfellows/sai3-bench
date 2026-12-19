@@ -460,6 +460,10 @@ pub struct LiveStats {
     /// Controller writes TSV immediately to avoid data loss
     #[prost(message, optional, tag = "46")]
     pub stage_summary: ::core::option::Option<StageSummary>,
+    /// Engine replay on several hosts: one message of the agent to the controller (see engine_replay::multi::ToController,
+    /// postcard encoded). A message with this set carries nothing else.
+    #[prost(bytes = "vec", tag = "47")]
+    pub engine_replay: ::prost::alloc::vec::Vec<u8>,
 }
 /// Nested message and enum types in `LiveStats`.
 pub mod live_stats {
@@ -627,6 +631,9 @@ pub struct ControlMessage {
     /// true = at barrier, false = executing stage
     #[prost(bool, tag = "14")]
     pub ready_for_next: bool,
+    /// With ENGINE_REPLAY: one message of the controller to the agent (engine_replay::multi::ToAgent, postcard encoded)
+    #[prost(bytes = "vec", tag = "15")]
+    pub engine_replay: ::prost::alloc::vec::Vec<u8>,
 }
 /// Nested message and enum types in `ControlMessage`.
 pub mod control_message {
@@ -661,6 +668,8 @@ pub mod control_message {
         Reset = 7,
         /// v0.8.60: Force agent to specific stage/phase (re-coordination after desync)
         SyncState = 8,
+        /// Engine replay on several hosts: see engine_replay below
+        EngineReplay = 9,
     }
     impl Command {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -678,6 +687,7 @@ pub mod control_message {
                 Self::Goodbye => "GOODBYE",
                 Self::Reset => "RESET",
                 Self::SyncState => "SYNC_STATE",
+                Self::EngineReplay => "ENGINE_REPLAY",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -692,6 +702,7 @@ pub mod control_message {
                 "GOODBYE" => Some(Self::Goodbye),
                 "RESET" => Some(Self::Reset),
                 "SYNC_STATE" => Some(Self::SyncState),
+                "ENGINE_REPLAY" => Some(Self::EngineReplay),
                 _ => None,
             }
         }

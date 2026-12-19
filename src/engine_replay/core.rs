@@ -87,6 +87,30 @@ pub struct CoreConfig {
     /// A part of the recording to find the actual begin and end of: from and to, ns of recorded time after the
     /// starting point
     pub stretch: Option<(i64, i64)>,
+    /// Returns that land on another node (see `super::moved`), if any
+    pub moved: Option<Moved>,
+}
+
+/// Loads of a home engine that land on another node, and what that means for this plan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moved {
+    /// Which loads move: see [`super::moved::is_moved`]
+    pub rule: super::moved::MoveRule,
+    /// The home engine (its number decides which loads move)
+    pub home: u32,
+    pub role: MovedRole,
+}
+
+/// What the plan replays of the moved loads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MovedRole {
+    /// The home engine with storage on each node: a moved load reads nothing; its clock waits this many ns per byte
+    /// the load would have read (the recompute on the receiving node)
+    HomeRecomputes { ns_per_byte: f64 },
+    /// The home engine with shared storage: a moved load reads as before (from the receiving node), it is only marked
+    HomeShared,
+    /// The receiving node: only the writes of the moved requests, at their recorded times on the home engine's clock
+    Guest,
 }
 
 /// What must have happened before the engine is at a recorded time.
@@ -111,6 +135,10 @@ pub struct LoadPlan {
     pub rec_end: i64,
     reads_off: u32,
     reads_len: u32,
+    /// It landed on another node (see [`Moved`])
+    pub moved: bool,
+    /// The home engine waits this long instead of reading (ns); 0 when it reads
+    pub recompute_ns: i64,
 }
 
 impl LoadPlan {
@@ -145,6 +173,17 @@ pub struct EnginePlan {
     dep_count: Vec<u32>,
     /// Begin and end of `cfg.stretch`
     marks: Vec<Mark>,
+    /// Operations that are not done here: they count as done when they are due, without a record
+    skip: Vec<bool>,
+    skipped: usize,
+    /// A write of a request whose load moved to another node
+    of_moved: Vec<bool>,
+    /// The load (dense index) of the request each write belongs to (`NO_LOAD`: none)
+    req_load: Vec<u32>,
+    /// GPUs of the engine (1 unless the trace is split, see `Trace::split_for_gpus`)
+    pub gpus: u32,
+    /// Per load and GPU (`k * gpus + g`): reads of that GPU in the load
+    share_parts: Vec<u32>,
     /// Loads that began before the starting point and are left out
     pub excluded_loads: usize,
 }
@@ -181,6 +220,8 @@ impl EnginePlan {
                         rec_end: row.end - s,
                         reads_off: 0,
                         reads_len: 0,
+                        moved: false,
+                        recompute_ns: 0,
                     });
                     load_op_lists.push(Vec::new());
                     (loads.len() - 1) as u32
@@ -242,6 +283,26 @@ impl EnginePlan {
                 op_off[p] = rows[ops[p] as usize].start - s;
             }
         }
+        // The request each write belongs to: the load of the latest boundary (start or end) at or before it, the rule of
+        // paced timing (`op_tie`), also when the timing is another.
+        let mut req_load = vec![NO_LOAD; n];
+        {
+            let mut all: Vec<(i64, u32)> = loads
+                .iter()
+                .enumerate()
+                .flat_map(|(k, l)| [(l.rec_start, k as u32), (l.rec_end, k as u32)])
+                .collect();
+            all.sort_unstable();
+            for p in 0..n {
+                let row = &rows[ops[p] as usize];
+                if row.kind.is_write() {
+                    let at = all.partition_point(|b| b.0 <= row.start - s);
+                    if at > 0 {
+                        req_load[p] = all[at - 1].1;
+                    }
+                }
+            }
+        }
         let marks = cfg.stretch.map_or(Vec::new(), |(from, to)| {
             [from, to]
                 .iter()
@@ -260,6 +321,60 @@ impl EnginePlan {
                 })
                 .collect()
         });
+
+        // The GPUs, and each one's share of each load.
+        let gpus = ops
+            .iter()
+            .map(|&i| u32::from(rows[i as usize].gpu) + 1)
+            .max()
+            .unwrap_or(1);
+        let mut share_parts = vec![0u32; loads.len() * gpus as usize];
+        for (k, list) in load_op_lists.iter().enumerate() {
+            for &p in list {
+                share_parts[k * gpus as usize + rows[ops[p as usize] as usize].gpu as usize] += 1;
+            }
+        }
+
+        // Returns that land on another node.
+        let mut skip = vec![false; n];
+        let mut of_moved = vec![false; n];
+        if let Some(m) = cfg.moved {
+            for l in loads.iter_mut() {
+                l.moved = super::moved::is_moved(m.rule, m.home, l.number);
+            }
+            // The writes of the moved requests: by the rule of paced timing, whatever the timing
+            for (p, flag) in of_moved.iter_mut().enumerate() {
+                let k = req_load[p];
+                *flag = rows[ops[p] as usize].kind == OpKind::Write
+                    && k != NO_LOAD
+                    && loads[k as usize].moved;
+            }
+            match m.role {
+                MovedRole::HomeShared => {}
+                MovedRole::HomeRecomputes { ns_per_byte } => {
+                    for (k, l) in loads.iter_mut().enumerate() {
+                        if l.moved {
+                            let reads = &load_op_lists[k];
+                            let bytes: u64 = reads
+                                .iter()
+                                .map(|&p| rows[ops[p as usize] as usize].bytes)
+                                .sum();
+                            l.recompute_ns = (bytes as f64 * ns_per_byte).round() as i64;
+                            for &p in reads {
+                                skip[p as usize] = true;
+                            }
+                        }
+                    }
+                }
+                MovedRole::Guest => {
+                    // Only the writes of the moved requests
+                    for p in 0..n {
+                        skip[p] = !of_moved[p];
+                    }
+                }
+            }
+        }
+        let skipped = skip.iter().filter(|x| **x).count();
 
         let mut tied_off = vec![0u32; nb + 1];
         for b in 0..nb {
@@ -317,7 +432,53 @@ impl EnginePlan {
             dep_to,
             dep_count,
             marks,
+            skip,
+            skipped,
+            of_moved,
+            req_load,
+            gpus,
+            share_parts,
         })
+    }
+
+    /// Number of operations this engine really does (those of [`total_ops`](Self::total_ops) that are not skipped).
+    pub fn planned_ops(&self) -> usize {
+        self.ops.len() - self.skipped
+    }
+
+    /// The GPU of operation `p`.
+    pub fn gpu(&self, p: u32) -> usize {
+        usize::from(self.row(p).gpu)
+    }
+
+    /// The load number (of the trace) of the request write `p` belongs to, if any.
+    pub fn request_load(&self, p: u32) -> Option<u32> {
+        let k = self.req_load[p as usize];
+        (k != NO_LOAD).then(|| self.loads[k as usize].number)
+    }
+
+    /// A write of a request whose load moved to another node (see [`Moved`]).
+    pub fn is_of_moved(&self, p: u32) -> bool {
+        self.of_moved[p as usize]
+    }
+
+    /// The operation is not done here (see [`Moved`]).
+    pub fn is_skipped(&self, p: u32) -> bool {
+        self.skip[p as usize]
+    }
+
+    /// Bytes the reads of load `k` (dense index) read, or would read.
+    pub fn load_bytes(&self, k: usize) -> u64 {
+        self.load_reads_of(k)
+            .iter()
+            .map(|&p| self.row(p).bytes)
+            .sum()
+    }
+
+    /// Its reads are all skipped: the load is recomputed on another node.
+    pub fn is_skipped_load(&self, k: usize) -> bool {
+        let l = &self.loads[k];
+        l.moved && l.reads_len > 0 && self.load_reads_of(k).iter().all(|&p| self.skip[p as usize])
     }
 
     /// Number of operations this engine replays.
@@ -376,6 +537,8 @@ enum EventKind {
     OpDue(u32),
     /// The begin or end of the stretch: nothing to do, but the driver wants to be there
     Mark,
+    /// The recompute of this moved load (dense index) has ended
+    Recomputed(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -415,12 +578,23 @@ pub struct EngineCore {
     next_load: usize,
     events: BinaryHeap<Reverse<Event>>,
     seq: u64,
-    startable_reads: BTreeSet<u32>,
-    startable_writes: BTreeSet<u32>,
+    /// Per GPU of the engine
+    startable_reads: Vec<BTreeSet<u32>>,
+    startable_writes: Vec<BTreeSet<u32>>,
     startable_deletes: BTreeSet<u32>,
+    /// Skipped operations that can count as done, with the time at which they could
+    skippable: Vec<(u32, i64)>,
     /// Times the free read and write slots became free (`NO_TIME`: free from the start)
-    read_slots: Vec<i64>,
-    write_slots: Vec<i64>,
+    /// Per GPU: each GPU has its own reads and writes at once
+    read_slots: Vec<Vec<i64>>,
+    write_slots: Vec<Vec<i64>>,
+    /// Per load and GPU (`k * gpus + g`): parts left of that GPU's share of the load, and when the share ended
+    share_left: Vec<u32>,
+    share_end: Vec<i64>,
+    /// Per load: shares that have not ended. The load ends when the last share has.
+    shares_open: Vec<u32>,
+    /// A recompute stalls the whole engine (its GPU) from `.0` to `.1`: what becomes due then waits until it is over
+    stall: (i64, i64),
     running: usize,
     done: usize,
     stopped: bool,
@@ -449,11 +623,24 @@ impl EngineCore {
             next_load: 0,
             events: BinaryHeap::new(),
             seq: 0,
-            startable_reads: BTreeSet::new(),
-            startable_writes: BTreeSet::new(),
+            startable_reads: vec![BTreeSet::new(); plan.gpus as usize],
+            startable_writes: vec![BTreeSet::new(); plan.gpus as usize],
             startable_deletes: BTreeSet::new(),
-            read_slots: vec![NO_TIME; plan.cfg.reads.max(1)],
-            write_slots: vec![NO_TIME; plan.cfg.writes.max(1)],
+            skippable: Vec::new(),
+            read_slots: vec![vec![NO_TIME; plan.cfg.reads.max(1)]; plan.gpus as usize],
+            write_slots: vec![vec![NO_TIME; plan.cfg.writes.max(1)]; plan.gpus as usize],
+            stall: (NO_TIME, NO_TIME),
+            share_left: plan.share_parts.clone(),
+            share_end: vec![NO_TIME; plan.share_parts.len()],
+            shares_open: (0..nl)
+                .map(|k| {
+                    let g = plan.gpus as usize;
+                    plan.share_parts[k * g..(k + 1) * g]
+                        .iter()
+                        .filter(|n| **n > 0)
+                        .count() as u32
+                })
+                .collect(),
             running: 0,
             done: 0,
             stopped: false,
@@ -564,6 +751,12 @@ impl EngineCore {
                     return;
                 }
             };
+            // A load that would begin during a recompute begins after it.
+            let start = if self.stalled(start) {
+                self.stall.1
+            } else {
+                start
+            };
             self.load_start[k] = start;
             self.push(start, EventKind::LoadStart(k as u32));
             self.release_tied(2 * k, start);
@@ -591,9 +784,15 @@ impl EngineCore {
     }
 
     fn make_startable(&mut self, p: u32) {
+        if self.plan.is_skipped(p) {
+            let pu = p as usize;
+            self.skippable
+                .push((p, self.due_at[pu].max(self.ready_at[pu])));
+            return;
+        }
         match self.plan.row(p).kind {
-            OpKind::Read => self.startable_reads.insert(p),
-            OpKind::Write => self.startable_writes.insert(p),
+            OpKind::Read => self.startable_reads[self.plan.gpu(p)].insert(p),
+            OpKind::Write => self.startable_writes[self.plan.gpu(p)].insert(p),
             OpKind::Delete => self.startable_deletes.insert(p),
         };
     }
@@ -603,12 +802,26 @@ impl EngineCore {
     pub fn completed(&mut self, op: u32, now: i64) {
         let kind = self.plan.row(op).kind;
         self.running -= 1;
-        self.done += 1;
         match kind {
-            OpKind::Read => self.read_slots.push(now),
-            OpKind::Write => self.write_slots.push(now),
+            OpKind::Read => self.read_slots[self.plan.gpu(op)].push(now),
+            OpKind::Write => self.write_slots[self.plan.gpu(op)].push(now),
             OpKind::Delete => {}
         }
+        self.finish(op, now);
+        self.skip_what_can_be_skipped();
+    }
+
+    /// Skipped operations that can count as done do so, and what they free in turn.
+    fn skip_what_can_be_skipped(&mut self) {
+        while let Some((p, at)) = self.skippable.pop() {
+            self.started[p as usize] = true;
+            self.finish(p, at);
+        }
+    }
+
+    /// Operation `op` is done at `now`: what waits for it is freed.
+    fn finish(&mut self, op: u32, now: i64) {
+        self.done += 1;
         let plan = Arc::clone(&self.plan);
         for &d in
             &plan.dep_to[plan.dep_off[op as usize] as usize..plan.dep_off[op as usize + 1] as usize]
@@ -623,16 +836,41 @@ impl EngineCore {
         if let Some(k) = plan.load_of(op) {
             let k = k as usize;
             self.load_left[k] -= 1;
-            self.load_end[k] = self.load_end[k].max(now);
-            if self.load_left[k] == 0 {
-                let end = self.load_end[k];
-                if plan.cfg.timing == Timing::Paced {
-                    self.release_tied(2 * k + 1, end);
-                    self.schedule_loads();
-                }
-                self.find_marks();
+            let share = k * plan.gpus as usize + plan.gpu(op);
+            self.share_end[share] = self.share_end[share].max(now);
+            self.share_left[share] -= 1;
+            if self.share_left[share] == 0 {
+                self.share_ended(k, plan.gpu(op), self.share_end[share]);
             }
         }
+    }
+
+    /// GPU `g`'s share of load `k` (dense index) ended at `at`. The load ends with its last share. (Later, a share may
+    /// end on another host and be reported here.)
+    fn share_ended(&mut self, k: usize, g: usize, at: i64) {
+        let _ = g;
+        self.load_end[k] = self.load_end[k].max(at);
+        self.shares_open[k] -= 1;
+        if self.shares_open[k] == 0 {
+            let end = self.load_end[k];
+            if self.plan.cfg.timing == Timing::Paced {
+                self.release_tied(2 * k + 1, end);
+                self.schedule_loads();
+            }
+            self.find_marks();
+        }
+    }
+
+    /// The engine is stalled by a recompute at `t`.
+    fn stalled(&self, t: i64) -> bool {
+        self.stall.0 != NO_TIME && t >= self.stall.0 && t < self.stall.1
+    }
+
+    /// When GPU `g`'s share of load `k` ended, if it has.
+    pub fn share_end(&self, k: u32, g: usize) -> Option<i64> {
+        let share = k as usize * self.plan.gpus as usize + g;
+        let left = self.share_left.get(share).copied().unwrap_or(1);
+        (left == 0 && self.share_end[share] != NO_TIME).then_some(self.share_end[share])
     }
 
     /// Append to `out` the operations to start now, at time `now`.
@@ -656,7 +894,32 @@ impl EngineCore {
             }
             self.events.pop();
             match ev.kind {
+                // During a recompute the GPU starts no load or read of its own: they wait until it is over. Writes and
+                // deletes are the server's, in the background, and go on.
+                EventKind::LoadStart(k) if self.stalled(ev.time) => {
+                    self.load_start[k as usize] = self.stall.1;
+                    self.push(self.stall.1, ev.kind);
+                }
                 EventKind::LoadStart(k) => {
+                    let plan = Arc::clone(&self.plan);
+                    let l = plan.loads[k as usize];
+                    if plan.is_skipped_load(k as usize) {
+                        // Recomputed elsewhere: the load ends when that is done, and the engine waits for it.
+                        self.load_begun[k as usize] = true;
+                        let end = ev.time + l.recompute_ns;
+                        self.stall = if self.stalled(ev.time) {
+                            (self.stall.0, self.stall.1.max(end))
+                        } else {
+                            (ev.time, end)
+                        };
+                        self.push(end, EventKind::Recomputed(k));
+                    } else {
+                        for &p in plan.load_reads_of(k as usize) {
+                            self.make_due(p, ev.time);
+                        }
+                    }
+                }
+                EventKind::Recomputed(k) => {
                     let plan = Arc::clone(&self.plan);
                     for &p in plan.load_reads_of(k as usize) {
                         self.make_due(p, ev.time);
@@ -665,21 +928,28 @@ impl EngineCore {
                 EventKind::OpDue(p) => self.make_due(p, ev.time),
                 EventKind::Mark => {}
             }
+            self.skip_what_can_be_skipped();
         }
         // Whatever was due before the stop still runs. Cutting off a load that is under way would
         // leave the slowest loads out of the report.
-        while !self.startable_reads.is_empty() && !self.read_slots.is_empty() {
-            let p = self.startable_reads.pop_first().expect("checked non-empty");
-            let slot = take_slot(&mut self.read_slots);
-            out.push(self.start(p, slot));
-        }
-        while !self.startable_writes.is_empty() && !self.write_slots.is_empty() {
-            let p = self
-                .startable_writes
-                .pop_first()
-                .expect("checked non-empty");
-            let slot = take_slot(&mut self.write_slots);
-            out.push(self.start(p, slot));
+        // No read starts during a recompute, however it became free to start; the end of the recompute is an event
+        // (`Recomputed`), so `advance` is called again then.
+        let reading = !self.stalled(now);
+        for g in 0..self.plan.gpus as usize {
+            while reading && !self.startable_reads[g].is_empty() && !self.read_slots[g].is_empty() {
+                let p = self.startable_reads[g]
+                    .pop_first()
+                    .expect("checked non-empty");
+                let slot = take_slot(&mut self.read_slots[g]);
+                out.push(self.start(p, slot));
+            }
+            while !self.startable_writes[g].is_empty() && !self.write_slots[g].is_empty() {
+                let p = self.startable_writes[g]
+                    .pop_first()
+                    .expect("checked non-empty");
+                let slot = take_slot(&mut self.write_slots[g]);
+                out.push(self.start(p, slot));
+            }
         }
         while let Some(p) = self.startable_deletes.pop_first() {
             out.push(self.start(p, NO_TIME));
@@ -727,8 +997,8 @@ impl EngineCore {
         !self.is_finished()
             && self.running == 0
             && self.events.is_empty()
-            && self.startable_reads.is_empty()
-            && self.startable_writes.is_empty()
+            && self.startable_reads.iter().all(BTreeSet::is_empty)
+            && self.startable_writes.iter().all(BTreeSet::is_empty)
             && self.startable_deletes.is_empty()
             && self.stop_at.is_none_or(|_| self.stopped)
     }
