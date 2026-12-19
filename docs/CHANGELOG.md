@@ -7,6 +7,39 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.4] - 2026-12-18
+
+### Added
+
+- **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
+  trace the way an inference engine that loads cached data before it computes would issue it: a
+  *load* (all the GETs with one load number, the `thread` column of a GET) is read with a few reads at
+  once, and the next load starts when the previous one has ended plus the recorded gap, so the
+  replay follows the storage's speed instead of the recorded clock. Writes and deletes move with the
+  loads. Several engines replay the same trace (held once in memory) each in its own folder
+  `<target>/engine-0001/` and from its own whole-minute starting point (`--start-from`, `--start-to`).
+  Options: `--reads-per-engine`, `--writes-per-engine`, `--engine-timing paced|recorded`, `--warmup`,
+  `--duration`, `--report FILE` (JSON), `--replay-log FILE[.zst]`, `--large-load-reads`,
+  `--slow-load-secs`, `--backlog-sample-secs`. The rules are one pure state machine (`EngineCore`),
+  driven by the real driver and by the virtual driver (`--simulate recorded|recorded-loads|scale:F|fixed:MS`),
+  which is exact and deterministic and does 200,000 operations in well under a second.
+  Reads go into reusable page-aligned buffers, allocated before the clock starts, through `get_into`; write
+  data is generated ahead, enough for a burst of writes (`--writes-ahead`), by one pool of threads for all engines, and handed to
+  `put()` without a copy. A replay in which the client was the limit is marked and exits with status 4. What is due before the
+  end of `--duration` runs to its end, so the slowest loads are not missing from the report. Every read that can be
+  in flight has its own thread, because reads of local stores block theirs. On `direct://` targets the run fails if any
+  operation was not direct I/O. The exit status is 0 only if everything was done and nothing failed.
+  `--recorded-duration` measures the same stretch of the recording for every engine, however long it takes, and
+  `--max-slowdown` ends a replay on storage that cannot keep up (exit status 3). The report has exact percentiles. See
+  "Engine replay" in docs/USAGE.md.
+- **`replay --object-order`**: a read waits for the last earlier write or delete of the same object, a
+  write or delete waits for all earlier operations on it (reads overlap, a failed operation counts as
+  finished). On by default (see the behaviour changes above); `--no-object-order` turns it off. Engine replay keeps the
+  order itself and refuses both options.
+- **`replay-prefill`**: creates the objects that exist when each engine starts, from a "present list",
+  with a space check, a refusal of folders that are not empty and a guarded `--clear`. Engine replay
+  checks (with metadata only) that those objects exist, with their sizes, before it starts.
+
 ## [0.9.2] - 2026-12-18
 
 ### Behaviour changes: read these before upgrading

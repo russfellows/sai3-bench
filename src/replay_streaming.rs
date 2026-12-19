@@ -453,7 +453,9 @@ enum Outcome {
 /// 2. Each subsequent operation scheduled at: epoch + (op.start - first.start) / speed
 /// 3. Tasks spawned as we stream, at most `max_pending` unfinished (a memory bound); a task
 ///    waits for its time and for the operations it follows, then takes one of
-///    `max_concurrent` places for its I/O
+///    `max_concurrent` places for its I/O. It waits on one shared precise timer (`crate::precise_timer`), not on a
+///    thread of its own, and with `ReplayOptions::object_order` for the earlier operations on its object
+///    (`crate::object_order`)
 ///
 /// # Backpressure (v0.8.9+)
 ///
@@ -572,7 +574,7 @@ impl OrderState {
             .tracker
             .register(key, is_write, rx, entry.start, end, |h| !*h.borrow());
         self.registered += 1;
-        if self.registered % ORDER_PRUNE_INTERVAL == 0 {
+        if self.registered.is_multiple_of(ORDER_PRUNE_INTERVAL) {
             self.tracker.prune(|h| !*h.borrow());
         }
         OrderGate {

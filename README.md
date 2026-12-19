@@ -1,12 +1,12 @@
 # sai3-bench: Multi-Protocol I/O Benchmarking Suite
 
-[![Version](https://img.shields.io/badge/version-0.9.2-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
+[![Version](https://img.shields.io/badge/version-0.9.4-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/russfellows/sai3-bench)
-[![Tests](https://img.shields.io/badge/tests-890%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
+[![Tests](https://img.shields.io/badge/tests-1012%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
-**Latest: v0.9.2** — Replay fixes: s3dlio 0.10.2, one shared replay timer, dependent operations kept in order (--object-order), and fixes for replay and distributed runs (#91 #97 #100 #102 #106 #107 #108 #109 #110). See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
+**Latest: v0.9.4** — Engine replay: replay --engines and --simulate, replay-prefill, and a report; replay follows the storage speed instead of the recorded clock. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 
@@ -208,6 +208,8 @@ See [tests/configs/directory-tree/README.md](tests/configs/directory-tree/README
 Capture I/O traces from production applications via s3dlio op-logs, then replay them against any target with original timing, accelerated speed, or remapped URIs. Supports backpressure handling and 1→1, 1→N, N→1, and N→M URI remapping strategies.
 
 See [docs/USAGE.md](docs/USAGE.md) for capture and replay examples including Python/Rust instrumentation, backpressure configuration, and URI remapping patterns.
+
+**Engine replay** (`replay --engines N`, `replay --simulate MODE`, `replay-prefill`) replays a trace as engines that load cached data before they compute: loads follow each other as the storage allows, with per-object order, a report and a replay log; see "Engine replay" in [docs/USAGE.md](docs/USAGE.md).
 
 ## 💾 Storage Efficiency Testing
 

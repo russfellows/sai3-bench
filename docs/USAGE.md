@@ -216,6 +216,252 @@ rm -rf /tmp/results/.sai3-coordinator-cache/
 
 ---
 
+## Engine replay
+
+Engine replay replays a trace as one or more *engines* would issue it: an engine loads cached data
+before it computes. It reads the objects of a *load* with a small number of reads at once, and the
+next load starts when the previous one has ended (plus the gap that was recorded), not at a fixed
+time. A storage that is slower or faster than the recording therefore changes the schedule, as it
+would for a real engine. It is selected with `--engines N` (real storage) or `--simulate MODE` (no
+storage). Without them, `replay` works as before.
+
+### Trace format
+
+Tab-separated, one header line, 13 columns, optionally zstd-compressed (`.zst`); the columns are found
+by name:
+
+```
+idx thread op client_id n_objects bytes endpoint file error start first_byte end duration_ns
+```
+
+- `op` is GET, PUT or DELETE, rows sorted by `start` (ties by `idx`; an unsorted trace is sorted, with a
+  warning). Any other operation is an error naming the row, or with `--continue-on-error` it is skipped
+  and counted.
+- `thread` on a GET is its **load number** (1 or more; the same number on all GETs of a load; each load
+  has its own number). On a PUT or DELETE it is not used. In `paced` timing a GET without a load number is
+  an error naming the row.
+- `file` is a plain object name (no `..` component); `start` and `end` are RFC 3339 with nanoseconds; if
+  `end` is empty it is `start` plus `duration_ns`. DELETE rows have 0 bytes.
+- Times are kept as integer nanoseconds, relative to the start of the first row (the *origin*).
+
+### Rules
+
+All times are integer nanoseconds. A load's *recorded start* is its first read's start and its
+*recorded end* the latest read end. Loads are ordered by recorded start.
+
+- **Loads.** The first load starts at its recorded start (relative to the engine's starting point).
+  Load `k` starts at the *actual end* of load `k-1` plus (recorded start of `k` minus recorded end of `k-1`).
+  If the two overlapped in the recording (recorded start of `k` before recorded end of `k-1`), load `k`
+  starts at the *actual start* of `k-1` plus (recorded start of `k` minus recorded start of `k-1`). The
+  actual start of a load is the moment its reads are due; its actual end is the end of its last read.
+- **Reads.** All reads of a load are due at its start. At most R reads run at once per engine
+  (`--reads-per-engine`, default 4), shared by all its loads. A free slot at once takes the next due read, in
+  recorded order, whose object is ready. A read that is not ready takes no slot and does not hold up later reads.
+- **Writes and deletes** move with the engine: such an operation takes the latest load boundary (the start or
+  the end of a replayed load) at or before its recorded start, and is due at that boundary's actual time plus
+  (recorded start minus recorded boundary). With no earlier boundary it is due at its recorded time. (Boundaries
+  at the same recorded time are ordered by load, then start before end.) They never take a read slot and never
+  hold up a load. At most W writes run at once (`--writes-per-engine`, default 4); waiting writes keep recorded
+  order, and a write whose object is not ready does not hold up later ones. Deletes are not limited.
+- **Object order** (always on in engine replay; `replay --object-order` for the old replay): within one engine
+  and object, a read waits for the last earlier write or delete to finish; a write or delete waits for all
+  earlier operations on it. Reads may overlap. A failed operation counts as finished.
+- **Timing** (`--engine-timing`): `paced` (the rules above, default) or `recorded`: every operation is due at
+  its recorded time relative to the starting point (used for checking; slots and object order still apply; GETs
+  need no load number).
+- Without `--continue-on-error` the first failed operation stops the replay and nothing is left running (what
+  is in flight is cancelled). With it, failures are recorded and counted.
+
+- **Engine replay never gives up the schedule.** It has no best-effort mode and no lag limit (the options of
+  `--config` belong to the old replay): however far an engine falls behind, every operation still runs by the rules
+  above. The exit status is 0 only if every engine came to its end (the last operation of the trace, or the set end
+  of the measured time with everything that was due before it) and no operation failed, also with
+  `--continue-on-error`.
+
+The rules are implemented once, as `EngineCore`, a pure state machine without clock or I/O; the real driver and
+the virtual driver (`--simulate`) both use it.
+
+### Several engines and starting points
+
+Each engine replays the same trace (held once in memory, 48 bytes per row) in its own folder
+`<target>/engine-0001/<file>`, `engine-0002`, ... and from its own *starting point*. An engine replays the
+operations with recorded start at or after its starting point, without the reads of a load that began before it.
+
+`--start-from 40m --start-to 85m` gives engine `i` (0 for `engine-0001`) a whole minute in `[from, to]`, a fixed
+function of `i` alone. Both must be whole minutes. With `span` minutes in the range (`from` to `to`, inclusive),
+`step` is the number in `1..span-1` coprime to `span` and nearest to `0.618034 * span` (1 if `span` is 1), and
+engine `i` starts at minute `from + (i * step) mod span`. Because `step` and `span` are coprime, the first `span`
+engines all differ, and consecutive engines are spread over the range. The default is starting point 0 for every
+engine. The minutes count from the start of the first row of the trace.
+
+Engines after the first `span` share a starting minute with an earlier one. So that their bursts do not come at the same
+moments, the clock of each further round of `span` engines is delayed by 37.08 s more (modulo one minute; a fixed function
+of the engine number): 37.08 s, 14.16 s, 51.25 s, ... Such an engine does nothing until then. Make the warm-up
+longer than one minute when there are more engines than minutes; without `--start-to` that is every engine after the first.
+
+**The objects present at the starting point must already exist** in the engine's folder, with their sizes, and
+nothing else may be there: they are the objects written (and not deleted) by the operations before the starting
+point. Before the clock starts (real storage), each engine checks this with metadata only (stat and list, no
+reads, so no cache is warmed). Anything missing or of the wrong size stops the replay with the engine, the count
+and the first name; objects that are there but not expected also stop it, because a delete or a rewrite would
+meet a state the trace does not have. Links and sub-folders are refused, also a folder that is itself a link. A missing or
+empty folder is fine when nothing is expected. The library
+function `engine_replay::trace::objects_present_at(trace, t)` returns that set (writes and deletes with recorded
+start before `t`, applied in order); `replay-prefill` creates it.
+
+`--warmup D` and `--duration D` (measured time after the warm-up): what is due before warmup + duration still runs to its
+end, so a load that is under way then is measured whole; nothing that is due later starts, and a trace never starts over.
+On storage that has fallen behind, the writes that are still waiting then are written before the command ends. The report covers the window
+`[warmup, warmup + duration)`: operations that start in it, and loads of which any part is in it. The starting points are printed in the report.
+
+### A fixed stretch of the recording
+
+With `--duration` every engine is measured for the same time. On slow storage an engine then gets through less of the recording, and so has an
+easier test. `--recorded-duration D` measures the same work instead: for each engine, what was recorded in the `D` after its warm-up,
+however long that takes. `--warmup` is recorded time too. The two options exclude each other.
+
+```bash
+sai3-bench replay --op-log trace.tsv.zst --target direct:///data/replay --engines 8 --start-from 40m --start-to 75m \
+    --warmup 5m --recorded-duration 30m --report report.json
+```
+
+- **What belongs to the stretch** is decided by recorded time alone: a load, with all its reads, by its recorded start, and a write or delete by its own.
+  So no load can fall out of the report because it was slow.
+- **The time of an engine's stretch** begins when all loads recorded before it have ended and its first recorded moment has come (as for a write
+  recorded then), and ends in the same way. Share loading, slip, write backlog and the most operations in flight are over this
+  time. For all engines together the last two are from the first begin to the last end.
+- **Writes can end later.** An engine does not wait for its writes, so writes that were recorded in the stretch can still be waiting or running
+  when it ends. They are not part of its actual length. Storage that is slow only at writing therefore can have a good actual length: look at
+  the write backlog at the end of the stretch, which shows what was still to be written.
+- **An engine that has finished goes on**, unmeasured, until all have finished, so that the load on the storage does not drop. If one comes to the end of
+  the trace before that, the report starts with `NOT A FULL LOAD` and says when the first one did.
+- **Too slow:** if an engine needs more than `--max-slowdown` (3) times the recorded time, warm-up included and counted from the start of its own
+  clock, everything stops, the report says `CANNOT KEEP UP`, and the exit status is 3.
+- Every engine must have enough recording after its starting point; otherwise the command refuses to start.
+
+The report gives for each engine, and added up: the recorded and the actual length, and the sum of the measured load times. In JSON also every measured load with
+its number of reads and its time.
+
+### Storage and buffers
+
+Reads go into a reusable pool of page-aligned buffers through `ObjectStore::get_into` (the buffer is exactly the
+object's size from the trace; a different size is an error). If a store answers `Unsupported`, reads fall back to `get()` and
+a copy, and this is said once. Write data is prepared before the write is due and handed to `put()` without a copy. Every
+buffer is generated whole and anew for every write, from its first byte and with its own seed: nothing of an earlier write is left in
+it, so storage that finds equal or similar data gains nothing.
+
+**Writes come in bursts.** An engine stores what it has computed in one go: dozens of writes within milliseconds. So the data of the next
+64 writes of each engine (`--writes-ahead`) is kept ready. All of it is there before the clock starts, and it is made again between the
+bursts by one pool of threads for all engines (half the CPUs; `DGEN_THREADS` overrides it), which serves the write that is due first. The command times this
+first filling, prints how many writes ahead the bursts of the trace need at half that rate (reads use the memory too), and warns if
+`--writes-ahead` is lower.
+
+Memory is bounded, and grows with the number of engines so that no engine waits for a buffer that another one holds.
+Read buffers: engines x reads-per-engine, each as large as the largest object read (rounded up to a power of two), all
+allocated before the clock starts. Write buffers (being filled, ready, or being written): engines x (writes-ahead +
+writes-per-engine), each as large as the largest object written. With objects of 32 MiB and the default limits this is about
+2.3 GiB per engine. The command prints the total at the start, and refuses to start if it does not fit in the free memory.
+
+**Limited by the client.** If writes still wait for their data, the report says how many and how long ("data not ready"). If more than 1 % of the
+reads, writes or deletes start more than 2 ms after they could, and at least 10 of them (in a short run: more than 10 %, and at least 2), for
+all engines together or for any one of them, the report names the worst engine and starts with `LIMITED BY THE CLIENT, NOT A STORAGE
+RESULT`, JSON has the reason in `client_limited`, and the exit status is 4.
+
+**Threads.** A read of a local store blocks the thread it runs on. The runtime therefore has one worker for each CPU plus
+one for each read that can be in flight (engines x reads-per-engine), and enough threads for all writes. The command prints both
+numbers, and the report the most reads and writes that were in flight at once. If the first is below engines x reads-per-engine on
+busy storage, the client is the limit.
+
+**Size of one request.** s3dlio reads a local object in pieces of 16 MiB, one after the other: an object of 32 MiB is two reads of the
+device. Compare with a device benchmark at both sizes.
+
+**Direct I/O.** On a `direct://` target s3dlio repeats an operation through the page cache when direct I/O fails, and reports
+success. Engine replay and `replay-prefill` compare s3dlio's counters before and after, print them, and exit with an error if any
+operation was not direct: the result would be about memory.
+
+**Files and interrupts.** The replay log and the report file are opened after the start-state check and before the clock starts. After
+Ctrl-C or SIGTERM the replay stops, closes its log and writes the report of what was done, with a non-zero exit status; a second one ends
+the command at once.
+
+### Simulation
+
+`--simulate MODE` runs the same rules on a simulated store and a virtual clock; no storage is touched, nothing
+sleeps, `--target` is not needed, and the result is exact to the nanosecond and the same every time. 200,000
+operations take a fraction of a second in a release build. Modes: `recorded` (each operation takes its recorded
+time), `recorded-loads` (a read ends at the actual load start plus its recorded end minus the recorded load start,
+so every load takes exactly its recorded time, unless a read could only start after that moment, which then takes
+no time; the others as recorded), `scale:F` (recorded time x F) and `fixed:MS`. The report and the replay log are
+the same as for a real run.
+
+### Report
+
+Text on standard output, and JSON with `--report FILE`, per engine and for all engines together. Percentiles are exact (nearest
+rank). With several engines it also names the worst engine for each measure: an average can hide one that is far behind. Failures
+in the warm-up are in the total of failures. With `--duration`, "operations not started" is expected: they come after the set end.
+
+The report of a replay that was stopped, or in which anything failed, starts with `NOT A VALID RESULT` and the reason; its window ends where
+the replay stopped. In JSON: `complete` (true or false), `error`, and `direct_io` with the counts of direct and buffered operations. If the
+replay log cannot be written, for example on a full disk, the replay goes on, the report is given, and the exit status is non-zero.
+
+| Field | Meaning |
+|---|---|
+| load time | from when the load's reads are due until its last read ends: count, mean, p50, p90, p99, max; the same for loads of more than `--large-load-reads` (100) reads; the number and share above `--slow-load-secs` (0.5,1,2). Loads under way when the window begins are included with their whole time, and also counted apart: on very slow storage one load can span the whole window |
+| share loading | the union of the load intervals over the measured time |
+| schedule slip | how far the engine is behind its recording, at the end of the window and the largest in it: actual minus recorded load start, growing while a load takes longer than recorded. For all engines together: that of the one furthest behind |
+| most in flight | the most reads, and the most writes, in flight at once, and the most that were possible: due, object ready and a slot free. If clearly more were possible than were in flight, the client did not keep up |
+| started late | operations that started more than 2 ms after they could, and their share: also the client's doing |
+| write backlog | bytes of writes that are due and not finished: largest, at the end, and a series sampled every `--backlog-sample-secs` (10) |
+| start delay | actual start minus the moment the operation could start (the latest of: due, object ready, slot free for it), p50, p99, max, for reads, writes and deletes; and the part of the writes' delay spent waiting for their data to be generated |
+| counts | reads, writes, deletes and their bytes; failures |
+
+`--replay-log FILE` (zstd if the name ends in `.zst`) writes one TSV row per operation, off the hot path:
+`engine, idx, op, load, due_ns, ready_ns, could_start_ns, start_ns, end_ns, bytes, error`, with times in ns since the
+replay started. (`idx` is the trace row's `idx`; `ready_ns` is 0 for an operation that waited for nothing.)
+
+### Example
+
+```bash
+# Create what engines 1 and 2 need at minutes 40 and 69 (the minutes of --start-from/--start-to)
+sai3-bench replay-prefill --present present.tsv.zst --target file:///data/replay/ \
+    --engines 2 --start-from 40m --start-to 85m
+
+# Replay: 2 engines, 8 reads at once, 10 minutes after a 1 minute warm-up
+sai3-bench replay --op-log trace.tsv.zst --target file:///data/replay/ --engines 2 \
+    --start-from 40m --start-to 85m --reads-per-engine 8 --warmup 1m --duration 10m \
+    --report report.json --replay-log replay.tsv.zst
+
+# The rules only, on a virtual clock (a read takes twice its recorded time)
+sai3-bench replay --op-log trace.tsv.zst --simulate scale:2 --engines 4 --report sim.json
+```
+
+### replay-prefill
+
+`replay-prefill` creates the objects that exist when each engine starts. Input: a *present list*, a tab-separated
+table (optionally `.zst`) with a header and the columns `minute`, `file`, `bytes`: the objects that exist when a replay
+starts at that minute (all writes and deletes with recorded start before `minute * 60 s`, applied in order). A minute
+without rows has no objects; a minute after the last one in the list is an error.
+
+```
+sai3-bench replay-prefill --present FILE --target URI --engines N [--start-from D --start-to D]
+                          [--clear --op-log TRACE] [--writes-at-once K]
+```
+
+- The engines and their minutes come from the same function as in the replay, so prefill and replay cannot disagree.
+- Data comes from the same generator, buffers and put path as the writes of the replay, with the sizes of the list.
+  `direct://` targets use direct I/O; the command prints whether the target does.
+- Before anything is written, for all engines together: every folder is checked, then the free space (`file://` and
+  `direct://`: `statvfs` on the target's file system; needed bytes plus a 1 GiB margin). If it is not enough it stops and
+  names both numbers. Object stores: free space is not checked (it says so). Space that `--clear` will free is counted
+  only after it has really been freed: if the space is short and there is something to clear, the clearing is done
+  first and the space is measured again.
+- It leaves exactly the listed objects. A folder that is not empty is refused, unless `--clear` is given.
+- `--clear` needs `--op-log TRACE`. An entry is deleted only if it is directly inside an `engine-NNNN` folder that this
+  call uses, is a regular file (no link, no directory), and its name is an object name in that trace. If any entry in
+  any folder does not qualify, nothing at all is deleted and the command reports how many and the first. It never deletes
+  recursively and never touches anything outside those folders.
+- At the end each folder is listed and checked against the list (names and sizes). The exit status is non-zero on any
+  difference and after any failed write.
+
 ## Controller Autotune (v0.8.70+)
 
 `sai3bench-ctl autotune` sweeps a parameter matrix across distributed agents and prints ranked results showing which combination gives the best throughput (or lowest latency).

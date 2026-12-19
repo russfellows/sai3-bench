@@ -471,6 +471,95 @@ pub const REPLAY_DATA_AHEAD_MIB: usize = 1024;
 pub const DEFAULT_REPLAY_OBJECT_ORDER: bool = true;
 
 // =============================================================================
+// Engine Replay Defaults
+// =============================================================================
+
+/// Reads in flight at once per engine, shared by all loads of the engine
+pub const DEFAULT_ENGINE_READS: usize = 4;
+
+/// Writes in flight at once per engine
+pub const DEFAULT_ENGINE_WRITES: usize = 4;
+
+/// Alignment of the data buffers of engine replay (one page; also what O_DIRECT wants)
+pub const ENGINE_BUFFER_ALIGN: usize = 4096;
+
+/// Writes per engine whose data is ready before they are due (`--writes-ahead`). It must cover a burst.
+pub const DEFAULT_ENGINE_WRITES_AHEAD: usize = 64;
+
+/// During the replay, buffers are taken to be filled this many times slower than before it, when nothing else used the
+/// memory
+pub const ENGINE_REFILL_SLOWDOWN: f64 = 2.0;
+
+/// Block in which the data generator works; one thread makes one block
+pub const ENGINE_GENERATOR_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Free memory that must remain beside the buffers
+pub const ENGINE_FREE_MEMORY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A run in which more than this share of one kind of operation started late (by more than
+/// ENGINE_LATE_START_NS) was limited by the client, and is not a storage result
+pub const ENGINE_CLIENT_LIMIT_LATE_SHARE: f64 = 0.01;
+
+/// It takes at least so many late operations to say so: one of a handful says nothing
+pub const ENGINE_CLIENT_LIMIT_MIN_LATE: u64 = 10;
+
+/// For a short run: more than this share, from ENGINE_CLIENT_LIMIT_SHORT_MIN_LATE operations up
+pub const ENGINE_CLIENT_LIMIT_SHORT_LATE_SHARE: f64 = 0.1;
+
+/// See ENGINE_CLIENT_LIMIT_SHORT_LATE_SHARE
+pub const ENGINE_CLIENT_LIMIT_SHORT_MIN_LATE: u64 = 2;
+
+/// Exit status of a replay that was limited by the client
+pub const EXIT_CLIENT_LIMITED: i32 = 4;
+
+/// One in this many CPUs generates write data, for all engines together
+pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
+
+/// Blocking threads of the runtime for what needs one now and then (deletes, the start-state check), besides
+/// one for every write that can be in flight
+pub const ENGINE_SPARE_BLOCKING_THREADS: usize = 512;
+
+/// When there are more engines than starting minutes, the minutes repeat. The clock of each further round of
+/// engines is delayed by this much more (modulo one minute), so that engines with the same starting minute do not
+/// send their bursts at the same moment. It is one minute times the golden ratio conjugate, which spreads any
+/// number of rounds evenly over the minute.
+pub const ENGINE_ROUND_DELAY_NS: i64 = 37_082_039_325;
+
+/// An operation that starts more than this after it could have is reported as started late by the client
+pub const ENGINE_LATE_START_NS: i64 = 2_000_000;
+
+/// --recorded-duration: the replay gives up when it takes more than this many times the recorded time
+pub const DEFAULT_ENGINE_MAX_SLOWDOWN: f64 = 3.0;
+
+/// Exit status when the storage cannot keep up (--max-slowdown)
+pub const EXIT_CANNOT_KEEP_UP: i32 = 3;
+
+/// Exit status after a second interrupt (the shell's convention for SIGINT)
+pub const EXIT_INTERRUPTED: i32 = 130;
+
+/// Buffer for the replay log (written off the hot path)
+pub const ENGINE_LOG_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// A load of more than this many reads is a "large load" in the report
+pub const DEFAULT_REPORT_LARGE_LOAD_READS: usize = 100;
+
+/// Load times above these (in seconds) are counted in the report
+pub const DEFAULT_REPORT_SLOW_LOAD_SECS: [f64; 3] = [0.5, 1.0, 2.0];
+
+/// Interval of the write backlog sample series of the report, in seconds
+pub const DEFAULT_REPORT_BACKLOG_SAMPLE_SECS: u64 = 10;
+
+/// The step between the starting points of consecutive engines is this fraction of the number
+/// of minutes in the range (the golden ratio conjugate), moved to the nearest coprime number
+pub const ENGINE_START_STEP_FRACTION: f64 = 0.618_033_988_749_894_9;
+
+/// replay-prefill: writes in flight at once
+pub const PREFILL_WRITES_AT_ONCE: usize = 8;
+
+/// replay-prefill: free space that must remain after the objects are written
+pub const PREFILL_FREE_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+// =============================================================================
 // Sleep Durations (polling, monitoring, rate limiting)
 // =============================================================================
 

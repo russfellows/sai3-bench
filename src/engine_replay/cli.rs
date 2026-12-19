@@ -1,0 +1,541 @@
+//! The command line side of engine replay: options, the run, and the printed report.
+
+use super::buffers::{free_memory, limit_generator_threads};
+use super::core::{CoreConfig, EnginePlan, Timing};
+use super::direct::DirectCheck;
+use super::real_driver::{run_real, verify_start_state, EngineSetup, RealParams, Threads};
+use super::report::{
+    build_report, render_text, write_json, write_log, Ending, ReplayLog, ReportSettings,
+};
+use super::start::StartRange;
+use super::store::S3dlioStore;
+use super::trace::{load_trace, OpKind, TraceOptions};
+use super::virtual_driver::{run_stretch, run_virtual, SimMode};
+use super::{check_complete, ClientLimited, EngineRun, Stretch};
+use crate::constants::*;
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Args, ValueEnum};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::signal::unix::{signal, SignalKind};
+
+/// How loads and operations are timed.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum TimingArg {
+    /// Each load starts when the one before has ended, plus the recorded gap (default)
+    Paced,
+    /// Every operation at its recorded time (for checking)
+    Recorded,
+}
+
+/// Options of engine replay (`replay --engines N`). See "Engine replay" in docs/USAGE.md.
+#[derive(Args, Debug, Clone)]
+pub struct EngineReplayArgs {
+    /// Engine replay: number of engines. Each reads the same trace in its own folder
+    /// `<target>/engine-0001/...` from its own starting point. Without this (and without
+    /// --simulate) the old replay runs.
+    #[arg(long, value_name = "N")]
+    pub engines: Option<u32>,
+
+    /// Engine replay: reads in flight at once per engine, shared by all its loads
+    /// [default: 4]
+    #[arg(long, value_name = "R")]
+    pub reads_per_engine: Option<usize>,
+
+    /// Engine replay: writes in flight at once per engine
+    /// [default: 4]
+    #[arg(long, value_name = "W")]
+    pub writes_per_engine: Option<usize>,
+
+    /// Engine replay: writes per engine whose data is ready before they are due. It should cover a burst of writes; each takes
+    /// the memory of the largest object written [default: 64]
+    #[arg(long, value_name = "N")]
+    pub writes_ahead: Option<usize>,
+
+    /// Engine replay timing: paced (loads follow each other as in the recording) or recorded
+    /// (every operation at its recorded time) [default: paced]
+    #[arg(long, value_enum)]
+    pub engine_timing: Option<TimingArg>,
+
+    /// Engine replay: first starting point, a whole number of minutes into the trace (e.g. 40m)
+    #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
+    pub start_from: Option<Duration>,
+
+    /// Engine replay: last starting point (whole minutes); engines spread over [from, to]
+    #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
+    pub start_to: Option<Duration>,
+
+    /// Engine replay: warm-up; the report starts after it
+    #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
+    pub warmup: Option<Duration>,
+
+    /// Engine replay: measured time after the warm-up; what is due before warmup + duration still
+    /// runs to its end, nothing after that
+    #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
+    pub duration: Option<Duration>,
+
+    /// Engine replay: measure this much of the recording (e.g. 30m) instead of a fixed time. --warmup is recorded time too.
+    /// Each engine replays the same recorded stretch, however long it takes, and goes on until all have finished theirs
+    #[arg(long, value_parser = humantime::parse_duration, value_name = "DURATION")]
+    pub recorded_duration: Option<Duration>,
+
+    /// With --recorded-duration: give up when an engine takes more than F times the recorded time (warm-up included);
+    /// the exit status is then 3 [default: 3]
+    #[arg(long, value_name = "F")]
+    pub max_slowdown: Option<f64>,
+
+    /// Engine replay: write the report as JSON to this file
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+
+    /// Engine replay: write one TSV row per operation to this file (zstd if it ends in .zst)
+    #[arg(long, value_name = "FILE")]
+    pub replay_log: Option<PathBuf>,
+
+    /// Engine replay without storage, on a virtual clock: recorded, recorded-loads, scale:F or
+    /// fixed:MS. No target is needed and nothing is touched.
+    #[arg(long, value_name = "MODE")]
+    pub simulate: Option<String>,
+
+    /// Report: a load of more than this many reads is a large load [default: 100]
+    #[arg(long, value_name = "READS")]
+    pub large_load_reads: Option<usize>,
+
+    /// Report: count load times above these many seconds
+    #[arg(long, value_delimiter = ',', value_name = "SECS")]
+    pub slow_load_secs: Option<Vec<f64>>,
+
+    /// Report: interval of the write backlog samples, in seconds [default: 10]
+    #[arg(long, value_name = "SECS")]
+    pub backlog_sample_secs: Option<u64>,
+}
+
+impl EngineReplayArgs {
+    /// True if engine replay was asked for.
+    pub fn is_engine_replay(&self) -> bool {
+        self.engines.is_some() || self.simulate.is_some()
+    }
+
+    /// An option that only engine replay uses was given without engine replay.
+    pub fn stray_option(&self) -> Option<&'static str> {
+        [
+            (self.reads_per_engine.is_some(), "--reads-per-engine"),
+            (self.writes_per_engine.is_some(), "--writes-per-engine"),
+            (self.writes_ahead.is_some(), "--writes-ahead"),
+            (self.engine_timing.is_some(), "--engine-timing"),
+            (self.large_load_reads.is_some(), "--large-load-reads"),
+            (self.slow_load_secs.is_some(), "--slow-load-secs"),
+            (self.backlog_sample_secs.is_some(), "--backlog-sample-secs"),
+            (self.start_from.is_some(), "--start-from"),
+            (self.start_to.is_some(), "--start-to"),
+            (self.warmup.is_some(), "--warmup"),
+            (self.duration.is_some(), "--duration"),
+            (self.recorded_duration.is_some(), "--recorded-duration"),
+            (self.max_slowdown.is_some(), "--max-slowdown"),
+            (self.report.is_some(), "--report"),
+            (self.replay_log.is_some(), "--replay-log"),
+        ]
+        .into_iter()
+        .find(|(set, _)| *set)
+        .map(|(_, name)| name)
+    }
+}
+
+/// The starting range from `--start-from` and `--start-to`.
+pub fn start_range(from: Option<Duration>, to: Option<Duration>) -> Result<StartRange> {
+    match (from, to) {
+        (None, None) => StartRange::fixed(Duration::ZERO),
+        (Some(f), None) => StartRange::fixed(f),
+        (None, Some(_)) => bail!("--start-to needs --start-from"),
+        (Some(f), Some(t)) => StartRange::new(f, t),
+    }
+}
+
+/// The engines and their starting points, from `--engines`, `--start-from` and `--start-to`.
+/// Replay and prefill both use this function, so that they cannot disagree.
+pub fn engine_setups(
+    engines: u32,
+    from: Option<Duration>,
+    to: Option<Duration>,
+) -> Result<Vec<EngineSetup>> {
+    if engines == 0 {
+        bail!("--engines must be at least 1");
+    }
+    let range = start_range(from, to)?;
+    Ok((1..=engines)
+        .map(|n| EngineSetup {
+            number: n,
+            start_point_ns: range.start_ns_of(u64::from(n - 1)),
+            delay_ns: range.delay_ns_of(u64::from(n - 1)),
+        })
+        .collect())
+}
+
+/// A signal that becomes true at the first Ctrl-C or SIGTERM. The replay then stops, closes its log and reports.
+/// A second one ends the command at once.
+fn on_interrupt() -> Result<tokio::sync::watch::Receiver<bool>> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
+            if *tx.borrow() {
+                std::process::exit(EXIT_INTERRUPTED);
+            }
+            eprintln!("Interrupted: stopping and writing the log and report (again: stop at once)");
+            tx.send_replace(true);
+        }
+    });
+    Ok(rx)
+}
+
+/// The stretch of the recording to measure, from `--recorded-duration`, `--warmup` and `--max-slowdown`.
+fn the_stretch(args: &EngineReplayArgs, warmup: Duration) -> Result<Option<Stretch>> {
+    let Some(length) = args.recorded_duration else {
+        if args.max_slowdown.is_some() {
+            bail!("--max-slowdown needs --recorded-duration");
+        }
+        return Ok(None);
+    };
+    if args.duration.is_some() {
+        bail!("--duration (a fixed time) and --recorded-duration (a fixed part of the recording) exclude each other");
+    }
+    if length.is_zero() {
+        bail!("--recorded-duration must be more than 0");
+    }
+    let max_slowdown = args.max_slowdown.unwrap_or(DEFAULT_ENGINE_MAX_SLOWDOWN);
+    if !(max_slowdown.is_finite() && max_slowdown >= 1.0) {
+        bail!("--max-slowdown must be 1 or more");
+    }
+    Ok(Some(Stretch {
+        warmup_ns: warmup.as_nanos() as i64,
+        length_ns: length.as_nanos() as i64,
+        max_slowdown,
+    }))
+}
+
+/// Everything that is wrong with a replay in one text, or None. Any of them makes the result invalid.
+fn what_went_wrong<const N: usize>(found: [Option<String>; N]) -> Option<String> {
+    let found: Vec<String> = found.into_iter().flatten().collect();
+    (!found.is_empty()).then(|| found.join("; also: "))
+}
+
+fn incomplete(runs: &[EngineRun]) -> Option<String> {
+    check_complete(runs).err().map(|e| e.to_string())
+}
+
+/// The replay log and the report file, opened before anything is replayed: a file that cannot be written is found then and
+/// not at the end.
+fn open_outputs(args: &EngineReplayArgs) -> Result<(Option<ReplayLog>, Option<std::fs::File>)> {
+    let log = args
+        .replay_log
+        .as_deref()
+        .map(ReplayLog::create)
+        .transpose()?;
+    let report = args
+        .report
+        .as_deref()
+        .map(|p| {
+            std::fs::File::create(p)
+                .with_context(|| format!("cannot write the report {}", p.display()))
+        })
+        .transpose()?;
+    Ok((log, report))
+}
+
+/// Run an engine replay from the command line: print the report, write the files.
+pub fn run(
+    op_log: PathBuf,
+    target: Option<String>,
+    continue_on_error: bool,
+    dry_run: bool,
+    args: &EngineReplayArgs,
+) -> Result<()> {
+    let n_engines = args.engines.unwrap_or(1);
+    if n_engines == 0 {
+        bail!("--engines must be at least 1");
+    }
+    let reads = args.reads_per_engine.unwrap_or(DEFAULT_ENGINE_READS);
+    let writes = args.writes_per_engine.unwrap_or(DEFAULT_ENGINE_WRITES);
+    if reads == 0 || writes == 0 {
+        bail!("--reads-per-engine and --writes-per-engine must be at least 1");
+    }
+    let writes_ahead = args.writes_ahead.unwrap_or(DEFAULT_ENGINE_WRITES_AHEAD);
+    if writes_ahead == 0 {
+        bail!("--writes-ahead must be at least 1");
+    }
+    let timing = match args.engine_timing.unwrap_or(TimingArg::Paced) {
+        TimingArg::Paced => Timing::Paced,
+        TimingArg::Recorded => Timing::Recorded,
+    };
+    let sim: Option<SimMode> = args.simulate.as_deref().map(str::parse).transpose()?;
+    match (&sim, &target) {
+        (None, None) if !dry_run => bail!("engine replay needs --target (or --simulate)"),
+        (Some(_), Some(_)) => {
+            bail!("--simulate touches no storage: --target has no effect with it, leave it out")
+        }
+        (Some(_), None) if args.writes_ahead.is_some() => {
+            bail!("--simulate writes no data: --writes-ahead has no effect with it, leave it out")
+        }
+        _ => {}
+    }
+    let warmup = args.warmup.unwrap_or(Duration::ZERO);
+    let stop = args.duration.map(|d| warmup + d);
+    let stretch = the_stretch(args, warmup)?;
+
+    let trace = Arc::new(load_trace(
+        &op_log,
+        TraceOptions {
+            continue_on_error,
+            require_load_numbers: timing == Timing::Paced,
+        },
+    )?);
+    let setups = engine_setups(n_engines, args.start_from, args.start_to)?;
+    println!(
+        "Engine replay: {} rows, {} objects, {} engines, {} reads and {} writes at once per engine, timing {:?}",
+        trace.rows.len(),
+        trace.objects.len(),
+        n_engines,
+        reads,
+        writes,
+        timing
+    );
+    if trace.skipped_rows > 0 {
+        println!(
+            "  {} rows were not GET, PUT or DELETE and are skipped",
+            trace.skipped_rows
+        );
+    }
+    println!(
+        "  starting points: {}",
+        setups
+            .iter()
+            .map(|s| {
+                let at = format!(
+                    "engine {:04} at {} min",
+                    s.number,
+                    s.start_point_ns / 60_000_000_000
+                );
+                if s.delay_ns == 0 {
+                    at
+                } else {
+                    format!("{at} (clock {:.1} s later)", s.delay_ns as f64 / 1e9)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if let Some(s) = setups
+        .iter()
+        .find(|s| s.start_point_ns > trace.last_start())
+    {
+        bail!(
+            "engine {:04} starts at minute {}, after the last operation of the trace: it would do nothing",
+            s.number,
+            s.start_point_ns / 60_000_000_000
+        );
+    }
+    if let Some(s) = &stretch {
+        // Every engine must be able to finish its stretch.
+        let needs = |e: &EngineSetup| e.start_point_ns + s.warmup_ns + s.length_ns;
+        if let Some(e) = setups.iter().find(|e| needs(e) > trace.last_start()) {
+            bail!(
+                "engine {:04} starts at minute {} and needs {:.1} minutes of the recording, but the trace ends at minute {:.1}",
+                e.number,
+                e.start_point_ns / 60_000_000_000,
+                (s.warmup_ns + s.length_ns) as f64 / 6e10,
+                trace.last_start() as f64 / 6e10
+            );
+        }
+    }
+    if dry_run {
+        println!("Dry run: nothing was replayed.");
+        return Ok(());
+    }
+
+    let settings = ReportSettings {
+        warmup_ns: warmup.as_nanos() as i64,
+        duration_ns: args.duration.map(|d| d.as_nanos() as i64),
+        large_load_reads: args
+            .large_load_reads
+            .unwrap_or(DEFAULT_REPORT_LARGE_LOAD_READS),
+        slow_load_secs: args
+            .slow_load_secs
+            .clone()
+            .unwrap_or_else(|| DEFAULT_REPORT_SLOW_LOAD_SECS.to_vec()),
+        backlog_sample_ns: args
+            .backlog_sample_secs
+            .unwrap_or(DEFAULT_REPORT_BACKLOG_SAMPLE_SECS) as i64
+            * 1_000_000_000,
+        stretch,
+    };
+
+    let mut report_file = None;
+    let (runs, ending): (Vec<EngineRun>, Ending) = if let Some(mode) = sim {
+        println!("  simulation ({:?}): no storage is touched", mode);
+        let (log, file) = open_outputs(args)?;
+        report_file = file;
+        let configs: Vec<(u32, CoreConfig)> = setups
+            .iter()
+            .map(|s| {
+                let cfg = CoreConfig {
+                    reads,
+                    writes,
+                    timing,
+                    start_point: s.start_point_ns,
+                    delay: s.delay_ns,
+                    stop_issuing_at: stop.map(|d| d.as_nanos() as i64),
+                    stretch: stretch.map(|s| s.range()),
+                };
+                (s.number, cfg)
+            })
+            .collect();
+        let (runs, cannot_keep_up) = match &stretch {
+            Some(s) => {
+                let out = run_stretch(&trace, &configs, s, mode)?;
+                (out.runs, out.cannot_keep_up)
+            }
+            None => {
+                let mut runs = Vec::new();
+                for (number, cfg) in configs {
+                    let plan = Arc::new(EnginePlan::build(Arc::clone(&trace), cfg)?);
+                    runs.push(run_virtual(number, plan, &mut mode.clone())?);
+                }
+                (runs, None)
+            }
+        };
+        let log_error = log
+            .and_then(|l| write_log(&runs, l).err())
+            .map(|e| format!("the replay log could not be written: {e:#}"));
+        let unfinished = if cannot_keep_up.is_some() {
+            None
+        } else {
+            incomplete(&runs)
+        };
+        let ending = Ending {
+            error: what_went_wrong([log_error, unfinished]),
+            direct_io: None,
+            cannot_keep_up,
+        };
+        (runs, ending)
+    } else {
+        limit_generator_threads();
+        let target = target.ok_or_else(|| anyhow!("engine replay needs --target"))?;
+        let mut params = RealParams {
+            trace: Arc::clone(&trace),
+            engines: setups.clone(),
+            timing,
+            reads,
+            writes,
+            writes_ahead,
+            stop_issuing_at: stop,
+            stretch,
+            target: target.clone(),
+            continue_on_error,
+            log: None,
+            interrupt: None,
+        };
+        let m = params.memory();
+        println!(
+            "  memory: {:.2} GiB: {} read buffers of {} bytes, {} write buffers of {} bytes (the data of {} writes ahead for each engine)",
+            (m.read_bytes() + m.write_bytes()) as f64 / (1u64 << 30) as f64,
+            m.read_buffers,
+            m.read_buffer_bytes,
+            m.write_buffers,
+            m.write_buffer_bytes,
+            writes_ahead
+        );
+        if let Some(available) = free_memory() {
+            m.check_fits(available)?;
+        }
+        let threads = Threads::new(n_engines as usize, reads, writes);
+        println!(
+            "  threads: {} workers (one for each CPU and each read), at most {} for blocking work",
+            threads.workers, threads.blocking
+        );
+        let rt = threads.runtime()?;
+        let direct = DirectCheck::start(&target);
+        let store = Arc::new(S3dlioStore::new());
+        let outcome = rt.block_on(async {
+            verify_start_state(store.as_ref(), &trace, &target, &setups).await?;
+            (params.log, report_file) = open_outputs(args)?;
+            params.interrupt = Some(on_interrupt()?);
+            run_real(
+                params,
+                Arc::clone(&store) as Arc<dyn super::store::EngineStore>,
+            )
+            .await
+        })?;
+        if store.fallback_reads() > 0 {
+            println!(
+                "  note: {} reads used get() because get_into is unsupported by the store",
+                store.fallback_reads()
+            );
+        }
+        // An operation that the storage still holds must not keep the command from ending.
+        rt.shutdown_background();
+        let done = |kind| {
+            let ops = outcome.runs.iter().flat_map(|r| &r.ops);
+            ops.filter(|o| o.kind == kind && o.error.is_none() && o.bytes > 0)
+                .count() as u64
+        };
+        let (direct_io, not_direct) = match &direct {
+            Some(d) => {
+                let (counts, ok) = d.finish(done(OpKind::Read), done(OpKind::Write));
+                (Some(counts), ok.err().map(|e| e.to_string()))
+            }
+            None => (None, None),
+        };
+        let stopped = outcome.error.map(|e| format!("replay stopped: {e}"));
+        let unfinished = if stopped.is_some() || outcome.cannot_keep_up.is_some() {
+            None // says the same less clearly
+        } else {
+            incomplete(&outcome.runs)
+        };
+        let ending = Ending {
+            error: what_went_wrong([stopped, unfinished, not_direct, outcome.log_error]),
+            direct_io,
+            cannot_keep_up: outcome.cannot_keep_up,
+        };
+        (outcome.runs, ending)
+    };
+
+    let too_slow = match &ending.error {
+        None => ending.cannot_keep_up.clone(),
+        Some(_) => None, // something worse
+    };
+    let report = build_report(&runs, &settings, trace.skipped_rows, ending);
+    println!("{}", render_text(&report));
+    if let (Some(file), Some(path)) = (report_file.as_mut(), &args.report) {
+        write_json(&report, file)
+            .with_context(|| format!("cannot write the report {}", path.display()))?;
+        println!("Report written to {}", path.display());
+    }
+    if let Some(e) = too_slow {
+        return Err(e.into());
+    }
+    match (report.error, report.client_limited) {
+        (Some(e), _) => bail!("{e}"),
+        (None, Some(why)) => Err(ClientLimited(why).into()),
+        (None, None) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_io_on_a_direct_target_is_an_error_also_when_nothing_else_is_wrong() {
+        let direct = || Some("not direct".to_string());
+        assert_eq!(what_went_wrong([None, None]), None);
+        assert_eq!(what_went_wrong([None, direct()]).unwrap(), "not direct");
+        let both = what_went_wrong([Some("interrupted".into()), None, direct()]).unwrap();
+        assert_eq!(both, "interrupted; also: not direct");
+    }
+}
