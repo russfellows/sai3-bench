@@ -7,32 +7,7 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
-## [0.9.2] - 2026-12-18
-
-### Behaviour changes: read these before upgrading
-
-- **`replay --continue-on-error` exits non-zero if any operation failed.** It used to exit 0. The summary is still
-  printed first. Rows that replay does not support are skipped and reported as before, and do not change the exit
-  status. Scripts that rely on 0 will notice. (#109)
-- **`replay` exits non-zero if it ends before the end of the log**, and says how many operations were not attempted. (#109)
-- **`max_concurrent` now limits only operations in progress.** It used to count also operations that were still waiting
-  for their time. How far replay reads ahead has its own setting, `max_pending` (default 10000). (#97)
-- **`replay` keeps dependent operations in order by default.** `--no-object-order` turns this off. (#108)
-- **Best-effort mode no longer changes when operations start.** It is a status in the report. An operation never starts
-  before its recorded time, and a late one starts at once, in every mode. (#109)
-- **Unknown keys in the file of `replay --config` are an error.** They used to be ignored. (#110)
-- **`sort` names its output `NAME.sorted.tsv.zst`** also when the input is not compressed. It was `NAME.sorted.zst`, which
-  no command could read. `sort --in-place` keeps an uncompressed `.tsv` uncompressed, and refuses files that are not TSV. (#91)
-- **The figures the controller prints at the end are now those of the last stage's results file** (operations, rates,
-  latencies and time). They were the stage's operations divided by the largest elapsed time any agent reported for the
-  whole job, which includes earlier stages and the padding an agent adds after a short job: a 2 s stage showed
-  51,877 ops/s over 3.22 s while its results file correctly had 83,431 ops/s over 2.00 s, and after two long stages
-  the rate was less than half the real one. In jobs of more than 3 s the latencies were shown as 0. The screen
-  says which stage the figures are of and shows "Stage elapsed"; the other stages are in their own results files.
-  The live rates are over the time of the current stage too. `duration_secs` in `metadata.json` is now the wall-clock
-  time of the run (it was the same padded number). Numbers you saved from the old screen output were too low. (also
-  in v0.9.0)
-- **Distributed runs with stages start at once.** `--start-delay` has no effect on them. (#102)
+## [0.9.4] - 2026-12-18
 
 ### Added
 
@@ -65,11 +40,37 @@ All notable changes to sai3-bench are documented in this file.
   with a space check, a refusal of folders that are not empty and a guarded `--clear`. Engine replay
   checks (with metadata only) that those objects exist, with their sizes, before it starts.
 
+## [0.9.2] - 2026-12-18
+
+### Behaviour changes: read these before upgrading
+
+- **`replay --continue-on-error` exits non-zero if any operation failed.** It used to exit 0. The summary is still
+  printed first. Rows that replay does not support are skipped and reported as before, and do not change the exit
+  status. Scripts that rely on 0 will notice. (#109)
+- **`replay` exits non-zero if it ends before the end of the log**, and says how many operations were not attempted. (#109)
+- **`max_concurrent` now limits only operations in progress.** It used to count also operations that were still waiting
+  for their time. How far replay reads ahead has its own setting, `max_pending` (default 10000). (#97)
+- **`replay` keeps dependent operations in order by default.** `--no-object-order` turns this off. (#108)
+- **Best-effort mode no longer changes when operations start.** It is a status in the report. An operation never starts
+  before its recorded time, and a late one starts at once, in every mode. (#109)
+- **Unknown keys in the file of `replay --config` are an error.** They used to be ignored. (#110)
+- **`sort` names its output `NAME.sorted.tsv.zst`** also when the input is not compressed. It was `NAME.sorted.zst`, which
+  no command could read. `sort --in-place` keeps an uncompressed `.tsv` uncompressed, and refuses files that are not TSV. (#91)
+- **The figures the controller prints at the end are now those of the last stage's results file** (operations, rates,
+  latencies and time). They were the stage's operations divided by the largest elapsed time any agent reported for the
+  whole job, which includes earlier stages and the padding an agent adds after a short job: a 2 s stage showed
+  51,877 ops/s over 3.22 s while its results file correctly had 83,431 ops/s over 2.00 s, and after two long stages
+  the rate was less than half the real one. In jobs of more than 3 s the latencies were shown as 0. The screen
+  says which stage the figures are of and shows "Stage elapsed"; the other stages are in their own results files.
+  The live rates are over the time of the current stage too. `duration_secs` in `metadata.json` is now the wall-clock
+  time of the run (it was the same padded number). Numbers you saved from the old screen output were too low. (also
+  in v0.9.0)
+- **Distributed runs with stages start at once.** `--start-delay` has no effect on them. (#102)
+
 ### Changed
 
 - **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
   versions. The AWS SDK and smithy crates stay at the versions in s3dlio v0.10.2's own `Cargo.lock`.
-- **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2.**
 - Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
   thread per waiting operation. With more than 512 waiting operations the old code could not even
   start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
