@@ -598,6 +598,19 @@ are in them, the home writes kept for consistency are not (their failures have t
 the load time, as a share of the recompute time (a load recomputed elsewhere saves nothing). The recompute speed and its
 source are in the report.
 
+### Traces from a recorded inference server
+
+`tools/capture-convert` turns one recorded run of an inference server with an on-disk KV cache (its cache's operation
+log, its server log, and a small file of the rounds its clients finished) into a trace for engine replay
+(`NAME.tsv.zst`), the objects present at each starting minute (`NAME.present.tsv.zst`, for `replay-prefill`), and the
+requests file of the scores below (`NAME.requests.tsv`). It is a separate Python program under its own licence (see
+`tools/capture-convert/README.md` and `LICENSE` there); sai3-bench does not use its code. Run it with `uv`:
+
+```bash
+uv run --project tools/capture-convert python tools/capture-convert/convert.py --oplog OPLOG --server-log LOG \
+    --client-rounds ROUNDS --out DIR --name NAME
+```
+
 ### Scores
 
 With `--decode-tokens-per-sec T` the report scores the replay by what the GPUs would get from it. Nothing runs on a GPU:

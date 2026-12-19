@@ -44,6 +44,12 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Added
 
+- **`tools/capture-convert`**: turns a recorded run of an inference server with an on-disk KV cache (its cache's operation
+  log, its server log, and a documented file of the rounds its clients finished) into a trace for engine replay, the
+  objects present at each starting minute, and the requests file of the scores, with no private content (every row is
+  checked against a fixed form). A separate Python program under its own licence (Signal65 Source-Available Licence
+  1.0, see the folder's LICENSE); sai3-bench does not use its code. Tests: `uv run --project tools/capture-convert pytest
+  tools/capture-convert`.
 - **Engine replay on several hosts**: an `engine_replay` stage of a distributed job. Each agent replays a contiguous
   share of the engine numbers; the work of each engine depends only on its number and the total, not on the number of
   hosts. Agents with another trace (SHA-256) or program version are refused before any I/O. Prefill per host or by one
