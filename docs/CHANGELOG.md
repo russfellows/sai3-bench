@@ -75,8 +75,13 @@ All notable changes to sai3-bench are documented in this file.
   (`op_timeout_secs`, 300 s by default, replacing the fixed 120 s of the workload) and fails past it, naming itself and
   its object; a stage's `timeout_secs` is enforced; a stopped job cuts off what does not end within 10 s and the agent
   takes the next job (saying so when an operation runs on in a blocking thread); and the controller fails an agent
-  whose operations make no progress for longer than the limit, not only one that falls silent. A job's error
-  threshold now names the error that tipped it over.
+  whose storage operations make no progress for longer than the limit, not only one that falls silent (an agent with
+  no storage operation under way, such as one waiting for other hosts or in a gap of a trace, is never stuck). An
+  operation past its limit counts as ended at once; what is left of it is set aside and tracked until it returns (a
+  timed-out PUT may still land later), and the run's report gives how many were. Local file reads and writes run in
+  blocking threads so that their limit fires. One limit per job, the same for agents and controller (an engine replay
+  stage's `op_timeout_secs` is the job's). A converted config's validation stage no longer has a 300 s limit of its
+  own. A listing ends at its first error. A job's error threshold now names the error that tipped it over.
 - **Exact builds**: every agent of a distributed job must run the controller's exact build, a hash of the source (the
   same with or without git; the commit is shown with it). Otherwise the job starts on no agent, and the controller
   names every such agent and both builds. See "Builds of controller and agents" in docs/USAGE.md.

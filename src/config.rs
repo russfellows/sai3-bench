@@ -794,6 +794,18 @@ fn default_compress_factor() -> usize {
 }
 
 impl Config {
+    /// The job's time limit of a storage operation, in seconds: an engine replay stage's `op_timeout_secs`, else the
+    /// job's; None: the default. Agent and controller take the same value (B-005).
+    pub fn op_limit_secs(&self) -> Option<u64> {
+        let of_replay = self.distributed.as_ref().and_then(|d| {
+            d.stages.iter().find_map(|s| match &s.config {
+                StageSpecificConfig::EngineReplay(r) => r.args.op_timeout_secs,
+                _ => None,
+            })
+        });
+        of_replay.or(self.op_timeout_secs)
+    }
+
     /// Resolve a path to a full URI using the target base URI
     pub fn resolve_uri(&self, path: &str) -> String {
         match &self.target {

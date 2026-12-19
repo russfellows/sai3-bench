@@ -202,8 +202,16 @@ async fn clear_entries(
     for (number, e) in entries {
         match local_path(target) {
             Some(root) => {
-                std::fs::remove_file(root.join(format!("engine-{number:04}")).join(&e.name))
-                    .with_context(|| format!("cannot delete {}", e.name))?;
+                // A system call that may block: in a blocking thread of the job, within its time limit (B-005)
+                let path = root.join(format!("engine-{number:04}")).join(&e.name);
+                let shown = path.display().to_string();
+                crate::job_gate::blocking_op(
+                    "delete",
+                    || shown,
+                    move || std::fs::remove_file(path),
+                )
+                .await?
+                .with_context(|| format!("cannot delete {}", e.name))?;
             }
             None => {
                 store
@@ -384,7 +392,14 @@ pub async fn prefill(
     'engines: for (s, _, objects) in &wanted {
         let folder = engine_folder(&args.target, s.number);
         if let Some(root) = &local {
-            std::fs::create_dir_all(root.join(format!("engine-{:04}", s.number)))?;
+            let path = root.join(format!("engine-{:04}", s.number));
+            let shown = path.display().to_string();
+            crate::job_gate::blocking_op(
+                "create folder",
+                || shown,
+                move || std::fs::create_dir_all(path),
+            )
+            .await??;
         }
         for (name, bytes) in objects {
             while tasks.len() >= args.writes_at_once {
@@ -408,8 +423,28 @@ pub async fn prefill(
             let data = prep.request(*bytes as usize, 0); // in the order of asking
             let bytes = *bytes;
             tasks.spawn(async move {
-                let data = data.data().await?;
-                store.write(&uri, data).await?;
+                // The wait for the data and the write each have the job's time limit (B-005); in an agent the job
+                // gate applies it to the write.
+                let limit = crate::job_gate::op_limit();
+                let data = tokio::time::timeout(limit, data.data())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "the data of {uri} took longer than the time limit of a storage operation, {} s (op_timeout_secs)",
+                            limit.as_secs_f64()
+                        )
+                    })??;
+                match crate::job_gate::limit_outside_gate() {
+                    None => store.write(&uri, data).await?,
+                    Some(limit) => tokio::time::timeout(limit, store.write(&uri, data))
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "storage operation write on {uri} took longer than its time limit of {} s (op_timeout_secs)",
+                                limit.as_secs_f64()
+                            )
+                        })??,
+                }
                 Ok(bytes)
             });
         }

@@ -59,7 +59,8 @@ pub fn generate_stages(config: &Config) -> Result<Vec<StageConfig>> {
         order,
         completion: CompletionCriteria::ValidationPassed,
         barrier: None,
-        timeout_secs: Some(300), // 5 minute default for validation
+        // No time limit unless the job sets one: limits are enforced (B-005)
+        timeout_secs: None,
         optional: false,
         config: StageSpecificConfig::Validation,
     });

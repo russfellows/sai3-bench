@@ -1434,9 +1434,13 @@ async fn controller_autotune(
 /// Returns whether an agent was marked Disconnected, and the reason.
 /// What the controller knows of an agent, for the run's ending
 fn describe_tracker(t: &AgentTracker) -> String {
-    match &t.error_message {
+    let state = match &t.error_message {
         Some(e) => format!("{:?}: {e}", t.state),
         None => format!("{:?}", t.state),
+    };
+    match t.latest_stats.as_ref().map_or(0, |s| s.ops_left_over) {
+        0 => state,
+        n => format!("{state}; {n} storage operation(s) passed their time limit and were set aside (a PUT among them may still land later)"),
     }
 }
 
@@ -3988,7 +3992,7 @@ async fn run_distributed_workload_inner(
                     barrier_sequence: 0,
                     stage_summary: None,
                     engine_replay: Vec::new(),
-                    ops_completed: 0, ops_in_flight: 0,
+                    ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                 };
                 let _ = tx.send(error_stats); // BUG FIX v0.8.3: unbounded_channel uses send() not send().await
             }
@@ -4471,7 +4475,7 @@ async fn run_distributed_workload_inner(
     let mut progress_watch =
         sai3_bench::liveness::ProgressWatch::new(std::time::Duration::from_secs(
             config
-                .op_timeout_secs
+                .op_limit_secs()
                 .unwrap_or(sai3_bench::constants::DEFAULT_OP_TIMEOUT_SECS),
         ));
     // An engine replay stage: the controller joins the hosts (see sai3_bench::engine_replay::multi)

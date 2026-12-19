@@ -475,6 +475,10 @@ pub struct LiveStats {
     pub ops_in_flight: u64,
     #[prost(uint64, tag = "49")]
     pub ops_completed: u64,
+    /// Storage operations of the job so far that passed their time limit: each counts as ended (failed), and what is
+    /// left of it is set aside, still tracked until it returns. A timed-out PUT may still land later.
+    #[prost(uint64, tag = "50")]
+    pub ops_left_over: u64,
 }
 /// Nested message and enum types in `LiveStats`.
 pub mod live_stats {

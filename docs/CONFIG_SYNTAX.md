@@ -998,16 +998,32 @@ Every storage operation (GET, PUT, STAT, DELETE, LIST, an engine replay's reads,
 `op_timeout_secs` at the top of the job, 300 s by default, generous so that a slow but working store is never cut off.
 An operation past it fails with an error that names it and its object (`storage operation get on file:///... took
 longer than its time limit of 300 s (op_timeout_secs)`), handled like any other failure: the job's `error_handling`
-decides, and an engine replay fails. An engine replay stage may set its own `op_timeout_secs`.
+decides, and an engine replay fails. An engine replay stage may set its own `op_timeout_secs`; it is then the limit
+of the whole job, for the agents and for the controller's progress watch alike. The limit belongs to the job: the next
+job has its own (or the default).
 
 ```yaml
 op_timeout_secs: 120
 ```
 
-When a run stops (an abort, a failed host, Ctrl-C), an agent gives the operations under way 10 s to end, then cuts
-off the rest and takes the next job. An operation that runs in a blocking thread of the store cannot be cut off: the
-agent says so in its log, as it may still reach the storage. The controller fails an agent whose operations are under
-way and none has ended for longer than `op_timeout_secs` plus 10 s, also while its heartbeats still come.
+An operation past its limit counts as ended (failed) at once. What is left of it is set aside: the agent keeps track of
+it, and of the buffer it holds, until it returns, and says so in its log. **A timed-out PUT may still land later.** The
+report of the run (`run_ending.json`, `STATUS.txt`) gives, for each agent, how many operations of the job were set
+aside. Reads and writes of local files (`file://`, `direct://`), which can block in a system call, run in blocking
+threads of the agent, so that their limit fires all the same.
+
+When a run stops (an abort, a failed host, Ctrl-C), an agent gives the operations under way, and what was set aside,
+10 s to end, then cuts off the rest and takes the next job. Work in a blocking thread cannot be cut off: the agent gives
+it up and says so in its log, as it may still reach the storage. The controller fails an agent whose storage operations
+are under way and none has ended for longer than `op_timeout_secs` plus 10 s, also while its heartbeats still come. Only
+storage operations count: an agent with none under way (a gap in an engine replay's trace, a host waiting for the
+others) is never stuck.
+
+Known limits:
+- Blocking threads inside the storage library (some of its object store clients) are not under the agent's watch: a
+  call that is cut off at its limit may go on there.
+- The streaming writers of the storage library (`get_writer`, `create_writer`), which no workload of this tool uses,
+  have a limit on their creation only, not on each write.
 
 ### Stage Time Limits
 

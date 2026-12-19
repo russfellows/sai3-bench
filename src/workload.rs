@@ -209,17 +209,19 @@ pub fn create_store_for_uri_with_config(
     range_config: Option<&crate::config::RangeEngineConfig>,
     page_cache_mode: Option<crate::config::PageCacheMode>,
 ) -> anyhow::Result<Box<dyn ObjectStore>> {
-    Ok(crate::job_gate::gated(with_op_logger(
-        build_configured_store(uri, range_config, page_cache_mode)?,
-    )))
+    Ok(crate::job_gate::gated(
+        with_op_logger(build_configured_store(uri, range_config, page_cache_mode)?),
+        uri,
+    ))
 }
 
 /// Create the configured ObjectStore for `uri` WITHOUT op-log wrapping (replay helpers,
 /// which must not record their own operations in an active op-log).
 pub fn create_store_for_uri_unlogged(uri: &str) -> anyhow::Result<Box<dyn ObjectStore>> {
-    Ok(crate::job_gate::gated(build_configured_store(
-        uri, None, None,
-    )?))
+    Ok(crate::job_gate::gated(
+        build_configured_store(uri, None, None)?,
+        uri,
+    ))
 }
 
 /// Build the configured (never op-log-wrapped) ObjectStore for `uri`.
@@ -378,9 +380,9 @@ pub fn create_store_from_config(
                 config.page_cache_mode,
             )?;
             // Coerce Arc<MultiEndpointStore> to Box<dyn ObjectStore>
-            return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
-                multi_store,
-            ))));
+            return Ok(crate::job_gate::gated_remote(Box::new(
+                ArcMultiEndpointWrapper(multi_store),
+            )));
         }
     }
 
@@ -396,9 +398,9 @@ pub fn create_store_from_config(
             config.range_engine.as_ref(),
             config.page_cache_mode,
         )?;
-        return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
-            multi_store,
-        ))));
+        return Ok(crate::job_gate::gated_remote(Box::new(
+            ArcMultiEndpointWrapper(multi_store),
+        )));
     }
 
     // Priority 2.5: S3_ENDPOINT_URIS environment variable fallback
@@ -415,9 +417,9 @@ pub fn create_store_from_config(
                 "Using S3_ENDPOINT_URIS env var fallback: {} endpoint(s)",
                 store.endpoint_count()
             );
-            return Ok(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
-                Arc::new(store),
-            ))));
+            return Ok(crate::job_gate::gated_remote(Box::new(
+                ArcMultiEndpointWrapper(Arc::new(store)),
+            )));
         }
     }
 
@@ -984,6 +986,20 @@ fn get_cached_store(
 // Internal config-aware variants (used by workload::run with YAML configs)
 // -----------------------------------------------------------------------------
 
+/// A storage call within the job's time limit where the gate does not apply it (outside an agent). In an agent the job
+/// gate applies the limit to every storage operation, so the call goes as it is (B-005).
+async fn limited<T>(op: &str, uri: &str, call: impl std::future::Future<Output = T>) -> Result<T> {
+    match crate::job_gate::limit_outside_gate() {
+        Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| {
+            anyhow!(
+                "storage operation {op} on {uri} took longer than its time limit of {} s (op_timeout_secs)",
+                limit.as_secs_f64()
+            )
+        }),
+        None => Ok(call.await),
+    }
+}
+
 /// Internal GET operation with cached store (for performance-critical workloads)
 ///
 /// # Arguments
@@ -1006,12 +1022,8 @@ async fn get_object_cached(
         use_multi_endpoint,
     )?;
 
-    // v0.8.71: per-op timeout — prevents workers from hanging indefinitely when
-    // a gRPC channel stalls (e.g. GCS load-balancer reset, RAPID transport issue).
-    let timeout_secs = crate::job_gate::op_limit().as_secs_f64();
-    let bytes = tokio::time::timeout(Duration::from_secs_f64(timeout_secs), store.get(uri))
-        .await
-        .map_err(|_| anyhow!("storage operation get on {} took longer than its time limit of {} s (op_timeout_secs)", uri, timeout_secs))?
+    let bytes = limited("get", uri, store.get(uri))
+        .await?
         .with_context(|| format!("Failed to get object from URI: {}", uri))?;
 
     // v0.8.71: Detect zero-byte returns from stalled/reset gRPC subchannels.
@@ -1059,14 +1071,10 @@ async fn put_object_cached(
         use_multi_endpoint,
     )?;
 
-    // v0.8.71: per-op timeout
-    let timeout_secs = crate::job_gate::op_limit().as_secs_f64();
-
     // Measure only the I/O wait time (external latency): from handoff to store until response.
     let t_io = Instant::now();
-    tokio::time::timeout(Duration::from_secs_f64(timeout_secs), store.put(uri, data))
-        .await
-        .map_err(|_| anyhow!("storage operation put on {} took longer than its time limit of {} s (op_timeout_secs)", uri, timeout_secs))?
+    limited("put", uri, store.put(uri, data))
+        .await?
         .with_context(|| format!("Failed to put object to URI: {}", uri))?;
     let io_duration = t_io.elapsed();
 
@@ -1096,11 +1104,8 @@ async fn delete_object_cached(
         use_multi_endpoint,
     )?;
 
-    // v0.8.71: per-op timeout
-    let timeout_secs = crate::job_gate::op_limit().as_secs_f64();
-    tokio::time::timeout(Duration::from_secs_f64(timeout_secs), store.delete(uri))
-        .await
-        .map_err(|_| anyhow!("storage operation delete on {} took longer than its time limit of {} s (op_timeout_secs)", uri, timeout_secs))?
+    limited("delete", uri, store.delete(uri))
+        .await?
         .with_context(|| format!("Failed to delete object from URI: {}", uri))?;
 
     trace!("DELETE operation completed successfully for URI: {}", uri);
@@ -1129,11 +1134,8 @@ async fn list_objects_cached(
         use_multi_endpoint,
     )?;
 
-    // v0.8.71: per-op timeout (same as GET/PUT/STAT/DELETE)
-    let timeout_secs = crate::job_gate::op_limit().as_secs_f64();
-    let keys = tokio::time::timeout(Duration::from_secs_f64(timeout_secs), store.list(uri, true))
-        .await
-        .map_err(|_| anyhow!("storage operation list on {} took longer than its time limit of {} s (op_timeout_secs)", uri, timeout_secs))?
+    let keys = limited("list", uri, store.list(uri, true))
+        .await?
         .with_context(|| format!("Failed to list objects from URI: {}", uri))?;
 
     trace!(
@@ -1166,11 +1168,8 @@ async fn stat_object_cached(
         use_multi_endpoint,
     )?;
 
-    // v0.8.71: per-op timeout
-    let timeout_secs = crate::job_gate::op_limit().as_secs_f64();
-    let metadata = tokio::time::timeout(Duration::from_secs_f64(timeout_secs), store.stat(uri))
-        .await
-        .map_err(|_| anyhow!("storage operation stat on {} took longer than its time limit of {} s (op_timeout_secs)", uri, timeout_secs))?
+    let metadata = limited("stat", uri, store.stat(uri))
+        .await?
         .with_context(|| format!("Failed to stat object from URI: {}", uri))?;
 
     let size = metadata.size;
@@ -1910,7 +1909,7 @@ pub fn collect_endpoint_stats(
 
 /// Public entry: run a config and print a summary-like struct back.
 pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Summary> {
-    crate::job_gate::set_op_limit_for_job(cfg.op_timeout_secs);
+    crate::job_gate::set_op_limit_for_job(cfg.op_limit_secs());
     info!(
         "Starting workload execution: duration={:?}, concurrency={}",
         cfg.duration, cfg.concurrency
@@ -1985,9 +1984,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         "Created MultiEndpointStore for pattern resolution ({} endpoints)",
                         me_cfg.endpoints.len()
                     );
-                    Some(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
-                        Arc::new(store),
-                    ))))
+                    Some(crate::job_gate::gated_remote(Box::new(
+                        ArcMultiEndpointWrapper(Arc::new(store)),
+                    )))
                 }
                 Err(e) => {
                     warn!("Failed to create MultiEndpointStore for pattern resolution: {}. Falling back to single-endpoint.", e);
@@ -2417,9 +2416,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
         let multi_store_for_stats = multi_store.clone();
         store_map.insert(
             MULTI_EP_STORE_KEY.to_string(),
-            Arc::new(crate::job_gate::gated(Box::new(ArcMultiEndpointWrapper(
-                multi_store,
-            )))),
+            Arc::new(crate::job_gate::gated_remote(Box::new(
+                ArcMultiEndpointWrapper(multi_store),
+            ))),
         );
         multi_ep_put_store = Some(multi_store_for_stats);
     }

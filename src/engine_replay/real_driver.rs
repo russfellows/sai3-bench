@@ -940,6 +940,26 @@ async fn engine_task(
     Ok(run)
 }
 
+/// A storage call within the job's time limit (B-005). In an agent the job gate applies it to every storage operation;
+/// elsewhere (a run of its own, a test store) it is applied here. Past it, the call fails, naming itself.
+async fn limited(
+    shared: &Shared,
+    name: &'static str,
+    uri: &str,
+    call: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    if crate::job_gate::limit_outside_gate().is_none() {
+        return call.await;
+    }
+    let limit = shared.op_limit;
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(anyhow!(
+            "storage operation {name} on {uri} took longer than its time limit of {} s (op_timeout_secs)",
+            limit.as_secs_f64()
+        ))
+    })
+}
+
 /// Do one operation; the start is taken just before the I/O call, the end just after it.
 async fn run_one(
     shared: &Shared,
@@ -950,25 +970,37 @@ async fn run_one(
     prep: Option<Prepared>,
 ) -> OpRecord {
     let mut data_wait_ns = 0;
-    // Every operation has the time limit of the job (B-005); past it, it fails, naming itself.
-    let limit = shared.op_limit;
-    let limited = |name: &'static str,
-                   uri: &str,
-                   r: Result<Result<()>, tokio::time::error::Elapsed>| {
-        r.unwrap_or_else(|_| {
-            Err(anyhow!(
-                "storage operation {name} on {uri} took longer than its time limit of {} s (op_timeout_secs)",
-                limit.as_secs_f64()
-            ))
-        })
-    };
     let (start_ns, end_ns, result) = match row.kind {
+        OpKind::Read if shared.store.blocks_its_thread(&uri) => {
+            // A local read may block its thread in a system call: it runs in a blocking thread of the job, which owns
+            // the buffer; past the time limit the thread is a leftover, and the buffer stays with it (B-005).
+            let buf = shared.read_pool.acquire(row.bytes as usize);
+            let store = Arc::clone(&shared.store);
+            let handle = tokio::runtime::Handle::current();
+            let u = uri.clone();
+            let start = shared.now_ns();
+            let r = crate::job_gate::blocking_op(
+                "read",
+                || uri.clone(),
+                move || {
+                    let mut buf = buf;
+                    handle.block_on(store.read_into(&u, buf.as_mut_slice()))
+                },
+            )
+            .await;
+            (start, shared.now_ns(), r.and_then(|r| r))
+        }
         OpKind::Read => {
             let mut buf = shared.read_pool.acquire(row.bytes as usize);
             let start = shared.now_ns();
-            let r =
-                tokio::time::timeout(limit, shared.store.read_into(&uri, buf.as_mut_slice())).await;
-            (start, shared.now_ns(), limited("read", &uri, r))
+            let r = limited(
+                shared,
+                "read",
+                &uri,
+                shared.store.read_into(&uri, buf.as_mut_slice()),
+            )
+            .await;
+            (start, shared.now_ns(), r)
         }
         OpKind::Write => {
             let asked = shared.now_ns();
@@ -980,8 +1012,8 @@ async fn run_one(
                 Ok(data) => {
                     let start = shared.now_ns();
                     data_wait_ns = start - asked;
-                    let r = tokio::time::timeout(limit, shared.store.write(&uri, data)).await;
-                    (start, shared.now_ns(), limited("write", &uri, r))
+                    let r = limited(shared, "write", &uri, shared.store.write(&uri, data)).await;
+                    (start, shared.now_ns(), r)
                 }
                 Err(e) => {
                     let t = shared.now_ns();
@@ -991,8 +1023,8 @@ async fn run_one(
         }
         OpKind::Delete => {
             let start = shared.now_ns();
-            let r = tokio::time::timeout(limit, shared.store.delete(&uri)).await;
-            (start, shared.now_ns(), limited("delete", &uri, r))
+            let r = limited(shared, "delete", &uri, shared.store.delete(&uri)).await;
+            (start, shared.now_ns(), r)
         }
     };
     OpRecord {

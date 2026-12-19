@@ -788,6 +788,34 @@ mod fake_agent {
         PingOtherBuild,
         /// `Ping` answers without a build: an agent built before builds were reported
         PingNoBuild,
+        /// READY, then heartbeats every second: one storage operation under way, and none ever ends
+        NoProgress,
+        /// READY, then heartbeats every second for 20 s with no storage operation under way (a job between its
+        /// operations, or waiting at a barrier), then the stream is closed without the agent having finished
+        IdleThenClose,
+    }
+
+    /// A heartbeat: `in_flight` storage operations under way, 5 ended so far
+    fn beat(in_flight: u64) -> LiveStats {
+        LiveStats {
+            agent_id: "agent-1".into(),
+            status: 2,
+            ops_in_flight: in_flight,
+            ops_completed: 5,
+            ..Default::default()
+        }
+    }
+
+    /// READY, then `n` heartbeats a second apart
+    fn beats(in_flight: u64, n: u32) -> Out {
+        Box::pin(
+            tokio_stream::iter(vec![Ok(ready())]).chain(tokio_stream::iter(0..n).then(
+                move |_| async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    Ok(beat(in_flight))
+                },
+            )),
+        )
     }
 
     type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
@@ -846,6 +874,8 @@ mod fake_agent {
             _: Request<tonic::Streaming<ControlMessage>>,
         ) -> Result<Response<Out>, Status> {
             let out: Out = match self.0 {
+                Behaviour::NoProgress => beats(1, 600),
+                Behaviour::IdleThenClose => beats(0, 20),
                 Behaviour::ReadyThenClose => Box::pin(
                     tokio_stream::iter(vec![Ok(ready())]).chain(
                         tokio_stream::once(())
@@ -982,6 +1012,16 @@ fn run_against_fake(
     extra: &str,
     limit: Duration,
 ) -> (Output, Duration) {
+    run_against_fake_with(behaviour, "", extra, limit)
+}
+
+/// [`run_against_fake`] with `top` settings at the top of the job file
+fn run_against_fake_with(
+    behaviour: fake_agent::Behaviour,
+    top: &str,
+    extra: &str,
+    limit: Duration,
+) -> (Output, Duration) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path();
     let data = work.join("data");
@@ -997,6 +1037,8 @@ fn run_against_fake(
         &exec(1, 1),
         extra,
     );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{top}{text}")).unwrap();
     let t0 = Instant::now();
     let out = run_ctl(
         &[
@@ -1073,6 +1115,41 @@ fn agent_that_never_sends_ready_is_reported() {
         "the reason is known, it is not 'no response':\n{text}"
     );
     assert!(took < Duration::from_secs(30), "took {took:?}:\n{text}");
+}
+
+/// Review of B-005, point 8: the controller's progress watch fails an agent whose storage operation under way never
+/// ends, naming the agent, after the operation time limit and its margin.
+#[test]
+fn an_agent_whose_operation_never_ends_is_failed_by_the_progress_watch() {
+    let (out, took) = run_against_fake_with(
+        fake_agent::Behaviour::NoProgress,
+        "op_timeout_secs: 2\n",
+        "",
+        B005_LIMIT,
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(
+        text.contains("agent agent-1 has 1 storage operation(s) under way and none has ended"),
+        "{text}"
+    );
+    assert!(took < Duration::from_secs(60), "took {took:?}:\n{text}");
+}
+
+/// Review of B-005, points 1 and 8: an agent with no storage operation under way is never stuck, however long nothing
+/// ends (a gap of the trace, a wait at a barrier): it fails here only because its stream closes.
+#[test]
+fn an_agent_with_no_operation_under_way_is_not_failed_by_the_progress_watch() {
+    let (out, took) = run_against_fake_with(
+        fake_agent::Behaviour::IdleThenClose,
+        "op_timeout_secs: 2\n",
+        "",
+        B005_LIMIT,
+    );
+    let text = all_text(&out);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(!text.contains("none has ended"), "{text}");
+    assert!(took >= Duration::from_secs(18), "took {took:?}:\n{text}");
 }
 
 #[test]
@@ -3093,9 +3170,139 @@ mod hosts {
         assert!(why.contains("parts") && why.contains("agent-1"), "{why}");
     }
 
+    /// A trace of few reads with long gaps: the chunks are written first; each engine's 40 s from minute 1 and minute 2
+    /// read at 1 s, 2 s and 32 s (nothing in between for 30 s); the recording ends at minute 3.
+    fn gappy_trace(extra: u32) -> String {
+        let at = |ns: i64| {
+            let base = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap();
+            (base + chrono::Duration::nanoseconds(ns))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        let mut text = String::from(
+            "idx\tthread\top\tclient_id\tn_objects\tbytes\tendpoint\tfile\terror\tstart\tfirst_byte\tend\tduration_ns\n",
+        );
+        let mut n = 0;
+        let mut row = |op: &str, thread: u32, object: String, start: i64| {
+            let bytes = CHUNK;
+            text.push_str(&format!(
+                "{n}\t{thread}\t{op}\tc\t1\t{bytes}\tfile://\t{object}\t\t{}\t\t{}\t1000000\n",
+                at(start),
+                at(start + 1_000_000)
+            ));
+            n += 1;
+        };
+        for c in 0..CHUNKS {
+            row("PUT", 0, format!("chunk-{c:04}"), i64::from(c) * 1_000_000);
+        }
+        for minute in [1i64, 2] {
+            for (k, offset) in [1i64, 2, 32].into_iter().enumerate() {
+                let c = (k as u32 + 1) % CHUNKS;
+                row(
+                    "GET",
+                    1 + k as u32,
+                    format!("chunk-{c:04}"),
+                    (minute * 60 + offset) * SECOND,
+                );
+            }
+        }
+        // Objects written between the two minutes, present at minute 2
+        for e in 0..extra {
+            row(
+                "PUT",
+                5,
+                format!("extra-{e:04}"),
+                105 * SECOND + i64::from(e) * 1_000_000,
+            );
+        }
+        // The recording goes on past the end of the second engine's 40 s
+        row("GET", 4, "chunk-0000".to_string(), 180 * SECOND);
+        text
+    }
+
+    /// What is present at minutes 1 and 2: the chunks, and at minute 2 also the `extra` objects written before it
+    fn gappy_present(extra: u32) -> String {
+        let mut text = String::from("minute\tfile\tbytes\n");
+        for minute in 1..3u32 {
+            for c in 0..CHUNKS {
+                text.push_str(&format!("{minute}\tchunk-{c:04}\t{CHUNK}\n"));
+            }
+        }
+        for e in 0..extra {
+            text.push_str(&format!("2\textra-{e:04}\t{CHUNK}\n"));
+        }
+        text
+    }
+
+    /// Two hosts of one engine each (minute 1 and minute 2) replaying [`gappy_trace`] with an operation time limit of
+    /// 2 s; the second host has `env`, and minute 2 has `extra` objects more.
+    fn gappy_run(
+        work: &Path,
+        tag: &str,
+        extra: u32,
+        env: &[(&str, &str)],
+    ) -> (Output, PathBuf, Vec<Agent>) {
+        let a: Vec<Agent> = (1..=2)
+            .map(|i| {
+                let dir = work.join(format!("a{i}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("trace.tsv"), gappy_trace(extra)).unwrap();
+                std::fs::write(dir.join("present.tsv"), gappy_present(extra)).unwrap();
+                let env: Vec<(&str, &str)> = if i == 2 { env.to_vec() } else { Vec::new() };
+                Agent::start_env(&dir, &format!("agent-{i}"), &env)
+            })
+            .collect();
+        let refs: Vec<&Agent> = a.iter().collect();
+        let target = work.join("target");
+        let options = format!(
+            "      target: \"file://{}\"\n      prefill: per_host\n      present: present.tsv\n      recorded_duration: 40s\n      op_timeout_secs: 2\n",
+            target.display()
+        );
+        let cfg = job(&work.join("job.yaml"), &refs, &options);
+        let text = std::fs::read_to_string(&cfg)
+            .unwrap()
+            .replace("engines: 4", "engines: 2")
+            .replace("start_to: 4m", "start_to: 2m");
+        std::fs::write(&cfg, text).unwrap();
+        let cwd = ctl_cwd(refs[0], tag);
+        let ctl = Ctl::spawn(&["run", "--config", cfg.to_str().unwrap()], &cwd);
+        let out = ctl.finish(super::B005_LIMIT, || agent_logs(&refs));
+        (out, cwd, a)
+    }
+
+    /// Review of B-005, point 1: a replay whose trace has nothing to do for longer than the operation time limit and its
+    /// margin (30 s against 2 s and 10 s) is not stuck: a host's replay is no storage operation.
+    #[test]
+    fn a_gap_in_the_trace_longer_than_the_limit_passes() {
+        let tmp = TempDir::new().unwrap();
+        let (out, _, a) = gappy_run(tmp.path(), "gap", 0, &[]);
+        let refs: Vec<&Agent> = a.iter().collect();
+        assert_job_ok(&out, &refs);
+        assert!(!text_of(&out, &refs).contains("none has ended"));
+    }
+
+    /// Review of B-005, point 1: the first host waits at the barrier after its prefill while the second host's writes go
+    /// on (each 1.5 s late, under the 2 s limit, eight at a time: about 24 s): the waiting host is not stuck.
+    #[test]
+    // Needs the test hooks of the agent
+    #[cfg_attr(not(feature = "test-hooks"), ignore)]
+    fn a_host_waiting_at_a_barrier_past_the_limit_passes() {
+        let tmp = TempDir::new().unwrap();
+        let (out, _, a) = gappy_run(
+            tmp.path(),
+            "barrier",
+            128,
+            &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "put:extra-@1.5")],
+        );
+        let refs: Vec<&Agent> = a.iter().collect();
+        assert_job_ok(&out, &refs);
+        assert!(!text_of(&out, &refs).contains("none has ended"));
+    }
+
     /// B-005: on two hosts, the second host's reads never answer. They fail after the time limit, naming the object;
     /// the run ends with that error and a report, and both hosts stop and take the next job.
     #[test]
+    // Needs the test hooks of the agent
+    #[cfg_attr(not(feature = "test-hooks"), ignore)]
     fn reads_that_never_answer_end_the_replay_on_every_host() {
         let tmp = TempDir::new().unwrap();
         let work = tmp.path();
@@ -3103,7 +3310,8 @@ mod hosts {
             work,
             2,
             &trace_text(0),
-            &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "get_into:chunk-")],
+            // A read of a local file runs in a blocking thread of the job, as the operation "read" (review of B-005, 3)
+            &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "read:chunk-")],
         );
         let refs: Vec<&Agent> = a.iter().collect();
         let target = work.join("target");
@@ -3121,6 +3329,14 @@ mod hosts {
         assert!(
             why.contains("took longer than its time limit of 2 s") && why.contains("chunk-"),
             "{r}"
+        );
+        // The job gate's limit ended it (no other limit applies in an agent): review of B-005, point 8
+        assert!(
+            refs[1]
+                .agent_log()
+                .contains("is set aside until it returns"),
+            "{}",
+            refs[1].agent_log()
         );
         for agent in &refs {
             super::wait_until_free(agent, super::B005_LIMIT);
@@ -3393,6 +3609,8 @@ fn strict_job(path: &Path, agent: &Agent, data: &Path, stages: &str) -> PathBuf 
 /// B-005: in a plain workload, GETs that never answer fail after the job's time limit with an error that names them;
 /// the run ends with that error and a STATUS, and the agent cuts off what is left and takes the next job.
 #[test]
+// Needs the test hooks of the agent
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
 fn a_get_that_never_answers_fails_the_run_and_frees_the_agent() {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path();
@@ -3425,6 +3643,12 @@ fn a_get_that_never_answers_fails_the_run_and_frees_the_agent() {
     assert!(
         text.contains("took longer than its time limit of 2 s") && text.contains("prepared-"),
         "{text}"
+    );
+    // The job gate's limit ended it (no other limit applies in an agent): review of B-005, point 8
+    assert!(
+        agent.agent_log().contains("is set aside until it returns"),
+        "{}",
+        agent.agent_log()
     );
     // The results folder holds a STATUS (where it is said is a matter of B-006, the report of every ending)
     assert!(

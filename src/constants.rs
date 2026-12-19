@@ -288,8 +288,9 @@ pub const LIVENESS_MARGIN_SECS: u64 = 10;
 /// cut off (a blocking thread) is given up: the agent says so and takes the next job (B-005).
 pub const JOB_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// For tests of the whole program only: `OP:TEXT,...` makes every storage operation OP (get, put, stat, delete, list,
-/// get_into, ...) on an object whose name contains TEXT never answer, so that it meets its time limit.
+/// For tests of the whole program only (feature `test-hooks`): `OP:TEXT,...` makes every storage operation OP (get, put,
+/// stat, delete, list, get_into, read, ...) on an object whose name contains TEXT never answer, so that it meets its time
+/// limit; `OP:TEXT@SECS` makes it answer SECS seconds late instead.
 pub const NEVER_ANSWERS_ENV: &str = "SAI3_TEST_ONLY_NEVER_ANSWERS";
 
 /// The result of a finished job is reported without waiting longer than this for operations it has given up (timeouts)

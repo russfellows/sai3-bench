@@ -2160,7 +2160,7 @@ impl Agent for AgentSvc {
                                                 barrier_sequence: 0,
                                                 stage_summary: None,
                                                 engine_replay: Vec::new(),
-                                                ops_completed: 0, ops_in_flight: 0,
+                                                ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                             };
 
                                             if tx_stats.send(running_msg).await.is_err() {
@@ -2233,7 +2233,7 @@ impl Agent for AgentSvc {
                                         barrier_sequence: 0,
                                         stage_summary: None,
                                         engine_replay: Vec::new(),
-                                        ops_completed: 0, ops_in_flight: 0,
+                                        ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                     };
 
                                     if tx_stats.send(completed_msg).await.is_err() {
@@ -2293,7 +2293,7 @@ impl Agent for AgentSvc {
                                         barrier_sequence: 0,
                                         stage_summary: None,
                                         engine_replay: Vec::new(),
-                                        ops_completed: 0, ops_in_flight: 0,
+                                        ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                     };
 
                                     if tx_stats.send(error_msg).await.is_err() {
@@ -2471,6 +2471,7 @@ impl Agent for AgentSvc {
                                 // B-005: what a controller needs to see progress
                                 ops_in_flight: sai3_bench::job_gate::gate().operations() as u64,
                                 ops_completed: sai3_bench::job_gate::gate().completed(),
+                                ops_left_over: sai3_bench::job_gate::gate().left_over_in_job(),
                             };
                             sequence += 1;
 
@@ -2579,7 +2580,7 @@ impl Agent for AgentSvc {
                                                     barrier_sequence: 0,
                                                     stage_summary: None,
                                                     engine_replay: Vec::new(),
-                                                    ops_completed: 0, ops_in_flight: 0,
+                                                    ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                                 };
 
                                                 if let Err(e) = tx_stats_for_control.send(ack_msg).await {
@@ -2796,7 +2797,7 @@ impl Agent for AgentSvc {
                                                 info!("Starting YAML-driven stage execution ({} stages)", stages.len());
 
                                                 // Every storage operation of this job has the job's time limit (B-005).
-                                                sai3_bench::job_gate::set_op_limit_for_job(config.op_timeout_secs);
+                                                sai3_bench::job_gate::set_op_limit_for_job(config.op_limit_secs());
                                                 // Execute stage-driven workflow
                                                 let work = execute_stages_workflow(
                                                     stages,
@@ -2897,7 +2898,7 @@ impl Agent for AgentSvc {
                                             barrier_sequence: 0,
                                             stage_summary: None,
                                             engine_replay: Vec::new(),
-                                            ops_completed: 0, ops_in_flight: 0,
+                                            ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                         };
 
                                         if let Err(e) = tx_stats_for_control.send(aborted_msg).await {
@@ -3018,7 +3019,7 @@ impl Agent for AgentSvc {
                                             barrier_sequence: 0,
                                             stage_summary: None,
                                             engine_replay: Vec::new(),
-                                            ops_completed: 0, ops_in_flight: 0,
+                                            ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                         };
 
                                         if let Err(e) = tx_stats_for_control.send(preflight_msg).await {
@@ -3251,7 +3252,7 @@ impl Agent for AgentSvc {
                                         barrier_sequence: 0,
                                         stage_summary: None,
                                         engine_replay: Vec::new(),
-                                        ops_completed: 0, ops_in_flight: 0,
+                                        ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                                     };
 
                                     let _ = tx_stats_for_control.send(error_msg).await;
@@ -3327,7 +3328,7 @@ impl Agent for AgentSvc {
                                 barrier_sequence: 0,
                                 stage_summary: None,
                                 engine_replay: Vec::new(),
-                                ops_completed: 0, ops_in_flight: 0,
+                                ops_completed: 0, ops_in_flight: 0, ops_left_over: 0,
                             };
 
                             let _ = tx_stats_for_control.send(timeout_msg).await;
@@ -5291,7 +5292,7 @@ fn main() -> Result<()> {
 
 async fn async_main(args: Cli, worker_threads: usize) -> Result<()> {
     // Every store and every task of a job passes the gate, so that a job can be stopped (see `job_gate`).
-    sai3_bench::job_gate::enable();
+    sai3_bench::job_gate::enable()?;
 
     // Initialize logging based on verbosity level
     // Map verbosity to appropriate levels for both agent/sai3_bench and s3dlio:

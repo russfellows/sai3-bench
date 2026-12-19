@@ -308,6 +308,9 @@ message LiveStats {
   // A controller fails an agent with operations under way and none ended for longer than the operation time limit.
   uint64 ops_in_flight = 48;
   uint64 ops_completed = 49;
+  // Storage operations of the job so far that passed their time limit: each counts as ended (failed), and what is
+  // left of it is set aside, still tracked until it returns. A timed-out PUT may still land later.
+  uint64 ops_left_over = 50;
 }
 
 service Agent {
