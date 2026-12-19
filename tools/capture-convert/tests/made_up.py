@@ -102,7 +102,7 @@ class Run:
         lines = ["\t".join(COLUMNS)] + ["\t".join(r.get(c, "") for c in COLUMNS) for r in self.rows]
         oplog = root / "trace-77.tsv.zst"
         oplog.write_bytes(zstandard.ZstdCompressor().compress(("\n".join(lines) + "\n").encode()))
-        (root / "trace-77.tsv.zst.summary.json").write_text(json.dumps({"host": "secrethost", "output": "/home/secretuser/x"}))
+        (root / "trace-77.tsv.zst.summary.json").write_text(json.dumps({"host": "secrethost", "output": "/data/secretuser/x"}))
         text = "".join(f"[2031-01-01 00:00:{int(t // 1000):02d},{int(t % 1000):03d}] {line}\n" for t, line in sorted(self.log))
         server_log = root / "server.log"
         server_log.write_text(text)

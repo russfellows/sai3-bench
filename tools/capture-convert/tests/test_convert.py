@@ -104,7 +104,7 @@ def test_chunks_present_at_each_minute(tmp_path):
 def test_nothing_private_in_any_output(tmp_path):
     _, out = converted(two_workers(), tmp_path)
     text = "".join("\n".join("\t".join(r) for r in rows(p)) for p in out.glob("*.zst")) + (out / "t.summary.json").read_text()
-    for word in ("secret", "Secretmodel", "req-", "xx", "sys", "home", "models", "worker", "2031"):
+    for word in ("secret", "Secretmodel", "req-", "xx", "sys", "data", "models", "worker", "2031"):
         assert word not in text
     assert sorted(p.name for p in out.iterdir()) == ["t.present.tsv.zst", "t.requests.tsv", "t.summary.json", "t.tsv.zst"]
 
@@ -119,7 +119,7 @@ def test_the_private_words_come_from_every_private_input(tmp_path):
 GOOD_ROW = "0\t1\tGET\tclient-001\t1\t4096\tfile://\tchunk-0000001\t\t2000-01-01T00:00:00.000000000Z\t\t2000-01-01T00:00:00.000000001Z\t1"
 
 
-@pytest.mark.parametrize("old, new", [("client-001", "client-001x"), ("chunk-0000001", "/home/x/chunk-0000001"), ("\t\t2000", "\tsome text\t2000"),
+@pytest.mark.parametrize("old, new", [("client-001", "client-001x"), ("chunk-0000001", "/data/x/chunk-0000001"), ("\t\t2000", "\tsome text\t2000"),
                                       ("file://", "file://host"), ("GET", "LIST"), ("2000-01-01T00", "2000-01-01 00"), ("\t1\t4096", "\t2\t4096")])
 def test_the_scan_stops_any_other_form(old, new):
     convert.scan([GOOD_ROW], c.TRACE_ROW_FORM, set(), "trace")
@@ -364,16 +364,30 @@ GOOD = "0\t1\t1\t0\t9\t600\t9\t5\t3\tx.json:1"
     ("HEAD\n0\t1\t1\t9\t0\t600\t9\t5\t3\tx.json:1\n", "end_ns is before start_ns"),
     ("HEAD\n0\t1\t0\t0\t9\t600\t9\t5\t3\tx.json:1\n", "pass must be a whole number of at least 1"),
     ("HEAD\n0\t1\t1\t0\t9\t06\t9\t5\t3\tx.json:1\n", "prompt_tokens must be a whole number"),
-    ("HEAD\n0\t1\t1\t0\t9\t600\t9\t5\t3\t/home/x.json:1\n", "the source must be NAME:NUMBER"),
+    ("HEAD\n0\t1\t1\t0\t9\t600\t9\t5\t3\t/data/x.json:1\n", "the source must be NAME:NUMBER"),
     ("HEAD\n0\t1\t1\t0\t9\t600\t9\t5\t3\tx.json\n", "the source must be NAME:NUMBER"),
     ("HEAD\n0\t-\t-\t-\t-\t-\t-\t-\t-\tx.json:1\n", "a client without rounds has no values"),
     ("HEAD\n" + GOOD + "\n0\t-\t-\t-\t-\t-\t-\t-\t-\t-\n", "a client without rounds has no values and no other row"),
     ("HEAD\n0\t-\t-\t-\t-\t-\t-\t-\t-\t-\n" + GOOD + "\n", "has a row without rounds already"),
+    # A row with too many columns, a negative time, the same round twice, a blank line
+    ("HEAD\n" + GOOD + "\tmore\n", "11 columns, not 10"),
+    ("HEAD\n0\t1\t1\t-5\t9\t600\t9\t5\t3\tx.json:1\n", "start_ns must be a whole number"),
+    ("HEAD\n0\t1\t1\t0\t9\t600\t9\t-1\t3\tx.json:1\n", "ttft_ns must be a whole number"),
+    ("HEAD\n" + GOOD + "\n" + GOOD + "\n", "client 0's round 1 is not its round 2"),
+    ("HEAD\n" + GOOD + "\n\n0\t2\t-\t-\t-\t700\t8\t-\t-\tc.log:4\n", "line 3: 1 columns, not 10"),
 ])
 def test_a_client_rounds_file_out_of_form_stops_the_conversion(tmp_path, text, says):
     path = tmp_path / "rounds.tsv"
     path.write_text(text.replace("HEAD", "\t".join(c.CLIENT_ROUNDS_COLUMNS)))
     with pytest.raises(CaptureError, match=says):
+        read_client_rounds(path)
+
+
+def test_a_client_rounds_file_that_is_not_ascii_stops_the_conversion(tmp_path):
+    path = tmp_path / "rounds.tsv"
+    path.write_text("\t".join(c.CLIENT_ROUNDS_COLUMNS) + "\n" + GOOD.replace("x.json", "x\u00e9.json") + "\n",
+                    encoding="utf-8")
+    with pytest.raises(CaptureError, match="client rounds: cannot read rounds.tsv"):
         read_client_rounds(path)
 
 
