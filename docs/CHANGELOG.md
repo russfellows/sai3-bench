@@ -7,6 +7,68 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.12] - 2026-12-18
+
+### Behaviour changes: read these before upgrading
+
+- **Exit statuses of a distributed run** (`controller`). Changed rows are marked; the others are as before.
+
+  | Status | Ending | Before |
+  |---|---|---|
+  | 0 | complete and valid | 0 |
+  | 3 | an engine replay that could not keep up: complete, not valid | 3 |
+  | 4 | an engine replay limited by its client: complete, not valid | 4 |
+  | 1 | a failed run (an agent failed or stopped on its own, a host was lost, a refused build, a replay that failed, ...) | 1 (an agent that stopped on its own counted as completed, and the run could wait for ever) |
+  | **5** | the results are complete, but the post-processing after them failed | 1, or a crash |
+  | **130** | Ctrl-C (SIGINT), in every phase | 130 before startup and after the run, 1 during them |
+  | **143** | SIGTERM, in every phase | as SIGINT |
+  | **129** | SIGHUP, in every phase | the program was killed, with no report |
+  | **101** | the controller crashed (a panic before the results were written), with its report | killed, with no report |
+
+- **The first line of `STATUS.txt`** says `SUCCESS` only for a complete and valid run; an engine replay that could not keep
+  up (3) or was limited by its client (4) is `COMPLETE, NOT VALID`; any other ending is `FAILURE (KIND, results incomplete)`.
+- **A storage operation now has a time limit of `op_timeout_secs`, 300 s by default.** It replaces the fixed 120 s of the
+  workload, and a stage's `timeout_secs` is now enforced.
+
+### Fixed
+
+- **A report in every ending** (B-006): a refused build, an agent unreachable at the start, a failed pre-flight, a
+  startup failure or timeout, Ctrl-C at any point and a host lost in the middle of a run now finish the results folder
+  too: `run_ending.json` and a section of STATUS.txt say how, when and why the run ended, which agents were involved
+  and what results exist so far (the agents' files included), marked incomplete. The ending is decided once and
+  written once, and the exit status is the decided ending's: a run that has finished stays complete when Ctrl-C comes
+  while its results are written. A signal ends a run with 128 plus its number in every phase (130 Ctrl-C, 143 SIGTERM,
+  129 SIGHUP; Ctrl-C was 1 during the startup and the run), and stops the agents first from the moment their streams
+  open; once the results are written a signal skips the rest of the post-processing and the run stays complete, and a
+  failure there keeps it complete with exit status 5. A second signal during the cleanup of deployed agents skips the
+  rest of it, that cleanup has a time limit, and every container is recorded as it starts so that a signal during the
+  deploy cleans it up too. A panic before the results are written ends a run as `crashed` (101), with its report. The
+  program ends with the ending's status even when a cleanup thread is still left. STATUS.txt's first line says SUCCESS
+  only for a complete and valid run; an engine replay that could not keep up (3) or was limited by its client (4) is
+  `COMPLETE, NOT VALID`. An agent that stops on its own fails the run at once (it counted as completed, and the run
+  could wait for ever). When a run does not complete, `metadata.json` (`complete`, `ending`, the end time) and a last
+  `# INCOMPLETE` line of every results TSV mark its results. See "How a distributed run ends" in docs/USAGE.md.
+- **No run hangs on an operation that never returns** (B-005): every storage operation has a time limit
+  (`op_timeout_secs`, 300 s by default, replacing the fixed 120 s of the workload) and fails past it, naming itself and
+  its object; a stage's `timeout_secs` is enforced; a stopped job cuts off what does not end within 10 s and the agent
+  takes the next job (saying so when an operation runs on in a blocking thread); and the controller fails an agent
+  whose storage operations make no progress for longer than the limit, not only one that falls silent (an agent with
+  no storage operation under way, such as one waiting for other hosts or in a gap of a trace, is never stuck). An
+  operation past its limit counts as ended at once; what is left of it is set aside and tracked until it returns (a
+  timed-out PUT may still land later), and the run's report gives how many were (the job's total, over all its
+  stages). Local file reads, writes, listings and folder scans run in blocking threads so that their limit fires; the
+  limit starts when such work runs, not while it waits for a thread. Making a prefill's data is no storage operation:
+  it has a generous limit of its own (1 h). The progress watch times an operation from when it is first seen under way. One limit per job, the same for agents and controller (an engine replay
+  stage's `op_timeout_secs` is the job's). A converted config's validation stage no longer has a 300 s limit of its
+  own. A listing ends at its first error. A job's error threshold now names the error that tipped it over.
+
+### Changed
+
+- **The full test suite needs the `test-hooks` feature**: `cargo test --features test-hooks`. The feature lets the tests make
+  chosen storage operations never answer (or answer late) and make the controller pause, clean up slowly or panic at chosen
+  points. Without it those tests are skipped (shown as ignored). A release build never has it; there the hooks' variables
+  are ignored with a warning.
+
 ## [0.9.10] - 2026-12-18
 
 ### Added
