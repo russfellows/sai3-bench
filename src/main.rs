@@ -287,7 +287,17 @@ enum Commands {
         /// recorded time, whatever else is running on the same object
         #[arg(long, overrides_with = "object_order")]
         no_object_order: bool,
+
+        /// Engine replay (--engines N or --simulate MODE): see "Engine replay" in docs/USAGE.md
+        #[command(flatten)]
+        engine: Box<sai3_bench::engine_replay::cli::EngineReplayArgs>,
     },
+    /// Create the objects that exist when each engine of an engine replay starts
+    ///
+    /// Reads a present list (columns minute, file, bytes) and writes, for each engine, the objects
+    /// present at its starting minute into <target>/engine-NNNN/. See "Engine replay" in
+    /// docs/USAGE.md.
+    ReplayPrefill(sai3_bench::engine_replay::prefill::PrefillArgs),
     /// Internal: Child worker process (multi-process mode)
     ///
     /// This command is used internally by multi-process mode to spawn child worker processes.
@@ -718,16 +728,21 @@ fn main() -> Result<()> {
             dry_run,
             object_order,
             no_object_order,
-        } => replay_cmd(
+            engine,
+        } => replay_cmd(ReplayCmdArgs {
             op_log,
             target,
             remap,
-            config,
+            config_path: config,
             speed,
             continue_on_error,
             dry_run,
-            resolve_object_order(object_order, no_object_order),
-        )?,
+            object_order: resolve_object_order(object_order, no_object_order),
+            object_order_given: object_order || no_object_order,
+            engine,
+            writes_op_log: cli.op_log.is_some(),
+        })?,
+        Commands::ReplayPrefill(args) => sai3_bench::engine_replay::prefill::run_cli(args)?,
         Commands::InternalWorker { worker_id, op_log } => {
             // This is a child worker process - read config from stdin, run workload, output to stdout
             use std::io::{self, Read, Write};
@@ -3497,7 +3512,8 @@ fn resolve_object_order(object_order: bool, no_object_order: bool) -> bool {
 // -----------------------------------------------------------------------------
 // replay_cmd: Replay workload from op-log file (STREAMING v0.5.0+)
 // -----------------------------------------------------------------------------
-fn replay_cmd(
+/// The options of the `replay` command.
+struct ReplayCmdArgs {
     op_log: std::path::PathBuf,
     target: Option<String>,
     remap: Option<std::path::PathBuf>,
@@ -3506,13 +3522,68 @@ fn replay_cmd(
     continue_on_error: bool,
     dry_run: bool,
     object_order: bool,
-) -> Result<()> {
+    /// --object-order or --no-object-order was given
+    object_order_given: bool,
+    engine: Box<sai3_bench::engine_replay::cli::EngineReplayArgs>,
+    /// The global --op-log (an op-log to write) was given
+    writes_op_log: bool,
+}
+
+fn replay_cmd(args: ReplayCmdArgs) -> Result<()> {
+    let ReplayCmdArgs {
+        op_log,
+        target,
+        remap,
+        config_path,
+        speed,
+        continue_on_error,
+        dry_run,
+        object_order,
+        object_order_given,
+        engine,
+        writes_op_log,
+    } = args;
     use sai3_bench::config::ReplayConfig;
     use sai3_bench::oplog_merge;
     use sai3_bench::remap::RemapConfig;
     use sai3_bench::replay_streaming::{
         replay_workload_streaming_with, ReplayOptions, ReplayRunConfig, ReplayStopped,
     };
+
+    // Engine replay (--engines, --simulate) is a separate mode with its own options.
+    if engine.is_engine_replay() {
+        if remap.is_some() || config_path.is_some() || object_order_given || speed != 1.0 {
+            bail!("engine replay does not use --remap, --config, --speed, --object-order or --no-object-order (it keeps the object order itself)");
+        }
+        if writes_op_log {
+            bail!("engine replay does not write the op-log of the global --op-log option: use --replay-log, which has more");
+        }
+        if let Some(ref uri) = target {
+            validate_uri(uri)?;
+        }
+        let done = sai3_bench::engine_replay::cli::run(
+            op_log,
+            target,
+            continue_on_error,
+            dry_run,
+            &engine,
+        );
+        // Storage that is too slow is an answer, so a script can tell it from a failure.
+        if let Err(e) = &done {
+            if e.is::<sai3_bench::engine_replay::CannotKeepUp>() {
+                eprintln!("Error: {e}");
+                std::process::exit(sai3_bench::constants::EXIT_CANNOT_KEEP_UP);
+            }
+            if e.is::<sai3_bench::engine_replay::ClientLimited>() {
+                eprintln!("Error: {e}");
+                std::process::exit(sai3_bench::constants::EXIT_CLIENT_LIMITED);
+            }
+        }
+        return done;
+    }
+    if let Some(option) = engine.stray_option() {
+        bail!("{option} is an option of engine replay: add --engines N (or --simulate MODE)");
+    }
 
     // Dry-run mode: validate op-log file and check sort order
     if dry_run {

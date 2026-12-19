@@ -8,6 +8,8 @@
 
 **Latest: v0.9.2** — Replay fixes: s3dlio 0.10.2, one shared replay timer, dependent operations kept in order (--object-order), and fixes for replay and distributed runs (#91 #97 #100 #102 #106 #107 #108 #109 #110). See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
+**Next release (unreleased)** — `replay` keeps dependent operations in order, starts them on time, reports lag and its total time, and never ends early without an error; `--remap` with `round_robin` uses every target; distributed runs no longer hang. Some exit codes and settings change: see "Behaviour changes" at the top of [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 
 ## 🚀 What Makes sai3-bench Unique?
@@ -208,6 +210,8 @@ See [tests/configs/directory-tree/README.md](tests/configs/directory-tree/README
 Capture I/O traces from production applications via s3dlio op-logs, then replay them against any target with original timing, accelerated speed, or remapped URIs. Supports backpressure handling and 1→1, 1→N, N→1, and N→M URI remapping strategies.
 
 See [docs/USAGE.md](docs/USAGE.md) for capture and replay examples including Python/Rust instrumentation, backpressure configuration, and URI remapping patterns.
+
+**Engine replay** (`replay --engines N`, `replay --simulate MODE`, `replay-prefill`) replays a trace as engines that load cached data before they compute: loads follow each other as the storage allows, with per-object order, a report and a replay log; see "Engine replay" in [docs/USAGE.md](docs/USAGE.md).
 
 ## 💾 Storage Efficiency Testing
 
