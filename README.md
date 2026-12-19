@@ -267,8 +267,9 @@ See [Config Syntax](docs/CONFIG_SYNTAX.md) for complete reference.
 # Build
 cargo build --release
 
-# Run tests
-cargo test
+# Run tests: the full suite, with the test hooks (without them the tests of operations that never answer, of
+# signals after the run, of a slow cleanup and of panics are skipped and prove nothing; never ship such a build)
+cargo test --features test-hooks
 
 # Streaming replay tests (must run sequentially)
 cargo test --test streaming_replay_tests -- --test-threads=1

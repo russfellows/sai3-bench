@@ -106,6 +106,8 @@ pub struct RealParams {
     pub link: Option<super::multi::HostLink>,
     /// Print (and, on several hosts, send) how far the engines have come this often; None: never
     pub progress_every: Option<Duration>,
+    /// Time limit of every storage operation; None: the job's (`job_gate::op_limit`)
+    pub op_limit: Option<Duration>,
     /// On several hosts: called when everything is ready, just before the clock would start. Returns when to start, ns
     /// since the Unix epoch on this host's clock ([`super::multi::host_clock_ns`]).
     pub start: Option<Box<dyn FnOnce() -> Result<i64> + Send>>,
@@ -381,6 +383,8 @@ struct Shared {
     collector: Mutex<std::sync::mpsc::Sender<OpRecord>>,
     /// On several hosts: a failure here stops the others too
     to_others: Option<mpsc::UnboundedSender<LocalEvent>>,
+    /// Time limit of every storage operation
+    op_limit: Duration,
     /// What each engine last published for the progress reports (guests publish nothing)
     progress: Vec<Mutex<Option<super::progress::EngineState>>>,
 }
@@ -593,6 +597,7 @@ pub async fn run_real(mut params: RealParams, store: Arc<dyn EngineStore>) -> Re
         collector: Mutex::new(ctx),
         to_others: params.link.as_ref().map(|l| l.to_others.clone()),
         progress: engines.iter().map(|_| Mutex::new(None)).collect(),
+        op_limit: params.op_limit.unwrap_or_else(crate::job_gate::op_limit),
     });
     let reporter = params.progress_every.map(|every| {
         let shared = Arc::clone(&shared);
@@ -935,6 +940,26 @@ async fn engine_task(
     Ok(run)
 }
 
+/// A storage call within the job's time limit (B-005). In an agent the job gate applies it to every storage operation;
+/// elsewhere (a run of its own, a test store) it is applied here. Past it, the call fails, naming itself.
+async fn limited(
+    shared: &Shared,
+    name: &'static str,
+    uri: &str,
+    call: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    if crate::job_gate::limit_outside_gate().is_none() {
+        return call.await;
+    }
+    let limit = shared.op_limit;
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(anyhow!(
+            "storage operation {name} on {uri} took longer than its time limit of {} s (op_timeout_secs)",
+            limit.as_secs_f64()
+        ))
+    })
+}
+
 /// Do one operation; the start is taken just before the I/O call, the end just after it.
 async fn run_one(
     shared: &Shared,
@@ -946,10 +971,35 @@ async fn run_one(
 ) -> OpRecord {
     let mut data_wait_ns = 0;
     let (start_ns, end_ns, result) = match row.kind {
+        OpKind::Read if shared.store.blocks_its_thread(&uri) => {
+            // A local read may block its thread in a system call: it runs in a blocking thread of the job, which owns
+            // the buffer; past the time limit the thread is a leftover, and the buffer stays with it (B-005).
+            let buf = shared.read_pool.acquire(row.bytes as usize);
+            let store = Arc::clone(&shared.store);
+            let handle = tokio::runtime::Handle::current();
+            let u = uri.clone();
+            let start = shared.now_ns();
+            let r = crate::job_gate::blocking_op(
+                "read",
+                || uri.clone(),
+                move || {
+                    let mut buf = buf;
+                    handle.block_on(store.read_into(&u, buf.as_mut_slice()))
+                },
+            )
+            .await;
+            (start, shared.now_ns(), r.and_then(|r| r))
+        }
         OpKind::Read => {
             let mut buf = shared.read_pool.acquire(row.bytes as usize);
             let start = shared.now_ns();
-            let r = shared.store.read_into(&uri, buf.as_mut_slice()).await;
+            let r = limited(
+                shared,
+                "read",
+                &uri,
+                shared.store.read_into(&uri, buf.as_mut_slice()),
+            )
+            .await;
             (start, shared.now_ns(), r)
         }
         OpKind::Write => {
@@ -962,7 +1012,7 @@ async fn run_one(
                 Ok(data) => {
                     let start = shared.now_ns();
                     data_wait_ns = start - asked;
-                    let r = shared.store.write(&uri, data).await;
+                    let r = limited(shared, "write", &uri, shared.store.write(&uri, data)).await;
                     (start, shared.now_ns(), r)
                 }
                 Err(e) => {
@@ -973,7 +1023,7 @@ async fn run_one(
         }
         OpKind::Delete => {
             let start = shared.now_ns();
-            let r = shared.store.delete(&uri).await;
+            let r = limited(shared, "delete", &uri, shared.store.delete(&uri)).await;
             (start, shared.now_ns(), r)
         }
     };

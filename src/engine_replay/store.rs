@@ -27,6 +27,11 @@ pub trait EngineStore: Send + Sync {
     /// The names (relative to `folder_uri`) of the objects directly in a folder; a folder that
     /// does not exist has none. Reads no data.
     async fn names_in(&self, folder_uri: &str) -> Result<Vec<String>>;
+    /// Calls on `uri` may block their thread in a system call (a local file): they run in a blocking thread, so that
+    /// their time limit can fire.
+    fn blocks_its_thread(&self, _uri: &str) -> bool {
+        false
+    }
 }
 
 /// s3dlio-backed storage (`file://`, `direct://`, `s3://`, `az://`, `gs://`).
@@ -94,6 +99,10 @@ fn kind_of(e: &anyhow::Error) -> Option<ObjectErrorKind> {
 
 #[async_trait]
 impl EngineStore for S3dlioStore {
+    fn blocks_its_thread(&self, uri: &str) -> bool {
+        uri.starts_with("file://") || uri.starts_with("direct://")
+    }
+
     async fn read_into(&self, uri: &str, dst: &mut [u8]) -> Result<()> {
         let store = get_or_create_store(uri, &self.cache)?;
         self.read_from(store.as_ref().as_ref(), uri, dst).await

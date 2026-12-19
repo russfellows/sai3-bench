@@ -5,6 +5,11 @@ edition = "2021"
 rust-version = "1.94.1"
 build   = "build.rs"
 
+[features]
+# For tests of the whole program only: lets an agent make chosen storage operations never answer
+# (SAI3_TEST_ONLY_NEVER_ANSWERS, src/job_gate.rs). Never enabled in a release build.
+test-hooks = []
+
 [dependencies]
 # jemalloc: replaces glibc allocator to eliminate fragmentation and arena contention
 # Expected gain: +10-25% throughput based on heap churn analysis (malloc_consolidate hot)

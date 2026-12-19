@@ -38,6 +38,7 @@ fn make_test_config(target: Option<String>) -> Config {
         s3dlio_optimization: None,
         distributed_env: std::collections::HashMap::new(),
         dynamic_put_pool: false,
+        op_timeout_secs: None,
     }
 }
 

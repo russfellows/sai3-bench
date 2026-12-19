@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Config {
+    /// Time limit of every storage operation, in seconds [default: `DEFAULT_OP_TIMEOUT_SECS`, 300]. An operation past
+    /// it fails with an error that names it and its object.
+    #[serde(default)]
+    pub op_timeout_secs: Option<u64>,
+
     /// Total wall time to run (e.g. "60s", "5m"). Defaults to 60s if omitted.
     #[serde(default = "default_duration", with = "humantime_serde")]
     pub duration: std::time::Duration,
@@ -789,6 +794,18 @@ fn default_compress_factor() -> usize {
 }
 
 impl Config {
+    /// The job's time limit of a storage operation, in seconds: an engine replay stage's `op_timeout_secs`, else the
+    /// job's; None: the default. Agent and controller take the same value (B-005).
+    pub fn op_limit_secs(&self) -> Option<u64> {
+        let of_replay = self.distributed.as_ref().and_then(|d| {
+            d.stages.iter().find_map(|s| match &s.config {
+                StageSpecificConfig::EngineReplay(r) => r.args.op_timeout_secs,
+                _ => None,
+            })
+        });
+        of_replay.or(self.op_timeout_secs)
+    }
+
     /// Resolve a path to a full URI using the target base URI
     pub fn resolve_uri(&self, path: &str) -> String {
         match &self.target {

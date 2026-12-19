@@ -959,6 +959,49 @@ agent's build is not the controller's, the job starts on no agent: the controlle
 builds, and exits with an error. The same version number is not enough. An agent built before builds were reported is
 named as "an older build that does not report one". Rebuild and restart every agent from the controller's source.
 
+## How a distributed run ends
+
+Every ending finishes the results folder with a report of how the run ended: `run_ending.json` and a section of
+`STATUS.txt` ("How the run ended"). They say what kind of ending it was (`complete`, `agent_failed`, `host_lost`,
+`build_refused`, `unreachable`, `preflight_failed`, `startup_failed`, `interrupted`, `error`), in which phase (setup,
+connect, ping, pre-flight, startup, run, post-processing), when the run started and ended, why, what was last known
+of each agent, and which files exist so far (the agents' files under `agents/` included), marked incomplete unless
+the run finished. The controller prints where the folder is.
+
+The ending is decided once: the first cause wins, and the report is written once (one `run_ending.json`, one "How the
+run ended" section), then the program ends with the ending's exit status, whatever is still left (a cleanup past its
+limit). The first line of `STATUS.txt` states the outcome:
+
+- `TEST STATUS: SUCCESS`: the run is complete (every agent completed, the results are written) and valid.
+- `TEST STATUS: COMPLETE, NOT VALID: WHY`: an engine replay that could not keep up, or was limited by its client; the
+  results are complete (`"complete": true, "valid": false` in `run_ending.json`).
+- `TEST STATUS: FAILURE (KIND, results incomplete)`: anything else. Then `metadata.json` has `"complete": false`, the
+  ending's kind and the end time, and every results TSV of the folder ends with a line `# INCOMPLETE: ...`.
+
+Once the results are written, what follows (the summary, the cleanup) cannot undo them: a signal there skips the rest
+("post-processing skipped", exit status as if it had finished), and a failure or panic there is noted ("post-processing
+failed: ...", exit status 5). A signal while the results are still being written gives them up to 30 s; a second
+signal ends the run at once.
+
+Exit statuses:
+
+| Status | Ending | Before |
+|---|---|---|
+| 0 | complete and valid | 0 |
+| 3 | an engine replay that could not keep up: complete, not valid | 3 |
+| 4 | an engine replay limited by its client: complete, not valid | 4 |
+| 1 | a failed run (an agent failed or stopped on its own, a host was lost, a refused build, a replay that failed, ...) | 1 (an agent that stopped on its own counted as completed, and the run could wait for ever) |
+| 5 | the results are complete, but the post-processing after them failed | 1, or a crash |
+| 130 | Ctrl-C (SIGINT), in every phase | 130 before startup and after the run, 1 during them |
+| 143 | SIGTERM, in every phase | as SIGINT |
+| 129 | SIGHUP, in every phase | the program was killed, with no report |
+| 101 | the controller crashed (a panic before the results were written), with its report | killed, with no report |
+
+From the moment the agents' workload streams open, a signal first stops the agents (an abort, a few seconds at most),
+then writes the ending. Agents deployed over SSH are cleaned up at every ending, within 60 s; a second signal during
+the cleanup skips the rest of it and the ending is written at once. If the report itself cannot be written within
+10 s, the controller says so on stderr and still exits with the ending's status.
+
 ## Specifying Agents (v0.7.12+)
 
 You have three flexible options for specifying agent addresses:
@@ -2189,9 +2232,13 @@ fast operations.
 
 # 12 Running Tests
 
-Unit + integration tests:
+Unit + integration tests, the full suite:
 
-cargo test
+cargo test --features test-hooks
+
+The feature `test-hooks` lets the tests make chosen storage operations never answer (or answer late) and make the
+controller pause, clean up slowly or panic at chosen points. Without it those tests are skipped (shown as ignored), so
+the suite is run with it; a release build never has it, and there the hooks' variables are ignored with a warning.
 The gRPC integration test starts a local agent, then checks controller
 connectivity (plaintext). For full TLS tests between hosts, use the examples in
 Sections 3–4.

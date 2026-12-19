@@ -159,6 +159,9 @@ pub struct EngineReplayArgs {
     /// The requests file of the trace [default: the trace's name with `.requests.tsv` for `.tsv.zst` or `.tsv`]
     #[arg(long, value_name = "FILE")]
     pub requests: Option<PathBuf>,
+    /// Time limit of every storage operation, in seconds [default: 300, or the job's `op_timeout_secs`]
+    #[arg(long, value_name = "SECS")]
+    pub op_timeout_secs: Option<u64>,
     /// Print how far each engine has come every this many seconds (on several hosts, the controller prints each
     /// host's lines too); 0: never [default: 60]
     #[arg(long, value_name = "SECS")]
@@ -623,6 +626,11 @@ pub fn run_engines(
     args: &EngineReplayArgs,
     hosts: Hosts<'_>,
 ) -> Result<(Vec<EngineRun>, Ending, Option<std::fs::File>)> {
+    // A replay of its own sets the limit of every storage operation here (else the default); in a job the agent has
+    // set the job's limit when the job began (`Config::op_limit_secs`), and the same value is the controller's.
+    if matches!(hosts, Hosts::Alone) {
+        crate::job_gate::begin_job(args.op_timeout_secs);
+    }
     let Prepared {
         trace,
         setups,
@@ -753,6 +761,7 @@ pub fn run_engines(
             )
             .filter(|s| *s > 0)
             .map(Duration::from_secs),
+            op_limit: None,
         };
         let m = params.memory();
         println!(
