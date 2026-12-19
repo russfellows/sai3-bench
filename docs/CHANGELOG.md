@@ -71,12 +71,17 @@ All notable changes to sai3-bench are documented in this file.
   too: `run_ending.json` and a section of STATUS.txt say how, when and why the run ended, which agents were involved
   and what results exist so far (the agents' files included), marked incomplete. The ending is decided once and
   written once, and the exit status is the decided ending's: a run that has finished stays complete when Ctrl-C comes
-  while its results are written. Ctrl-C, SIGTERM and SIGHUP end a run with 130 in every phase (it was 1 during the
-  startup and the run), and stop the agents first from the moment their streams open; a second signal during the
-  cleanup of deployed agents skips the rest of it, and that cleanup has a time limit. A panic ends a run as `crashed`
-  (101), with its report. When a run does not complete, the first line of STATUS.txt says so (never SUCCESS), and
-  `metadata.json` (`complete`, `ending`, the end time) and a last `# INCOMPLETE` line of every results TSV mark its
-  results. See "How a distributed run ends" in docs/USAGE.md.
+  while its results are written. A signal ends a run with 128 plus its number in every phase (130 Ctrl-C, 143 SIGTERM,
+  129 SIGHUP; Ctrl-C was 1 during the startup and the run), and stops the agents first from the moment their streams
+  open; once the results are written a signal skips the rest of the post-processing and the run stays complete, and a
+  failure there keeps it complete with exit status 5. A second signal during the cleanup of deployed agents skips the
+  rest of it, that cleanup has a time limit, and every container is recorded as it starts so that a signal during the
+  deploy cleans it up too. A panic before the results are written ends a run as `crashed` (101), with its report. The
+  program ends with the ending's status even when a cleanup thread is still left. STATUS.txt's first line says SUCCESS
+  only for a complete and valid run; an engine replay that could not keep up (3) or was limited by its client (4) is
+  `COMPLETE, NOT VALID`. An agent that stops on its own fails the run at once (it counted as completed, and the run
+  could wait for ever). When a run does not complete, `metadata.json` (`complete`, `ending`, the end time) and a last
+  `# INCOMPLETE` line of every results TSV mark its results. See "How a distributed run ends" in docs/USAGE.md.
 - **No run hangs on an operation that never returns** (B-005): every storage operation has a time limit
   (`op_timeout_secs`, 300 s by default, replacing the fixed 120 s of the workload) and fails past it, naming itself and
   its object; a stage's `timeout_secs` is enforced; a stopped job cuts off what does not end within 10 s and the agent

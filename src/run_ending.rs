@@ -7,8 +7,8 @@
 //! is the decided ending's.
 
 use crate::constants::{
-    ENDING_FILE, ENDING_SECTION, ENDING_WRITE_LIMIT, INCOMPLETE_TSV_MARK, STATUS_FAILURE,
-    STATUS_FILE, STATUS_LINE_PREFIX, STATUS_SUCCESS,
+    ENDING_FILE, ENDING_SECTION, ENDING_WRITE_LIMIT, INCOMPLETE_TSV_MARK, METADATA_FILE,
+    STATUS_COMPLETE_NOT_VALID, STATUS_FAILURE, STATUS_FILE, STATUS_LINE_PREFIX, STATUS_SUCCESS,
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -106,12 +106,27 @@ pub fn ending_error(kind: Kind, message: impl Into<String>) -> anyhow::Error {
     })
 }
 
+/// The run's results, once written: the run's own verdict on them
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunResults {
+    /// Every agent completed (the run's own status) and nothing in the results says the run failed
+    pub success: bool,
+    /// The results are complete but not valid, and why (an engine replay that could not keep up, or was limited by
+    /// its client)
+    pub not_valid: Option<String>,
+    /// The exit status the run ends with when nothing else happens
+    pub exit_code: i32,
+}
+
 /// What the run's ending says
 #[derive(Debug, Clone, Serialize)]
 pub struct RunEnding {
     pub kind: Kind,
-    /// The results are complete only after a complete run whose exit status is 0
+    /// The results are complete: the run finished, its results are written, and its own status is success
     pub complete: bool,
+    /// The results are complete and valid (an engine replay that could not keep up, or was limited by its client,
+    /// is complete but not valid)
+    pub valid: bool,
     pub phase: Phase,
     pub reason: Option<String>,
     pub started_at: String,
@@ -133,6 +148,10 @@ pub struct RunState {
     pub started_at: chrono::DateTime<chrono::Local>,
     /// The ending, once decided
     decided: Option<RunEnding>,
+    /// The run's results, once written
+    results: Option<RunResults>,
+    /// What the ending's reason is to say besides (a post-processing step that went short)
+    notes: Vec<String>,
 }
 
 pub type SharedRunState = Arc<Mutex<RunState>>;
@@ -148,6 +167,8 @@ impl RunState {
                 .collect(),
             started_at: chrono::Local::now(),
             decided: None,
+            results: None,
+            notes: Vec::new(),
         }))
     }
 }
@@ -169,6 +190,21 @@ pub fn phase(state: &SharedRunState) -> Phase {
 /// Note what is known of `agent`
 pub fn set_agent(state: &SharedRunState, agent: &str, what: impl Into<String>) {
     lock(state).agents.insert(agent.to_string(), what.into());
+}
+
+/// The run's results are written: what it says of them
+pub fn record_results(state: &SharedRunState, results: RunResults) {
+    lock(state).results = Some(results);
+}
+
+/// The run's results, if they are written
+pub fn results(state: &SharedRunState) -> Option<RunResults> {
+    lock(state).results.clone()
+}
+
+/// A note for the ending's reason
+pub fn add_note(state: &SharedRunState, note: impl Into<String>) {
+    lock(state).notes.push(note.into());
 }
 
 /// The ending of the run, if it is decided
@@ -201,11 +237,21 @@ fn decide(
     if s.decided.is_some() {
         return None;
     }
+    let complete =
+        kind == Kind::Complete && s.results.as_ref().map_or(exit_code == 0, |r| r.success);
+    let not_valid = s.results.as_ref().and_then(|r| r.not_valid.clone());
+    let mut said: Vec<String> = Vec::new();
+    if complete {
+        said.extend(not_valid.iter().map(|w| format!("not valid: {w}")));
+    }
+    said.extend(reason);
+    said.extend(s.notes.iter().cloned());
     let ending = RunEnding {
         kind,
-        complete: kind == Kind::Complete && exit_code == 0,
+        complete,
+        valid: complete && not_valid.is_none(),
         phase: s.phase,
-        reason,
+        reason: (!said.is_empty()).then(|| said.join("; ")),
         started_at: s.started_at.to_rfc3339(),
         ended_at: chrono::Local::now().to_rfc3339(),
         agents: s.agents.clone(),
@@ -306,8 +352,16 @@ fn files_under(dir: &Path) -> Vec<String> {
 
 /// The first line of STATUS for `e`
 fn status_line(e: &RunEnding) -> String {
-    if e.complete {
+    if e.complete && e.valid {
         format!("{STATUS_LINE_PREFIX}{STATUS_SUCCESS}")
+    } else if e.complete {
+        let why = e
+            .reason
+            .as_deref()
+            .and_then(|r| r.strip_prefix("not valid: "))
+            .map(|r| r.split("; ").next().unwrap_or(r))
+            .unwrap_or("see the report");
+        format!("{STATUS_LINE_PREFIX}{STATUS_COMPLETE_NOT_VALID}: {why}")
     } else {
         format!(
             "{STATUS_LINE_PREFIX}{STATUS_FAILURE} ({}, results incomplete)",
@@ -316,14 +370,10 @@ fn status_line(e: &RunEnding) -> String {
     }
 }
 
-/// Write the report of a decided ending: `run_ending.json` (never a second one), its section of `STATUS.txt` (whose
-/// first line then states the outcome), and, when the run did not complete, the marks of incomplete results.
+/// Write the report of a decided ending: `run_ending.json` (never a second one) and its section of `STATUS.txt` (whose
+/// first line then states the outcome) first; then, as a step whose failure is noted but stops nothing, the marks of the
+/// results (the metadata, and the TSVs of a run that did not complete).
 fn write_report(dir: &Path, mut ending: RunEnding) -> Result<()> {
-    if ending.complete {
-        mark_metadata(dir, &ending)?;
-    } else {
-        mark_incomplete(dir, &ending)?;
-    }
     ending.results_so_far = files_under(dir);
     let path = dir.join(ENDING_FILE);
     let text = serde_json::to_string_pretty(&ending).context("the run's ending")? + "\n";
@@ -352,12 +402,26 @@ fn write_report(dir: &Path, mut ending: RunEnding) -> Result<()> {
     };
     let text = format!("{}\n{rest}{}", status_line(&ending), section(&ending));
     std::fs::write(&status, text).with_context(|| format!("cannot write {}", status.display()))?;
+    let marked = if ending.complete {
+        mark_metadata(dir, &ending)
+    } else {
+        mark_incomplete(dir, &ending)
+    };
+    if let Err(e) = marked {
+        let note = format!("The results could not all be marked: {e:#}");
+        eprintln!("{note}");
+        use std::io::Write;
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&status)
+            .and_then(|mut f| f.write_all(format!("Note: {note}\n").as_bytes()));
+    }
     Ok(())
 }
 
 /// `metadata.json`, if there, says whether the run completed and how it ended.
 fn mark_metadata(dir: &Path, e: &RunEnding) -> Result<()> {
-    let path = dir.join("metadata.json");
+    let path = dir.join(METADATA_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(());
     };
@@ -669,6 +733,91 @@ mod tests {
         assert_eq!(
             classify(Phase::Setup, &plain("read: interrupted system call")),
             Kind::Error
+        );
+    }
+
+    /// Verification of 6529178, point 5: an engine replay that could not keep up is complete but not valid.
+    #[test]
+    fn a_complete_run_that_is_not_valid_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        set_phase(&state, Phase::Post);
+        record_results(
+            &state,
+            RunResults {
+                success: true,
+                not_valid: Some("cannot keep up: 3.1 times slower".into()),
+                exit_code: 3,
+            },
+        );
+        let e = end(&state, Kind::Complete, None, 3);
+        assert_eq!(e.exit_code, 3);
+        let json = read_json(dir.path());
+        assert_eq!(
+            (json["complete"].as_bool(), json["valid"].as_bool()),
+            (Some(true), Some(false)),
+            "{json}"
+        );
+        let status = status(dir.path());
+        assert!(
+            status.starts_with(
+                "TEST STATUS: COMPLETE, NOT VALID: cannot keep up: 3.1 times slower\n"
+            ),
+            "{status}"
+        );
+    }
+
+    /// Verification of 6529178, point 4: SUCCESS only when the run's own status is success too.
+    #[test]
+    fn a_complete_ending_of_a_failed_run_is_no_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        set_phase(&state, Phase::Post);
+        record_results(
+            &state,
+            RunResults {
+                success: false,
+                not_valid: None,
+                exit_code: 0,
+            },
+        );
+        end(&state, Kind::Complete, None, 0);
+        assert_eq!(read_json(dir.path())["complete"], false);
+        assert!(status(dir.path()).starts_with("TEST STATUS: FAILURE"));
+    }
+
+    /// Verification of 6529178, point 6: marks that cannot be made do not keep the ending from being written; the
+    /// failure is noted.
+    #[test]
+    fn marks_that_fail_do_not_stop_the_ending() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tsv = dir.path().join("results.tsv");
+        std::fs::write(&tsv, "h\n1\n").unwrap();
+        std::fs::set_permissions(&tsv, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        set_phase(&state, Phase::Run);
+        let e = end(&state, Kind::AgentFailed, None, 1);
+        assert!(e.written);
+        assert_eq!(read_json(dir.path())["kind"], "agent_failed");
+        let status = status(dir.path());
+        assert!(
+            status.contains(ENDING_SECTION)
+                && status.contains("Note: The results could not all be marked"),
+            "{status}"
+        );
+    }
+
+    /// Notes of the run are part of the reason.
+    #[test]
+    fn notes_are_part_of_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        add_note(&state, "post-processing skipped after SIGINT");
+        end(&state, Kind::Complete, None, 0);
+        assert_eq!(
+            read_json(dir.path())["reason"],
+            "post-processing skipped after SIGINT"
         );
     }
 }

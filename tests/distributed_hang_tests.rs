@@ -802,6 +802,8 @@ mod fake_agent {
         PingNoBuild,
         /// READY, then heartbeats every second: one storage operation under way, and none ever ends
         NoProgress,
+        /// READY, then the acknowledgement of an abort that nobody sent (the agent stopped on its own)
+        AbortedOnItsOwn,
         /// READY, then heartbeats every second for 20 s with no storage operation under way (a job between its
         /// operations, or waiting at a barrier), then the stream is closed without the agent having finished
         IdleThenClose,
@@ -890,6 +892,17 @@ mod fake_agent {
             let out: Out = match self.0 {
                 Behaviour::NoProgress => beats(1, 600),
                 Behaviour::IdleThenClose => beats(0, 20),
+                Behaviour::AbortedOnItsOwn => Box::pin(
+                    tokio_stream::iter(vec![
+                        Ok(ready()),
+                        Ok(LiveStats {
+                            agent_id: "agent-1".into(),
+                            status: 5,
+                            ..Default::default()
+                        }),
+                    ])
+                    .chain(tokio_stream::pending()),
+                ),
                 Behaviour::ReadyThenClose => Box::pin(
                     tokio_stream::iter(vec![Ok(ready())]).chain(
                         tokio_stream::once(())
@@ -4108,10 +4121,8 @@ fn ctrl_c_in_the_startup_aborts_the_agents_and_writes_its_ending() {
     );
 }
 
-/// Ctrl-C after the run has finished (while its results are written) leaves it complete, with one ending.
-#[test]
-#[cfg_attr(not(feature = "test-hooks"), ignore)]
-fn ctrl_c_after_the_run_keeps_it_complete() {
+/// A one-second job on a real agent, with the controller's test hook `hook`
+fn hooked_short_run(tag: &str, hook: &str) -> (TempDir, Agent, Ctl, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path();
     let data = work.join("data");
@@ -4126,7 +4137,7 @@ fn ctrl_c_after_the_run_keeps_it_complete() {
         &exec(1, 1),
         "",
     );
-    let cwd = ctl_cwd(&agent, "post");
+    let cwd = ctl_cwd(&agent, tag);
     let ctl = Ctl::spawn_env(
         &[
             "run",
@@ -4136,26 +4147,100 @@ fn ctrl_c_after_the_run_keeps_it_complete() {
             "0",
         ],
         &cwd,
-        &[(
-            sai3_bench::constants::CONTROLLER_HOOK_ENV,
-            sai3_bench::constants::HOOK_PAUSE_IN_POST,
-        )],
+        &[(sai3_bench::constants::CONTROLLER_HOOK_ENV, hook)],
     );
-    wait_for_hook(&cwd, sai3_bench::constants::HOOK_PAUSE_IN_POST);
-    ctl.signal(libc::SIGINT);
-    let out = ctl.finish(B006_LIMIT, || agent.agent_log());
-    assert_eq!(out.status.code(), Some(0), "{}", all_text(&out));
-    let (json, status) = ending_under(&cwd).expect("an ending");
+    (tmp, agent, ctl, cwd)
+}
+
+/// A complete ending, with `note` in its reason
+fn assert_complete_with(out: &Output, cwd: &Path, code: i32, note: &str) {
+    assert_eq!(out.status.code(), Some(code), "{}", all_text(out));
+    let (json, status) = ending_under(cwd).expect("an ending");
     assert_eq!(
-        (json["kind"].as_str(), json["complete"].as_bool()),
-        (Some("complete"), Some(true)),
+        (
+            json["kind"].as_str(),
+            json["complete"].as_bool(),
+            json["valid"].as_bool()
+        ),
+        (Some("complete"), Some(true), Some(true)),
+        "{json}"
+    );
+    assert!(
+        json["reason"].as_str().unwrap_or_default().contains(note),
         "{json}"
     );
     assert!(status.starts_with("TEST STATUS: SUCCESS"), "{status}");
     assert_one_ending(&status);
 }
 
-/// SIGTERM and SIGHUP end a run like Ctrl-C.
+/// Verification of 6529178, point 2: a signal after the run (its results written) skips the rest of the
+/// post-processing at once; the run stays complete and exits 0. SIGTERM the same.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_signal_after_the_run_skips_the_post_processing() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let (_tmp, agent, ctl, cwd) =
+            hooked_short_run("post", sai3_bench::constants::HOOK_PAUSE_IN_POST);
+        wait_for_hook(&cwd, sai3_bench::constants::HOOK_PAUSE_IN_POST);
+        let sent = Instant::now();
+        ctl.signal(signal);
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert!(
+            sent.elapsed() < Duration::from_secs(15),
+            "signal {signal}: {:?}",
+            sent.elapsed()
+        );
+        assert_complete_with(&out, &cwd, 0, "post-processing skipped");
+    }
+}
+
+/// Verification of 6529178, point 1: a cleanup that hangs does not keep a complete run from exiting.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_cleanup_that_hangs_does_not_hold_up_the_exit() {
+    let (_tmp, agent, ctl, cwd) =
+        hooked_short_run("hang", sai3_bench::constants::HOOK_SLOW_CLEANUP);
+    let out = ctl.finish(Duration::from_secs(30), || agent.agent_log());
+    assert_complete_with(&out, &cwd, 0, "cleanup");
+}
+
+/// Verification of 6529178, point 3: a failure after the results are complete (a panic in the run, or in a task)
+/// keeps the run complete, with a note and its own exit status.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_failure_after_the_results_keeps_the_run_complete() {
+    for hook in [
+        sai3_bench::constants::HOOK_PANIC_IN_POST,
+        sai3_bench::constants::HOOK_PANIC_IN_POST_TASK,
+    ] {
+        let (_tmp, agent, ctl, cwd) = hooked_short_run("postfail", hook);
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert_complete_with(
+            &out,
+            &cwd,
+            sai3_bench::constants::CONTROLLER_POST_FAILED_EXIT,
+            "post-processing failed",
+        );
+    }
+}
+
+/// Verification of 6529178, point 4: an agent that acknowledges an abort nobody sent has not completed the run (it used
+/// to count as completed, and the run waited for ever): the run fails at once, and STATUS says so.
+#[test]
+fn an_agent_that_stops_on_its_own_fails_the_run() {
+    let (_tmp, out, cwd) = fake_run(fake_agent::Behaviour::AbortedOnItsOwn, "", None);
+    assert_eq!(out.status.code(), Some(1), "{}", all_text(&out));
+    let json = assert_ending(&out, &cwd, "agent_failed", "run", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stopped on its own"),
+        "{json}"
+    );
+}
+
+/// SIGTERM and SIGHUP end a run like Ctrl-C, each with its own exit status.
 #[test]
 fn sigterm_and_sighup_end_the_run_like_ctrl_c() {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
@@ -4163,9 +4248,10 @@ fn sigterm_and_sighup_end_the_run_like_ctrl_c() {
         let cwd = ctl_cwd(&agent, "long");
         ctl.signal(signal);
         let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        // Verification of 6529178, point 8: 128 + the signal's number (143, 129)
         assert_eq!(
             out.status.code(),
-            Some(130),
+            Some(128 + signal),
             "signal {signal}: {}",
             all_text(&out)
         );

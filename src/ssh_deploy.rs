@@ -312,30 +312,102 @@ impl Drop for AgentDeployment {
     }
 }
 
-/// Deploy multiple agents in parallel
+/// The agents deployed for a run, recorded as each one starts, so that whatever ends the run (a signal during the
+/// deploy included) can clean up every container already started (B-006).
+#[derive(Default)]
+pub struct DeploymentLog {
+    list: std::sync::Mutex<Vec<AgentDeployment>>,
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+/// A deploy under way, counted until dropped
+pub struct DeployInFlight(std::sync::Arc<DeploymentLog>);
+
+impl Drop for DeployInFlight {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl DeploymentLog {
+    /// A deploy begins
+    pub fn begin(self: &std::sync::Arc<Self>) -> DeployInFlight {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DeployInFlight(std::sync::Arc::clone(self))
+    }
+
+    /// An agent's container has started
+    pub fn record(&self, deployment: AgentDeployment) {
+        self.list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(deployment);
+    }
+
+    /// Nothing deployed and nothing being deployed
+    pub fn is_idle(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self
+                .list
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    /// How many agents are deployed
+    pub fn deployed(&self) -> usize {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Take every deployment, once the deploys under way have ended (waiting at most `limit` for them; blocking)
+    pub fn take_when_settled(&self, limit: std::time::Duration) -> Vec<AgentDeployment> {
+        let t0 = std::time::Instant::now();
+        while self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 && t0.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::mem::take(&mut *self.list.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Deploy the agents, one after the other, each in a blocking thread; every container that starts is recorded in `log`
+/// at once (a failure leaves the ones started there, for the cleanup at the end of the run). Returns how many started.
 pub async fn deploy_agents(
     agents: &[AgentConfig],
     deployment: &DeploymentConfig,
     ssh_config: &SshConfig,
-) -> Result<Vec<AgentDeployment>> {
+    log: &std::sync::Arc<DeploymentLog>,
+) -> Result<usize> {
     if !ssh_config.enabled {
         bail!("SSH deployment not enabled in configuration");
     }
 
     info!("Deploying {} agents via SSH + Docker", agents.len());
 
-    let mut deployments = Vec::new();
     let mut errors = Vec::new();
-
-    // Deploy agents sequentially (could parallelize with tokio::task::spawn_blocking)
     for (idx, agent) in agents.iter().enumerate() {
         let agent_id = agent.id.clone().unwrap_or_else(|| format!("{}", idx + 1));
-
-        match AgentDeployment::deploy_docker(agent, deployment, ssh_config, &agent_id) {
-            Ok(deployment) => {
-                info!("✓ Agent {} deployed: {}", agent_id, deployment.address);
-                deployments.push(deployment);
-            }
+        let (agent, deployment, ssh_config, log, id) = (
+            agent.clone(),
+            deployment.clone(),
+            ssh_config.clone(),
+            std::sync::Arc::clone(log),
+            agent_id.clone(),
+        );
+        let started = tokio::task::spawn_blocking(move || {
+            let _in_flight = log.begin();
+            AgentDeployment::deploy_docker(&agent, &deployment, &ssh_config, &id).map(|d| {
+                let address = d.address.clone();
+                log.record(d);
+                address
+            })
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("the deploy of agent {agent_id} failed: {e}"))?;
+        match started {
+            Ok(address) => info!("✓ Agent {} deployed: {}", agent_id, address),
             Err(e) => {
                 error!("✗ Failed to deploy agent {}: {}", agent_id, e);
                 errors.push(format!("Agent {}: {}", agent_id, e));
@@ -344,10 +416,6 @@ pub async fn deploy_agents(
     }
 
     if !errors.is_empty() {
-        // Cleanup successful deployments
-        for mut deployment in deployments {
-            let _ = deployment.cleanup();
-        }
         bail!(
             "Failed to deploy {} agents:\n{}",
             errors.len(),
@@ -355,9 +423,8 @@ pub async fn deploy_agents(
         );
     }
 
-    info!("✓ All {} agents deployed successfully", deployments.len());
-
-    Ok(deployments)
+    info!("✓ All {} agents deployed successfully", log.deployed());
+    Ok(log.deployed())
 }
 
 /// Cleanup all agent deployments
@@ -383,4 +450,35 @@ pub fn cleanup_agents(mut deployments: Vec<AgentDeployment>) -> Result<()> {
     info!("✓ All agents cleaned up successfully");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod deployment_log_tests {
+    use super::*;
+
+    /// Verification of 6529178, point 7: a deploy that is under way when the run ends is waited for, and its container
+    /// is taken for the cleanup.
+    #[test]
+    fn a_deploy_under_way_is_taken_once_it_has_started() {
+        let log = std::sync::Arc::new(DeploymentLog::default());
+        assert!(log.is_idle());
+        let in_flight = log.begin();
+        assert!(!log.is_idle());
+        let l = std::sync::Arc::clone(&log);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            l.record(AgentDeployment {
+                container_id: None,
+                ssh_session: None,
+                container_runtime: "docker".into(),
+                agent_id: "agent-1".into(),
+                address: "host:1".into(),
+            });
+            drop(in_flight);
+        });
+        let taken = log.take_when_settled(std::time::Duration::from_secs(5));
+        late.join().unwrap();
+        assert_eq!(taken.len(), 1, "the container started meanwhile is taken");
+        assert!(log.is_idle());
+    }
 }

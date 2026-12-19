@@ -170,7 +170,7 @@ impl ResultsDir {
 
     /// Write metadata to metadata.json
     pub fn write_metadata(&self) -> Result<()> {
-        let metadata_path = self.path.join("metadata.json");
+        let metadata_path = self.path.join(crate::constants::METADATA_FILE);
         let json = serde_json::to_string_pretty(&self.metadata)
             .with_context(|| "Failed to serialize metadata")?;
         fs::write(&metadata_path, json)
@@ -200,7 +200,7 @@ impl ResultsDir {
     /// Create agents subdirectory for distributed runs
     pub fn create_agents_dir(&mut self) -> Result<PathBuf> {
         self.metadata.distributed = true;
-        let agents_dir = self.path.join("agents");
+        let agents_dir = self.path.join(crate::constants::AGENTS_DIR);
         fs::create_dir_all(&agents_dir).with_context(|| "Failed to create agents subdirectory")?;
         Ok(agents_dir)
     }

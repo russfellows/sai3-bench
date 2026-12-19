@@ -276,12 +276,26 @@ pub const JOB_STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// How often a job that has not stopped yet says what it is waiting for
 pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The exit status of a controller interrupted (Ctrl-C, SIGTERM, SIGHUP) in any phase, as a shell gives a program ended
-/// by SIGINT (B-006)
-pub const CONTROLLER_INTERRUPTED_EXIT: i32 = 130;
+/// A controller ended by a signal exits with this plus the signal's number, as a shell gives a program ended by it:
+/// 130 for SIGINT (Ctrl-C), 143 for SIGTERM, 129 for SIGHUP, in every phase (B-006)
+pub const SIGNAL_EXIT_BASE: i32 = 128;
+
+/// The exit status of a run whose results are complete, but whose post-processing after them failed (a summary, a
+/// cleanup step that panicked or returned an error); the ending says what failed (B-006)
+pub const CONTROLLER_POST_FAILED_EXIT: i32 = 5;
+
+/// After a first signal in the post-processing, how long the results still being written may take before the run ends
+/// as interrupted (once they are written, the rest of the post-processing is skipped at once)
+pub const POST_RESULTS_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The exit status of a controller whose run panicked, as Rust gives a program that panics (B-006)
 pub const CONTROLLER_CRASHED_EXIT: i32 = 101;
+
+/// The metadata of a results folder
+pub const METADATA_FILE: &str = "metadata.json";
+
+/// The folder of the agents' own results in a results folder
+pub const AGENTS_DIR: &str = "agents";
 
 /// The file of a run's ending in its results folder (B-006)
 pub const ENDING_FILE: &str = "run_ending.json";
@@ -291,6 +305,8 @@ pub const STATUS_FILE: &str = "STATUS.txt";
 pub const STATUS_LINE_PREFIX: &str = "TEST STATUS: ";
 pub const STATUS_SUCCESS: &str = "SUCCESS";
 pub const STATUS_FAILURE: &str = "FAILURE";
+/// The outcome of a run whose results are complete but not valid (followed by why)
+pub const STATUS_COMPLETE_NOT_VALID: &str = "COMPLETE, NOT VALID";
 
 /// The heading of the section of `STATUS_FILE` that says how the run ended
 pub const ENDING_SECTION: &str = "=== How the run ended ===";
@@ -319,8 +335,14 @@ pub const HOOK_SLOW_CLEANUP: &str = "slow_cleanup";
 pub const HOOK_PANIC_IN_RUN: &str = "panic_in_run";
 /// A panic in a task of the run, once the run has begun
 pub const HOOK_PANIC_IN_TASK: &str = "panic_in_task";
+/// A panic in the post-processing, once the results are written
+pub const HOOK_PANIC_IN_POST: &str = "panic_in_post";
+/// A panic in a task, once the results are written
+pub const HOOK_PANIC_IN_POST_TASK: &str = "panic_in_post_task";
+/// How long the slow cleanup of the test hooks may take before it is given up
+pub const HOOK_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long the pause and the slow cleanup of the test hooks last
-pub const HOOK_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+pub const HOOK_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
 pub const HOOK_SLOW_CLEANUP_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A controller fails an agent with storage operations under way and none ended for longer than the operation time

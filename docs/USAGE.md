@@ -969,20 +969,33 @@ of each agent, and which files exist so far (the agents' files under `agents/` i
 the run finished. The controller prints where the folder is.
 
 The ending is decided once: the first cause wins, and the report is written once (one `run_ending.json`, one "How the
-run ended" section). A run that has finished stays complete if Ctrl-C comes while its results are written. When a run
-does not complete, the first line of `STATUS.txt` says so (`TEST STATUS: FAILURE (KIND, results incomplete)`, never
-SUCCESS), `metadata.json` has `"complete": false`, the ending's kind and the end time, and every results TSV of the
-folder ends with a line `# INCOMPLETE: ...`. A complete engine replay whose exit status is not 0 is not complete either.
+run ended" section), then the program ends with the ending's exit status, whatever is still left (a cleanup past its
+limit). The first line of `STATUS.txt` states the outcome:
+
+- `TEST STATUS: SUCCESS`: the run is complete (every agent completed, the results are written) and valid.
+- `TEST STATUS: COMPLETE, NOT VALID: WHY`: an engine replay that could not keep up, or was limited by its client; the
+  results are complete (`"complete": true, "valid": false` in `run_ending.json`).
+- `TEST STATUS: FAILURE (KIND, results incomplete)`: anything else. Then `metadata.json` has `"complete": false`, the
+  ending's kind and the end time, and every results TSV of the folder ends with a line `# INCOMPLETE: ...`.
+
+Once the results are written, what follows (the summary, the cleanup) cannot undo them: a signal there skips the rest
+("post-processing skipped", exit status as if it had finished), and a failure or panic there is noted ("post-processing
+failed: ...", exit status 5). A signal while the results are still being written gives them up to 30 s; a second
+signal ends the run at once.
 
 Exit statuses:
 
-| Status | Ending |
-|---|---|
-| 0 | complete |
-| 3, 4, 1 | an engine replay's own verdict |
-| 1 | a failed run (an agent failed, a host was lost, a refused build, ...) |
-| 130 | Ctrl-C, SIGTERM or SIGHUP, in every phase |
-| 101 | the controller crashed (a panic), with its report |
+| Status | Ending | Before |
+|---|---|---|
+| 0 | complete and valid | 0 |
+| 3 | an engine replay that could not keep up: complete, not valid | 3 |
+| 4 | an engine replay limited by its client: complete, not valid | 4 |
+| 1 | a failed run (an agent failed or stopped on its own, a host was lost, a refused build, a replay that failed, ...) | 1 (an agent that stopped on its own counted as completed, and the run could wait for ever) |
+| 5 | the results are complete, but the post-processing after them failed | 1, or a crash |
+| 130 | Ctrl-C (SIGINT), in every phase | 130 before startup and after the run, 1 during them |
+| 143 | SIGTERM, in every phase | as SIGINT |
+| 129 | SIGHUP, in every phase | the program was killed, with no report |
+| 101 | the controller crashed (a panic before the results were written), with its report | killed, with no report |
 
 From the moment the agents' workload streams open, a signal first stops the agents (an abort, a few seconds at most),
 then writes the ending. Agents deployed over SSH are cleaned up at every ending, within 60 s; a second signal during
