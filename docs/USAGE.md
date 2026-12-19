@@ -959,6 +959,17 @@ agent's build is not the controller's, the job starts on no agent: the controlle
 builds, and exits with an error. The same version number is not enough. An agent built before builds were reported is
 named as "an older build that does not report one". Rebuild and restart every agent from the controller's source.
 
+## How a distributed run ends
+
+Every ending finishes the results folder with a report of how the run ended: `run_ending.json` and a section of
+`STATUS.txt` ("How the run ended"). They say what kind of ending it was (`complete`, `agent_failed`, `host_lost`,
+`build_refused`, `unreachable`, `preflight_failed`, `startup_failed`, `interrupted`, `error`), in which phase (setup,
+connect, ping, pre-flight, startup, run, post-processing), when the run started and ended, why, what was last known
+of each agent, and which files exist so far, marked incomplete unless the run finished. The controller prints where
+the folder is. The exit status stays as it was: 0 for a complete run, the engine replay's own status (3, 4, 1) after
+an engine replay, 1 for a failed run, and 130 for Ctrl-C or SIGTERM before startup or after the run (during startup
+and the run, Ctrl-C stops the agents first and exits with 1).
+
 ## Specifying Agents (v0.7.12+)
 
 You have three flexible options for specifying agent addresses:

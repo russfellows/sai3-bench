@@ -268,6 +268,13 @@ struct Ctl {
 }
 
 impl Ctl {
+    /// Send `signal` to the controller (Ctrl-C is SIGINT).
+    fn signal(&self, signal: i32) {
+        let pid = self.child.as_ref().unwrap().id() as i32;
+        // SAFETY: signals our own child.
+        unsafe { libc::kill(pid, signal) };
+    }
+
     fn spawn(args: &[&str], cwd: &Path) -> Ctl {
         std::fs::create_dir_all(cwd).unwrap();
         let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-ctl"))
@@ -3467,4 +3474,221 @@ fn a_stage_past_its_time_limit_fails() {
         "{text}"
     );
     wait_until_free(&agent, B005_LIMIT);
+}
+
+// ---------------------------------------------------------------------------------------
+// B-006: a report in every ending
+// ---------------------------------------------------------------------------------------
+
+/// Every test of B-006 ends within this.
+const B006_LIMIT: Duration = Duration::from_secs(120);
+
+/// The ending a run wrote (`run_ending.json` in its results folder under `cwd`), and its STATUS.txt
+fn ending_under(cwd: &Path) -> Option<(serde_json::Value, String)> {
+    let mut stack = vec![cwd.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "run_ending.json") {
+                let json = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+                let status =
+                    std::fs::read_to_string(p.with_file_name("STATUS.txt")).unwrap_or_default();
+                return Some((json, status));
+            }
+        }
+    }
+    None
+}
+
+/// The run's ending must be there and say what is expected; the controller's output must say where it is.
+fn assert_ending(
+    out: &Output,
+    cwd: &Path,
+    kind: &str,
+    phase: &str,
+    agent: &str,
+) -> serde_json::Value {
+    let text = all_text(out);
+    let (json, status) = ending_under(cwd)
+        .unwrap_or_else(|| panic!("no run_ending.json under {}:\n{text}", cwd.display()));
+    assert_eq!(
+        (json["kind"].as_str(), json["phase"].as_str()),
+        (Some(kind), Some(phase)),
+        "{json}\n{text}"
+    );
+    assert_eq!(json["complete"], false, "{json}");
+    assert!(json["agents"].get(agent).is_some(), "{json}");
+    assert!(
+        status.contains("How the run ended") && status.contains("INCOMPLETE"),
+        "{status}"
+    );
+    assert!(text.contains("Results saved to:"), "{text}");
+    assert_eq!(
+        json["exit_code"].as_i64(),
+        out.status.code().map(i64::from),
+        "{json}"
+    );
+    json
+}
+
+/// A job against one fake agent; with `interrupt`, Ctrl-C after that long. The folder is kept for the checks.
+fn fake_run(
+    behaviour: fake_agent::Behaviour,
+    extra: &str,
+    interrupt: Option<Duration>,
+) -> (TempDir, Output, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let fake = fake_agent::FakeAgent::start(behaviour);
+    let spec = vec![(format!("127.0.0.1:{}", fake.port), "agent-1".to_string())];
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &spec,
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        extra,
+    );
+    let cwd = work.join("ctl");
+    let ctl = Ctl::spawn(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+    );
+    if let Some(after) = interrupt {
+        std::thread::sleep(after);
+        ctl.signal(libc::SIGINT);
+    }
+    let out = ctl.finish(B006_LIMIT, String::new);
+    (tmp, out, cwd)
+}
+
+/// B-006: a refused build writes its ending.
+#[test]
+fn a_refused_build_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(fake_agent::Behaviour::PingOtherBuild, "", None);
+    assert!(!out.status.success());
+    let json = assert_ending(&out, &cwd, "build_refused", "ping", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("agent-1 runs build src-0000000000000000"),
+        "{json}"
+    );
+}
+
+/// B-006: an agent that cannot be reached at the start writes its ending.
+#[test]
+fn an_unreachable_agent_writes_its_ending() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    // A port with nothing behind it
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let spec = vec![(format!("127.0.0.1:{port}"), "agent-1".to_string())];
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &spec,
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        "",
+    );
+    let cwd = work.join("ctl");
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B006_LIMIT,
+        &[],
+    );
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "unreachable", "connect", "agent-1");
+}
+
+/// B-006: a pre-flight that fails writes its ending.
+#[test]
+fn a_failed_preflight_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(
+        fake_agent::Behaviour::PreflightNeverAnswers,
+        "  agent_ready_timeout: 3\n  grpc_keepalive_interval: 3600\n  grpc_keepalive_timeout: 3600\n",
+        None,
+    );
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "preflight_failed", "preflight", "agent-1");
+}
+
+/// B-006: an agent that never says READY fails the startup, which writes its ending.
+#[test]
+fn a_startup_failure_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(
+        fake_agent::Behaviour::NoReady,
+        "  agent_ready_timeout: 3\n",
+        None,
+    );
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "startup_failed", "startup", "agent-1");
+}
+
+/// B-006: Ctrl-C before the run (here while the pre-flight waits) writes the ending, with the exit status of an
+/// interrupted program.
+#[test]
+fn ctrl_c_before_the_run_writes_its_ending() {
+    let (_tmp, out, cwd) = fake_run(
+        fake_agent::Behaviour::PreflightNeverAnswers,
+        "  grpc_keepalive_interval: 3600\n  grpc_keepalive_timeout: 3600\n",
+        Some(Duration::from_secs(3)),
+    );
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    assert_ending(&out, &cwd, "interrupted", "preflight", "agent-1");
+}
+
+/// B-006: Ctrl-C during the run stops the agents and writes the ending.
+#[test]
+fn ctrl_c_during_the_run_writes_its_ending() {
+    let (_tmp, agent, ctl) = start_long_stage("");
+    let cwd = ctl_cwd(&agent, "long");
+    ctl.signal(libc::SIGINT);
+    let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+    assert!(!out.status.success());
+    assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
+}
+
+/// B-006: a host lost in the middle of the run writes the ending, naming it.
+#[test]
+fn a_host_lost_in_the_run_writes_its_ending() {
+    let (_tmp, mut agent, ctl) = start_long_stage("");
+    let cwd = ctl_cwd(&agent, "long");
+    agent.kill(libc::SIGKILL);
+    let out = ctl.finish(B006_LIMIT, String::new);
+    assert!(!out.status.success());
+    let json = assert_ending(&out, &cwd, "host_lost", "run", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent-1"),
+        "{json}"
+    );
 }

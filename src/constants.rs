@@ -276,6 +276,10 @@ pub const JOB_STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// How often a job that has not stopped yet says what it is waiting for
 pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The exit status of a controller interrupted (Ctrl-C, SIGTERM) before or after the run, as a shell gives a program
+/// ended by SIGINT (B-006)
+pub const CONTROLLER_INTERRUPTED_EXIT: i32 = 130;
+
 /// A controller fails an agent with storage operations under way and none ended for longer than the operation time
 /// limit plus this margin (seconds; B-005)
 pub const LIVENESS_MARGIN_SECS: u64 = 10;

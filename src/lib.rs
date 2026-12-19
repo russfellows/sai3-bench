@@ -22,6 +22,7 @@ pub mod engine_replay; // Engine replay: loads, engines, report (see docs/USAGE.
 pub mod job_gate; // Stops a distributed job for real: no operation starts any more, the last ones are waited for
 pub mod live_stats;
 pub mod liveness;
+pub mod run_ending;
 pub mod source_id; // Live stats tracking for distributed execution (v0.7.5+)
 
 #[cfg(test)]
