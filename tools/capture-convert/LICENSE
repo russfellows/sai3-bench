@@ -1,0 +1,98 @@
+Signal65 Source-Available Licence, Version 1.0
+(capture-convert)
+
+Copyright (c) 2026 Signal65 Inc. All rights reserved.
+
+1. What this licence covers
+
+   "Software" means the files in the directory that contains this licence file, and in
+   its subdirectories, as published by Signal65 Inc. ("Signal65"). "You" means the
+   person or organisation that uses the Software. "Captures" means recordings of
+   storage operations and related logs that You give the Software as input. "Output"
+   means the files the Software writes from Your Captures.
+
+2. Separate from sai3-bench
+
+   The Software is a separate program. It is distributed alongside sai3-bench, but it is
+   not part of sai3-bench and is not a work based on it. The GNU General Public Licence
+   that covers sai3-bench does not apply to the Software, and this licence does not
+   apply to sai3-bench.
+
+3. What You may do
+
+   Subject to the terms of this licence, Signal65 grants You a worldwide, royalty-free,
+   non-exclusive, non-transferable licence to:
+
+   (a) read and study the source code of the Software;
+   (b) run the Software, unmodified, on Captures that You have the right to use;
+   (c) make copies of the Software only as needed to run it under (b) or (d) within Your
+       own organisation; and
+   (d) modify the Software for Your own internal use, and run the modified version under
+       the same terms as (b), provided that You do not distribute, publish or share the
+       modified version or any part of it outside Your own organisation.
+
+4. What You may not do
+
+   Without the prior written permission of Signal65, You may not:
+
+   (a) distribute, publish, sublicense, sell, rent or lease the Software or any modified
+       version of it, in whole or in part;
+   (b) offer the Software, or a modified version of it, to others as a hosted or managed
+       service;
+   (c) modify the Software, except as allowed in section 3(d);
+   (d) remove or change any copyright, licence or attribution notice in the Software; or
+   (e) use the names or marks of Signal65 to endorse or promote any product, service or
+       result, except to state truthfully that Output was made with the Software.
+
+5. Output
+
+   Signal65 claims no rights in Output. Your rights in Output are those You have in the
+   Captures it was made from. You may use, publish and distribute Output freely, subject
+   to any rights of others in Your Captures.
+
+6. Contributions and feedback
+
+   Signal65 does not accept code contributions, such as pull requests, to the Software.
+   Problems and suggested changes are welcome as issues. If You send Signal65 issues,
+   suggestions or other feedback about the Software, Signal65 may use them for any
+   purpose without obligation to You.
+
+7. Third-party components
+
+   Third-party components used by the Software, such as Python packages it depends on,
+   are covered by their own licences, not by this licence.
+
+8. No other rights
+
+   No right or licence is granted except as stated in this licence, whether by
+   implication, estoppel or otherwise. This includes any right under patents or
+   trademarks.
+
+9. Termination
+
+   This licence ends automatically, without notice, if You break any of its terms. When
+   this licence ends, You must
+   stop using the Software and delete Your copies of it. Sections 5, 8, 10 and 11
+   continue after it ends.
+
+10. No warranty
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+11. Limitation of liability
+
+   IN NO EVENT SHALL SIGNAL65 BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE, ITS OUTPUT, OR THE USE OF OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+12. Governing law
+
+   This licence is governed by the laws of the State of Texas, United States of
+   America, without regard to its conflict-of-laws rules.
+
+13. Permission requests
+
+   For permission beyond this licence, contact Signal65 Inc.

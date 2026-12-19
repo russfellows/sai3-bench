@@ -7,6 +7,21 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.10.2] - 2026-12-19
+
+### Added
+
+- **`tools/capture-convert`**: turns a recorded run of an inference server with an on-disk KV cache (its cache's operation
+  log, its server log, and a documented file of the rounds its clients finished) into a trace for engine replay, the
+  objects present at each starting minute, and the requests file of the scores, with no private content (every row is
+  checked against a fixed form). A separate Python program under its own licence (Signal65 Source-Available Licence
+  1.0, see the folder's LICENSE); sai3-bench does not use its code. Tests: `uv run --project tools/capture-convert pytest
+  tools/capture-convert`.
+
+### Changed
+
+- **docs/BUGS.md** lists three low-priority open items (B-007 to B-009) left from the review of the 0.9.12 changes.
+
 ## [0.10.0] - 2026-12-19
 
 This release collects the 0.9.2 to 0.9.12 work below: engine replay of recorded KV-cache storage traces (on one or

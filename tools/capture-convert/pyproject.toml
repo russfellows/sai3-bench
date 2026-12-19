@@ -1,0 +1,20 @@
+[project]
+name = "capture-convert"
+version = "0.1.0"
+description = "Converts recorded KV cache storage captures into 13-column operation traces without private content"
+requires-python = "==3.12.*"
+dependencies = [
+    "zstandard==0.25.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

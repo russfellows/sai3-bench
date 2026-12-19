@@ -1,12 +1,12 @@
 # sai3-bench: Multi-Protocol I/O Benchmarking Suite
 
-[![Version](https://img.shields.io/badge/version-0.10.0-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
+[![Version](https://img.shields.io/badge/version-0.10.2-blue.svg)](https://github.com/russfellows/sai3-bench/releases)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/russfellows/sai3-bench)
 [![Tests](https://img.shields.io/badge/tests-1145%20passing-success.svg)](https://github.com/russfellows/sai3-bench)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
-**Latest: v0.10.0** — Stuck storage operations time out instead of hanging a run, and every ending of a distributed run now writes a report and a STATUS line (the exit-code table changes: see the changelog). See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
+**Latest: v0.10.2** — Adds `tools/capture-convert`, a separate tool that turns a recorded inference-server run with an on-disk KV cache into an engine-replay trace and the requests file for its scores. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
 
@@ -209,6 +209,8 @@ Capture I/O traces from production applications via s3dlio op-logs, then replay 
 
 See [docs/USAGE.md](docs/USAGE.md) for capture and replay examples including Python/Rust instrumentation, backpressure configuration, and URI remapping patterns.
 
+`tools/capture-convert/` turns a recorded run of an inference server with an on-disk KV cache into a trace for engine replay, the objects present at each starting minute, and the requests file for the replay's scores (a separate Python program under its own licence; see "Traces from a recorded inference server" in [docs/USAGE.md](docs/USAGE.md)).
+
 **Engine replay** (`replay --engines N`, `replay --simulate MODE`, `replay-prefill`) replays a trace as engines that load cached data before they compute: loads follow each other as the storage allows, with per-object order, a report and a replay log; see "Engine replay" in [docs/USAGE.md](docs/USAGE.md).
 
 ## 💾 Storage Efficiency Testing
@@ -285,3 +287,7 @@ See [Cloud Storage Setup](docs/CLOUD_STORAGE_SETUP.md) for authentication detail
 ## 📄 License
 
 GPL-3.0 License - See [LICENSE](LICENSE) for details.
+
+sai3-bench is licensed under GPL-3.0. One separate tool is included under a different licence:
+`tools/capture-convert/` (copyright Signal65 Inc., Signal65 Source-Available Licence 1.0; see the LICENSE file in
+that folder). It is a separate program that writes trace files; sai3-bench does not use its code.
