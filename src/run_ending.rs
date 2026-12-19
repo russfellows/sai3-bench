@@ -1,17 +1,20 @@
 //! How a distributed run ended (B-006). Every ending, also a refused build, an agent unreachable at the start, a failed
-//! pre-flight, a startup failure or timeout, Ctrl-C at any point and a host lost in the middle, finishes the results
-//! folder: `run_ending.json` and a section of `STATUS.txt` say how, when and why the run ended, which agents were
+//! pre-flight, a startup failure or timeout, a signal at any point, a host lost in the middle and a panic, finishes the
+//! results folder: `run_ending.json` and a section of `STATUS.txt` say how, when and why the run ended, which agents were
 //! involved, and what results exist so far, marked incomplete unless the run finished.
+//!
+//! The ending is decided once (the first decision wins, atomically) and written once; the exit status of the controller
+//! is the decided ending's.
 
+use crate::constants::{
+    ENDING_FILE, ENDING_SECTION, ENDING_WRITE_LIMIT, INCOMPLETE_TSV_MARK, STATUS_FAILURE,
+    STATUS_FILE, STATUS_LINE_PREFIX, STATUS_SUCCESS,
+};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-/// The file of the ending in the results folder
-pub const ENDING_FILE: &str = "run_ending.json";
-const STATUS_FILE: &str = "STATUS.txt";
 
 /// Where the controller is in a run
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -24,11 +27,18 @@ pub enum Phase {
     /// Asking each agent for its version and build
     Ping,
     Preflight,
-    /// Streams open, waiting for READY
+    /// From the opening of the agents' workload streams until all are READY: agents may run from here on
     Startup,
     Run,
-    /// After the run: writing results
+    /// After the run: writing results, saying goodbye, cleaning up
     Post,
+}
+
+impl Phase {
+    /// Agents may be running work of this run
+    pub fn agents_may_run(self) -> bool {
+        matches!(self, Phase::Startup | Phase::Run | Phase::Post)
+    }
 }
 
 /// How a run ended
@@ -47,17 +57,60 @@ pub enum Kind {
     PreflightFailed,
     /// An agent did not start (no READY in time, an error, a lost stream)
     StartupFailed,
-    /// Ctrl-C or SIGTERM
+    /// Ctrl-C, SIGTERM or SIGHUP
     Interrupted,
+    /// The controller panicked
+    Crashed,
     /// Anything else
     Error,
+}
+
+impl Kind {
+    /// The name in `run_ending.json`
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Complete => "complete",
+            Kind::AgentFailed => "agent_failed",
+            Kind::HostLost => "host_lost",
+            Kind::BuildRefused => "build_refused",
+            Kind::Unreachable => "unreachable",
+            Kind::PreflightFailed => "preflight_failed",
+            Kind::StartupFailed => "startup_failed",
+            Kind::Interrupted => "interrupted",
+            Kind::Crashed => "crashed",
+            Kind::Error => "error",
+        }
+    }
+}
+
+/// An error that says how the run ends. Its kind is set where the error arises and is never read from its text.
+#[derive(Debug)]
+pub struct EndingError {
+    pub kind: Kind,
+    pub message: String,
+}
+
+impl std::fmt::Display for EndingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EndingError {}
+
+/// An error that ends the run as `kind`
+pub fn ending_error(kind: Kind, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(EndingError {
+        kind,
+        message: message.into(),
+    })
 }
 
 /// What the run's ending says
 #[derive(Debug, Clone, Serialize)]
 pub struct RunEnding {
     pub kind: Kind,
-    /// The results are complete only after a complete run
+    /// The results are complete only after a complete run whose exit status is 0
     pub complete: bool,
     pub phase: Phase,
     pub reason: Option<String>,
@@ -65,7 +118,7 @@ pub struct RunEnding {
     pub ended_at: String,
     /// Each agent and what was last known of it
     pub agents: BTreeMap<String, String>,
-    /// The files of the results folder when the run ended
+    /// The files of the results folder when the run ended (agents' files as `agents/...`)
     pub results_so_far: Vec<String>,
     /// The exit status of the controller
     pub exit_code: i32,
@@ -78,8 +131,8 @@ pub struct RunState {
     pub phase: Phase,
     pub agents: BTreeMap<String, String>,
     pub started_at: chrono::DateTime<chrono::Local>,
-    /// The ending is written
-    pub ended: bool,
+    /// The ending, once decided
+    decided: Option<RunEnding>,
 }
 
 pub type SharedRunState = Arc<Mutex<RunState>>;
@@ -94,107 +147,269 @@ impl RunState {
                 .map(|a| (a.clone(), "not reached yet".to_string()))
                 .collect(),
             started_at: chrono::Local::now(),
-            ended: false,
+            decided: None,
         }))
     }
 }
 
+fn lock(state: &SharedRunState) -> std::sync::MutexGuard<'_, RunState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Set the phase of `state`
 pub fn set_phase(state: &SharedRunState, phase: Phase) {
-    state.lock().unwrap_or_else(|e| e.into_inner()).phase = phase;
+    lock(state).phase = phase;
+}
+
+/// The phase of `state`
+pub fn phase(state: &SharedRunState) -> Phase {
+    lock(state).phase
 }
 
 /// Note what is known of `agent`
 pub fn set_agent(state: &SharedRunState, agent: &str, what: impl Into<String>) {
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .agents
-        .insert(agent.to_string(), what.into());
+    lock(state).agents.insert(agent.to_string(), what.into());
 }
 
-/// How a run that failed with `error` in `phase` ended
-pub fn classify(phase: Phase, error: &str) -> Kind {
-    let e = error.to_lowercase();
-    if e.contains("interrupted") {
-        return Kind::Interrupted;
-    }
-    if e.contains("another build") {
-        return Kind::BuildRefused;
+/// The ending of the run, if it is decided
+pub fn decided(state: &SharedRunState) -> Option<RunEnding> {
+    lock(state).decided.clone()
+}
+
+/// How a run that failed with `error` in `phase` ended: the kind its error carries, else the phase's
+pub fn classify(phase: Phase, error: &anyhow::Error) -> Kind {
+    if let Some(e) = error.chain().find_map(|e| e.downcast_ref::<EndingError>()) {
+        return e.kind;
     }
     match phase {
         Phase::Connect | Phase::Ping => Kind::Unreachable,
         Phase::Preflight => Kind::PreflightFailed,
         Phase::Startup => Kind::StartupFailed,
-        Phase::Run
-            if e.contains("stream error")
-                || e.contains("connection")
-                || e.contains("sent no update")
-                || e.contains("no progress")
-                || e.contains("closed its stream") =>
-        {
-            Kind::HostLost
-        }
         Phase::Run => Kind::AgentFailed,
         Phase::Setup | Phase::Post => Kind::Error,
     }
 }
 
-/// Write the ending of the run of `state`: `run_ending.json`, and its section of `STATUS.txt` (written whole if the run
-/// left none). Once only.
-pub fn write(
+/// Decide the ending, once: in one step under the lock, the first decision is taken and every later one refused (None).
+fn decide(
     state: &SharedRunState,
     kind: Kind,
     reason: Option<String>,
     exit_code: i32,
-) -> Result<RunEnding> {
-    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-    s.ended = true;
-    let mut files: Vec<String> = std::fs::read_dir(&s.dir)
-        .map(|d| {
-            d.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != ENDING_FILE)
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
+) -> Option<RunEnding> {
+    let mut s = lock(state);
+    if s.decided.is_some() {
+        return None;
+    }
     let ending = RunEnding {
         kind,
-        complete: kind == Kind::Complete,
+        complete: kind == Kind::Complete && exit_code == 0,
         phase: s.phase,
         reason,
         started_at: s.started_at.to_rfc3339(),
         ended_at: chrono::Local::now().to_rfc3339(),
         agents: s.agents.clone(),
-        results_so_far: files,
+        results_so_far: Vec::new(),
         exit_code,
     };
-    std::fs::write(
-        s.dir.join(ENDING_FILE),
-        serde_json::to_string_pretty(&ending).context("the run's ending")? + "\n",
-    )
-    .with_context(|| format!("cannot write {}", s.dir.join(ENDING_FILE).display()))?;
-    let status = s.dir.join(STATUS_FILE);
-    let mut text = std::fs::read_to_string(&status).unwrap_or_else(|_| {
+    s.decided = Some(ending.clone());
+    Some(ending)
+}
+
+/// What [`end`] did
+#[derive(Debug, Clone)]
+pub struct Ended {
+    /// The ending that holds: this call's, or the one decided before it
+    pub kind: Kind,
+    /// The exit status of the controller, the decided ending's
+    pub exit_code: i32,
+    /// This call decided the ending and its report is written
+    pub written: bool,
+}
+
+/// End the run of `state` as `kind`, unless its ending is decided already: decide it (once), then write its report
+/// outside the lock and within [`ENDING_WRITE_LIMIT`]. A failed or late report is said on stderr, with the ending's kind.
+/// Returns the ending that holds, whose exit status is the controller's.
+pub fn end(state: &SharedRunState, kind: Kind, reason: Option<String>, exit_code: i32) -> Ended {
+    end_within(state, kind, reason, exit_code, ENDING_WRITE_LIMIT)
+}
+
+fn end_within(
+    state: &SharedRunState,
+    kind: Kind,
+    reason: Option<String>,
+    exit_code: i32,
+    limit: std::time::Duration,
+) -> Ended {
+    let Some(ending) = decide(state, kind, reason, exit_code) else {
+        let held = decided(state).expect("decided");
+        return Ended {
+            kind: held.kind,
+            exit_code: held.exit_code,
+            written: false,
+        };
+    };
+    let dir = lock(state).dir.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let report = ending.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(write_report(&dir, report));
+    });
+    let written = match rx.recv_timeout(limit) {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            eprintln!(
+                "Failed to write the report of the run's ending ({}): {e:#}",
+                kind.name()
+            );
+            false
+        }
+        Err(_) => {
+            eprintln!(
+                "The report of the run's ending ({}) was not written within {} s",
+                kind.name(),
+                limit.as_secs_f64()
+            );
+            false
+        }
+    };
+    Ended {
+        kind,
+        exit_code: ending.exit_code,
+        written,
+    }
+}
+
+/// Every file under `dir`, relative to it, in order (the ending's own file left out)
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(dir) {
+                let rel = rel.to_string_lossy().into_owned();
+                if rel != ENDING_FILE {
+                    files.push(rel);
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The first line of STATUS for `e`
+fn status_line(e: &RunEnding) -> String {
+    if e.complete {
+        format!("{STATUS_LINE_PREFIX}{STATUS_SUCCESS}")
+    } else {
         format!(
-            "TEST STATUS: {}\nTimestamp: {}\n",
-            if ending.complete {
-                "SUCCESS"
-            } else {
-                "FAILURE"
-            },
+            "{STATUS_LINE_PREFIX}{STATUS_FAILURE} ({}, results incomplete)",
+            e.kind.name()
+        )
+    }
+}
+
+/// Write the report of a decided ending: `run_ending.json` (never a second one), its section of `STATUS.txt` (whose
+/// first line then states the outcome), and, when the run did not complete, the marks of incomplete results.
+fn write_report(dir: &Path, mut ending: RunEnding) -> Result<()> {
+    if ending.complete {
+        mark_metadata(dir, &ending)?;
+    } else {
+        mark_incomplete(dir, &ending)?;
+    }
+    ending.results_so_far = files_under(dir);
+    let path = dir.join(ENDING_FILE);
+    let text = serde_json::to_string_pretty(&ending).context("the run's ending")? + "\n";
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("cannot write {} (once only)", path.display()))?;
+        f.write_all(text.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    let status = dir.join(STATUS_FILE);
+    let old = std::fs::read_to_string(&status).unwrap_or_else(|_| {
+        format!(
+            "{}\nTimestamp: {}\n",
+            status_line(&ending),
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
         )
     });
-    text.push_str(&section(&ending));
+    // The first line states the final outcome, whatever the run wrote there.
+    let rest = match old.split_once('\n') {
+        Some((first, rest)) if first.starts_with(STATUS_LINE_PREFIX) => rest.to_string(),
+        _ => old,
+    };
+    let text = format!("{}\n{rest}{}", status_line(&ending), section(&ending));
     std::fs::write(&status, text).with_context(|| format!("cannot write {}", status.display()))?;
-    Ok(ending)
+    Ok(())
+}
+
+/// `metadata.json`, if there, says whether the run completed and how it ended.
+fn mark_metadata(dir: &Path, e: &RunEnding) -> Result<()> {
+    let path = dir.join("metadata.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("cannot read {}", path.display()))?;
+    if let Some(o) = meta.as_object_mut() {
+        o.insert("complete".into(), e.complete.into());
+        o.insert("ending".into(), e.kind.name().into());
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&meta)? + "\n")
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The results of a run that did not complete say so: the metadata, and a last line of every results TSV of the folder.
+fn mark_incomplete(dir: &Path, e: &RunEnding) -> Result<()> {
+    mark_metadata(dir, e)?;
+    let mark = format!(
+        "{INCOMPLETE_TSV_MARK}: the run ended as {} in phase {:?}; these results do not cover the whole run\n",
+        e.kind.name(),
+        e.phase
+    );
+    for name in files_under(dir) {
+        if !name.ends_with(".tsv") || name.contains('/') {
+            continue;
+        }
+        let path = dir.join(&name);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.contains(INCOMPLETE_TSV_MARK) {
+            continue;
+        }
+        let sep = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(format!("{sep}{mark}").as_bytes()))
+            .with_context(|| format!("cannot mark {} incomplete", path.display()))?;
+    }
+    Ok(())
 }
 
 fn section(e: &RunEnding) -> String {
-    let mut t = String::from("\n=== How the run ended ===\n");
-    t.push_str(&format!("Ending: {:?} (in phase {:?})\n", e.kind, e.phase));
+    let mut t = format!("\n{ENDING_SECTION}\n");
+    t.push_str(&format!(
+        "Ending: {} (in phase {:?})\n",
+        e.kind.name(),
+        e.phase
+    ));
     t.push_str(&format!(
         "Started: {}\nEnded: {}\n",
         e.started_at, e.ended_at
@@ -223,6 +438,14 @@ fn section(e: &RunEnding) -> String {
 mod tests {
     use super::*;
 
+    fn read_json(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(ENDING_FILE)).unwrap()).unwrap()
+    }
+
+    fn status(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap()
+    }
+
     #[test]
     fn an_ending_says_how_when_why_and_who() {
         let dir = tempfile::tempdir().unwrap();
@@ -230,27 +453,28 @@ mod tests {
         let state = RunState::new(dir.path(), &["a".to_string(), "b".to_string()]);
         set_phase(&state, Phase::Ping);
         set_agent(&state, "b", "runs build src-1, not the controller's");
-        let e = write(
+        let e = end(
             &state,
             Kind::BuildRefused,
             Some("agents of another build".into()),
             1,
-        )
-        .unwrap();
-        assert!(!e.complete && state.lock().unwrap().ended);
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join(ENDING_FILE)).unwrap())
-                .unwrap();
+        );
+        assert!(e.written && e.exit_code == 1);
+        assert!(!decided(&state).unwrap().complete);
+        let json = read_json(dir.path());
         assert_eq!(
             (json["kind"].as_str(), json["phase"].as_str()),
             (Some("build_refused"), Some("ping"))
         );
         assert_eq!(json["agents"]["a"], "not reached yet");
         assert_eq!(json["results_so_far"][0], "config.yaml");
-        let status = std::fs::read_to_string(dir.path().join(STATUS_FILE)).unwrap();
-        assert!(status.starts_with("TEST STATUS: FAILURE"), "{status}");
+        let status = status(dir.path());
         assert!(
-            status.contains("Ending: BuildRefused (in phase Ping)")
+            status.starts_with("TEST STATUS: FAILURE (build_refused"),
+            "{status}"
+        );
+        assert!(
+            status.contains("Ending: build_refused (in phase Ping)")
                 && status.contains("INCOMPLETE"),
             "{status}"
         );
@@ -263,8 +487,8 @@ mod tests {
         std::fs::write(dir.path().join(STATUS_FILE), "TEST STATUS: SUCCESS\nmore\n").unwrap();
         let state = RunState::new(dir.path(), &[]);
         set_phase(&state, Phase::Post);
-        write(&state, Kind::Complete, None, 0).unwrap();
-        let status = std::fs::read_to_string(dir.path().join(STATUS_FILE)).unwrap();
+        end(&state, Kind::Complete, None, 0);
+        let status = status(dir.path());
         assert!(
             status.starts_with("TEST STATUS: SUCCESS\nmore\n")
                 && status.contains("Results: complete"),
@@ -272,35 +496,179 @@ mod tests {
         );
     }
 
+    /// Review of B-006, point 5: never SUCCESS above an ending that is not complete.
     #[test]
-    fn errors_are_named_by_their_phase_and_text() {
+    fn the_first_line_of_status_states_the_final_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATUS_FILE), "TEST STATUS: SUCCESS\nmore\n").unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        set_phase(&state, Phase::Post);
+        end(&state, Kind::Interrupted, Some("SIGINT".into()), 130);
+        let status = status(dir.path());
+        assert!(
+            status.starts_with("TEST STATUS: FAILURE (interrupted, results incomplete)\nmore\n"),
+            "{status}"
+        );
+    }
+
+    /// Review of B-006, point 1: of endings that race, one is decided, written once, and its exit status is everyone's.
+    #[test]
+    fn endings_that_race_make_one() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let state = RunState::new(dir.path(), &[]);
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let state = Arc::clone(&state);
+                    std::thread::spawn(move || {
+                        if i % 2 == 0 {
+                            end(&state, Kind::Complete, None, 0)
+                        } else {
+                            end(&state, Kind::Interrupted, Some("SIGINT".into()), 130)
+                        }
+                    })
+                })
+                .collect();
+            let ends: Vec<Ended> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(ends.iter().filter(|e| e.written).count(), 1);
+            let code = ends[0].exit_code;
+            assert!(ends.iter().all(|e| e.exit_code == code));
+            let json = read_json(dir.path());
+            assert_eq!(json["exit_code"].as_i64(), Some(i64::from(code)));
+            assert_eq!(status(dir.path()).matches(ENDING_SECTION).count(), 1);
+        }
+    }
+
+    /// A second ending is refused: the first holds.
+    #[test]
+    fn a_second_ending_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        set_phase(&state, Phase::Post);
+        end(&state, Kind::Complete, None, 0);
+        let second = end(&state, Kind::Interrupted, None, 130);
         assert_eq!(
-            classify(Phase::Ping, "Cannot reach agent a"),
+            (second.kind, second.exit_code, second.written),
+            (Kind::Complete, 0, false)
+        );
+        assert_eq!(read_json(dir.path())["kind"], "complete");
+        assert_eq!(status(dir.path()).matches(ENDING_SECTION).count(), 1);
+    }
+
+    /// Review of B-006, point 4: a report that cannot be written does not change the exit status.
+    #[test]
+    fn a_report_that_cannot_be_written_keeps_the_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(&dir.path().join("gone"), &[]);
+        let e = end(&state, Kind::Interrupted, None, 130);
+        assert_eq!((e.exit_code, e.written), (130, false));
+    }
+
+    /// A report that takes too long does not hold up the ending.
+    #[test]
+    fn a_late_report_does_not_hold_up_the_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        let e = end_within(&state, Kind::Error, None, 1, std::time::Duration::ZERO);
+        assert_eq!(e.exit_code, 1);
+    }
+
+    /// Review of B-006, point 5: a complete ending whose exit status is not 0 (an engine replay's verdict) is not
+    /// complete results.
+    #[test]
+    fn a_complete_run_with_a_failing_exit_status_is_not_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RunState::new(dir.path(), &[]);
+        set_phase(&state, Phase::Post);
+        end(&state, Kind::Complete, None, 3);
+        assert_eq!(read_json(dir.path())["complete"], false);
+    }
+
+    /// Review of B-006, point 5: the agents' files are among the results so far, and an incomplete run marks its
+    /// results and its metadata.
+    #[test]
+    fn an_incomplete_run_marks_its_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(d.join("agents/a1")).unwrap();
+        std::fs::write(d.join("agents/a1/results.tsv"), "h\n1\n").unwrap();
+        std::fs::write(d.join("results.tsv"), "h\n1\n").unwrap();
+        std::fs::write(d.join("01_x_results.tsv"), "h\n1").unwrap();
+        std::fs::write(d.join("metadata.json"), "{\"end_time\": \"t\"}").unwrap();
+        let state = RunState::new(d, &[]);
+        set_phase(&state, Phase::Run);
+        end(&state, Kind::HostLost, None, 1);
+        let json = read_json(d);
+        assert!(
+            json["results_so_far"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "agents/a1/results.tsv"),
+            "{json}"
+        );
+        for f in ["results.tsv", "01_x_results.tsv"] {
+            let text = std::fs::read_to_string(d.join(f)).unwrap();
+            assert!(
+                text.ends_with("these results do not cover the whole run\n")
+                    && text.contains("\n# INCOMPLETE: the run ended as host_lost"),
+                "{f}: {text}"
+            );
+        }
+        assert!(!std::fs::read_to_string(d.join("agents/a1/results.tsv"))
+            .unwrap()
+            .contains(INCOMPLETE_TSV_MARK));
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            (meta["complete"].as_bool(), meta["ending"].as_str()),
+            (Some(false), Some("host_lost"))
+        );
+    }
+
+    /// Review of B-006, point 6: an error is named by the kind it carries, else by its phase; never by its text.
+    #[test]
+    fn errors_are_named_by_their_kind_and_phase() {
+        let plain = |t: &str| anyhow::anyhow!(t.to_string());
+        assert_eq!(
+            classify(Phase::Ping, &plain("Cannot reach agent a")),
             Kind::Unreachable
         );
         assert_eq!(
-            classify(Phase::Ping, "agents of another build than the controller's"),
+            classify(
+                Phase::Ping,
+                &ending_error(Kind::BuildRefused, "another build")
+            ),
             Kind::BuildRefused
         );
         assert_eq!(
-            classify(Phase::Preflight, "pre-flight failed"),
+            classify(Phase::Preflight, &plain("pre-flight failed")),
             Kind::PreflightFailed
         );
         assert_eq!(
-            classify(Phase::Startup, "did not send READY"),
+            classify(Phase::Startup, &plain("did not send READY")),
             Kind::StartupFailed
         );
         assert_eq!(
-            classify(Phase::Startup, "Interrupted by SIGINT"),
+            classify(Phase::Startup, &ending_error(Kind::Interrupted, "SIGINT")),
             Kind::Interrupted
         );
         assert_eq!(
-            classify(Phase::Run, "Agent a stream error: lost"),
+            classify(
+                Phase::Run,
+                &ending_error(Kind::HostLost, "a: stream error").context("more")
+            ),
             Kind::HostLost
         );
+        // Words in an error's text decide nothing
         assert_eq!(
-            classify(Phase::Run, "Execute stage failed"),
+            classify(Phase::Run, &plain("S3 GET: connection reset by peer")),
             Kind::AgentFailed
+        );
+        assert_eq!(
+            classify(Phase::Setup, &plain("read: interrupted system call")),
+            Kind::Error
         );
     }
 }

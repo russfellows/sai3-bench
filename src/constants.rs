@@ -276,9 +276,48 @@ pub const JOB_STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// How often a job that has not stopped yet says what it is waiting for
 pub const JOB_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The exit status of a controller interrupted (Ctrl-C, SIGTERM) before or after the run, as a shell gives a program
-/// ended by SIGINT (B-006)
+/// The exit status of a controller interrupted (Ctrl-C, SIGTERM, SIGHUP) in any phase, as a shell gives a program ended
+/// by SIGINT (B-006)
 pub const CONTROLLER_INTERRUPTED_EXIT: i32 = 130;
+
+/// The exit status of a controller whose run panicked, as Rust gives a program that panics (B-006)
+pub const CONTROLLER_CRASHED_EXIT: i32 = 101;
+
+/// The file of a run's ending in its results folder (B-006)
+pub const ENDING_FILE: &str = "run_ending.json";
+
+/// The status file of a results folder; its first line is `STATUS_LINE_PREFIX` and the outcome
+pub const STATUS_FILE: &str = "STATUS.txt";
+pub const STATUS_LINE_PREFIX: &str = "TEST STATUS: ";
+pub const STATUS_SUCCESS: &str = "SUCCESS";
+pub const STATUS_FAILURE: &str = "FAILURE";
+
+/// The heading of the section of `STATUS_FILE` that says how the run ended
+pub const ENDING_SECTION: &str = "=== How the run ended ===";
+
+/// The line added to every results TSV of a run that did not complete
+pub const INCOMPLETE_TSV_MARK: &str = "# INCOMPLETE";
+
+/// How long writing the report of a run's ending may take; past it the controller says so and exits as the ending says
+pub const ENDING_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the cleanup of agents deployed over SSH may take when a run ends
+pub const DEPLOY_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// For tests of the whole program only (feature `test-hooks`): the controller does something chosen, at a chosen point,
+/// and leaves a file `HOOK.reached` in its working folder when it gets there.
+pub const CONTROLLER_HOOK_ENV: &str = "SAI3_TEST_ONLY_CONTROLLER_HOOK";
+/// Pause in the post-processing, after the results are written
+pub const HOOK_PAUSE_IN_POST: &str = "pause_in_post";
+/// A cleanup after a stop that takes very long
+pub const HOOK_SLOW_CLEANUP: &str = "slow_cleanup";
+/// A panic in the run's main future, once the run has begun
+pub const HOOK_PANIC_IN_RUN: &str = "panic_in_run";
+/// A panic in a task of the run, once the run has begun
+pub const HOOK_PANIC_IN_TASK: &str = "panic_in_task";
+/// How long the pause and the slow cleanup of the test hooks last
+pub const HOOK_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+pub const HOOK_SLOW_CLEANUP_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A controller fails an agent with storage operations under way and none ended for longer than the operation time
 /// limit plus this margin (seconds; B-005)

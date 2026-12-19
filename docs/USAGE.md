@@ -965,10 +965,29 @@ Every ending finishes the results folder with a report of how the run ended: `ru
 `STATUS.txt` ("How the run ended"). They say what kind of ending it was (`complete`, `agent_failed`, `host_lost`,
 `build_refused`, `unreachable`, `preflight_failed`, `startup_failed`, `interrupted`, `error`), in which phase (setup,
 connect, ping, pre-flight, startup, run, post-processing), when the run started and ended, why, what was last known
-of each agent, and which files exist so far, marked incomplete unless the run finished. The controller prints where
-the folder is. The exit status stays as it was: 0 for a complete run, the engine replay's own status (3, 4, 1) after
-an engine replay, 1 for a failed run, and 130 for Ctrl-C or SIGTERM before startup or after the run (during startup
-and the run, Ctrl-C stops the agents first and exits with 1).
+of each agent, and which files exist so far (the agents' files under `agents/` included), marked incomplete unless
+the run finished. The controller prints where the folder is.
+
+The ending is decided once: the first cause wins, and the report is written once (one `run_ending.json`, one "How the
+run ended" section). A run that has finished stays complete if Ctrl-C comes while its results are written. When a run
+does not complete, the first line of `STATUS.txt` says so (`TEST STATUS: FAILURE (KIND, results incomplete)`, never
+SUCCESS), `metadata.json` has `"complete": false`, the ending's kind and the end time, and every results TSV of the
+folder ends with a line `# INCOMPLETE: ...`. A complete engine replay whose exit status is not 0 is not complete either.
+
+Exit statuses:
+
+| Status | Ending |
+|---|---|
+| 0 | complete |
+| 3, 4, 1 | an engine replay's own verdict |
+| 1 | a failed run (an agent failed, a host was lost, a refused build, ...) |
+| 130 | Ctrl-C, SIGTERM or SIGHUP, in every phase |
+| 101 | the controller crashed (a panic), with its report |
+
+From the moment the agents' workload streams open, a signal first stops the agents (an abort, a few seconds at most),
+then writes the ending. Agents deployed over SSH are cleaned up at every ending, within 60 s; a second signal during
+the cleanup skips the rest of it and the ending is written at once. If the report itself cannot be written within
+10 s, the controller says so on stderr and still exits with the ending's status.
 
 ## Specifying Agents (v0.7.12+)
 

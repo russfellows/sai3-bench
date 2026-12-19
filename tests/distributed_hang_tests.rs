@@ -276,9 +276,14 @@ impl Ctl {
     }
 
     fn spawn(args: &[&str], cwd: &Path) -> Ctl {
+        Self::spawn_env(args, cwd, &[])
+    }
+
+    fn spawn_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Ctl {
         std::fs::create_dir_all(cwd).unwrap();
         let mut child = Command::new(assert_cmd::cargo::cargo_bin!("sai3bench-ctl"))
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(cwd)
             .env("TMPDIR", cwd)
             .stdin(Stdio::null())
@@ -684,6 +689,11 @@ fn single_prepare_stage_job_completes() {
 
 /// Start a long execute stage and wait until the agent is running it.
 fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
+    start_long_stage_env(extra, &[])
+}
+
+/// [`start_long_stage`] with `env` for the controller
+fn start_long_stage_env(extra: &str, env: &[(&str, &str)]) -> (TempDir, Agent, Ctl) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path().to_path_buf();
     let data = work.join("data");
@@ -698,7 +708,7 @@ fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
         &exec(1, 120),
         extra,
     );
-    let ctl = Ctl::spawn(
+    let ctl = Ctl::spawn_env(
         &[
             "run",
             "--config",
@@ -707,6 +717,7 @@ fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
             "0",
         ],
         &ctl_cwd(&agent, "long"),
+        env,
     );
     let t0 = Instant::now();
     while !agent.agent_log().contains("Executing EXECUTE stage") {
@@ -767,6 +778,7 @@ mod fake_agent {
     use sai3_bench::pb::iobench::agent_server::{Agent as AgentRpc, AgentServer};
     use sai3_bench::pb::iobench::*;
     use std::pin::Pin;
+    use std::sync::Arc;
     use tokio_stream::{Stream, StreamExt};
     use tonic::{Request, Response, Status};
 
@@ -820,7 +832,8 @@ mod fake_agent {
 
     type Out = Pin<Box<dyn Stream<Item = Result<LiveStats, Status>> + Send>>;
 
-    struct Fake(Behaviour);
+    /// The behaviour, and how many aborts the fake was sent
+    struct Fake(Behaviour, Arc<std::sync::atomic::AtomicUsize>);
 
     fn ready() -> LiveStats {
         LiveStats {
@@ -866,6 +879,7 @@ mod fake_agent {
             Err(Status::unimplemented("fake"))
         }
         async fn abort_workload(&self, _: Request<Empty>) -> Result<Response<Empty>, Status> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Response::new(Empty {}))
         }
         type ExecuteWorkloadStream = Out;
@@ -959,6 +973,8 @@ mod fake_agent {
     /// Runs until dropped. The port is known before this returns (the socket is bound once).
     pub struct FakeAgent {
         pub port: u16,
+        /// Aborts the fake was sent
+        pub aborts: Arc<std::sync::atomic::AtomicUsize>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -967,6 +983,8 @@ mod fake_agent {
         pub fn start(behaviour: Behaviour) -> FakeAgent {
             let (tx_port, rx_port) = std::sync::mpsc::channel();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let aborts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&aborts);
             let thread = std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -978,7 +996,7 @@ mod fake_agent {
                     tx_port.send(listener.local_addr().unwrap().port()).unwrap();
                     let incoming = tonic::transport::server::TcpIncoming::from(listener);
                     let _ = tonic::transport::Server::builder()
-                        .add_service(AgentServer::new(Fake(behaviour)))
+                        .add_service(AgentServer::new(Fake(behaviour, counted)))
                         .serve_with_incoming_shutdown(incoming, async {
                             let _ = stopped.await;
                         })
@@ -988,6 +1006,7 @@ mod fake_agent {
             });
             FakeAgent {
                 port: rx_port.recv().unwrap(),
+                aborts,
                 stop: Some(stop),
                 thread: Some(thread),
             }
@@ -3704,8 +3723,9 @@ fn a_stage_past_its_time_limit_fails() {
 // B-006: a report in every ending
 // ---------------------------------------------------------------------------------------
 
-/// Every test of B-006 ends within this.
-const B006_LIMIT: Duration = Duration::from_secs(120);
+/// Every test of B-006 ends within this: the slowest ending (a startup that waits its 3 s for READY, an abort of 2 s, a
+/// cleanup cut short) needs well under it.
+const B006_LIMIT: Duration = Duration::from_secs(60);
 
 /// The ending a run wrote (`run_ending.json` in its results folder under `cwd`), and its STATUS.txt
 fn ending_under(cwd: &Path) -> Option<(serde_json::Value, String)> {
@@ -3748,6 +3768,13 @@ fn assert_ending(
         status.contains("How the run ended") && status.contains("INCOMPLETE"),
         "{status}"
     );
+    assert_one_ending(&status);
+    // Review of B-006, point 5: the first line states the final outcome
+    let first = status.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("TEST STATUS: FAILURE") && first.contains(kind),
+        "{status}"
+    );
     assert!(text.contains("Results saved to:"), "{text}");
     assert_eq!(
         json["exit_code"].as_i64(),
@@ -3757,12 +3784,31 @@ fn assert_ending(
     json
 }
 
+/// Exactly one report of the ending (review of B-006, point 1)
+fn assert_one_ending(status: &str) {
+    assert_eq!(
+        status.matches("=== How the run ended ===").count(),
+        1,
+        "{status}"
+    );
+}
+
 /// A job against one fake agent; with `interrupt`, Ctrl-C after that long. The folder is kept for the checks.
 fn fake_run(
     behaviour: fake_agent::Behaviour,
     extra: &str,
     interrupt: Option<Duration>,
 ) -> (TempDir, Output, PathBuf) {
+    let (tmp, out, cwd, _) = fake_run_counting(behaviour, extra, interrupt);
+    (tmp, out, cwd)
+}
+
+/// [`fake_run`], also giving how many aborts the fake agent was sent
+fn fake_run_counting(
+    behaviour: fake_agent::Behaviour,
+    extra: &str,
+    interrupt: Option<Duration>,
+) -> (TempDir, Output, PathBuf, usize) {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path();
     let data = work.join("data");
@@ -3794,7 +3840,8 @@ fn fake_run(
         ctl.signal(libc::SIGINT);
     }
     let out = ctl.finish(B006_LIMIT, String::new);
-    (tmp, out, cwd)
+    let aborts = fake.aborts.load(std::sync::atomic::Ordering::SeqCst);
+    (tmp, out, cwd, aborts)
 }
 
 /// B-006: a refused build writes its ending.
@@ -3895,7 +3942,8 @@ fn ctrl_c_during_the_run_writes_its_ending() {
     let cwd = ctl_cwd(&agent, "long");
     ctl.signal(libc::SIGINT);
     let out = ctl.finish(B006_LIMIT, || agent.agent_log());
-    assert!(!out.status.success());
+    // Review of B-006, point 6: Ctrl-C ends with 130 in every phase
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
     assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
 }
 
@@ -3915,4 +3963,268 @@ fn a_host_lost_in_the_run_writes_its_ending() {
             .contains("agent-1"),
         "{json}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of B-006: one ending, decided once, in every phase and for every cause
+// ---------------------------------------------------------------------------------------
+
+/// Wait until the controller in `cwd` has reached the test hook `hook` (it leaves a file there).
+fn wait_for_hook(cwd: &Path, hook: &str) {
+    let marker = cwd.join(format!("{hook}.reached"));
+    let t0 = Instant::now();
+    while !marker.exists() {
+        assert!(
+            t0.elapsed() < B006_LIMIT,
+            "the controller never reached {hook}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A run that finishes writes a complete ending, with SUCCESS on the first line of STATUS and the metadata finished.
+#[test]
+fn a_complete_run_writes_its_ending() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        "",
+    );
+    let cwd = ctl_cwd(&agent, "complete");
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B006_LIMIT,
+        &[&agent],
+    );
+    assert!(out.status.success(), "{}", text_of(&out, &[&agent]));
+    let (json, status) = ending_under(&cwd).expect("an ending");
+    assert_eq!(
+        (json["kind"].as_str(), json["phase"].as_str()),
+        (Some("complete"), Some("post")),
+        "{json}"
+    );
+    assert_eq!(
+        (json["complete"].as_bool(), json["exit_code"].as_i64()),
+        (Some(true), Some(0)),
+        "{json}"
+    );
+    assert!(status.starts_with("TEST STATUS: SUCCESS"), "{status}");
+    assert_one_ending(&status);
+    let dir = results_dir(&out, &cwd);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("metadata.json")).unwrap()).unwrap();
+    assert!(
+        meta["end_time"].is_string() && meta["complete"] == true,
+        "{meta}"
+    );
+}
+
+/// An agent whose work fails ends the run as agent_failed, and every results file says the results are incomplete.
+#[test]
+// Needs the test hooks of the agent
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_failed_agent_writes_its_ending_and_marks_the_results_incomplete() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start_env(
+        &work.join("a1"),
+        "agent-1",
+        &[(sai3_bench::constants::NEVER_ANSWERS_ENV, "get:prepared-")],
+    );
+    let cfg = strict_job(&work.join("job.yaml"), &agent, &data, &exec(1, 30));
+    let cwd = ctl_cwd(&agent, "failed");
+    let out = run_ctl(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        B006_LIMIT,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", all_text(&out));
+    let json = assert_ending(&out, &cwd, "agent_failed", "run", "agent-1");
+    let dir = results_dir(&out, &cwd);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("metadata.json")).unwrap()).unwrap();
+    assert!(
+        meta["end_time"].is_string() && meta["complete"] == false,
+        "{meta}"
+    );
+    for tsv in json["results_so_far"].as_array().unwrap() {
+        let name = tsv.as_str().unwrap();
+        if name.ends_with(".tsv") && !name.starts_with("agents/") && name.contains("results") {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(text.contains("# INCOMPLETE"), "{name}:\n{text}");
+        }
+    }
+    assert!(
+        json["results_so_far"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().starts_with("agents/")),
+        "{json}"
+    );
+    wait_until_free(&agent, B006_LIMIT);
+}
+
+/// Ctrl-C in the startup (an agent that never says READY) aborts the agent and ends with 130.
+#[test]
+fn ctrl_c_in_the_startup_aborts_the_agents_and_writes_its_ending() {
+    let (_tmp, out, cwd, aborts) = fake_run_counting(
+        fake_agent::Behaviour::NoReady,
+        "  agent_ready_timeout: 60\n",
+        Some(Duration::from_secs(4)),
+    );
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    assert_ending(&out, &cwd, "interrupted", "startup", "agent-1");
+    assert!(
+        aborts >= 1,
+        "the agent was not told to abort:\n{}",
+        all_text(&out)
+    );
+}
+
+/// Ctrl-C after the run has finished (while its results are written) leaves it complete, with one ending.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn ctrl_c_after_the_run_keeps_it_complete() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    std::fs::create_dir(&data).unwrap();
+    make_objects(&data);
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &specs(&[&agent]),
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+        "",
+    );
+    let cwd = ctl_cwd(&agent, "post");
+    let ctl = Ctl::spawn_env(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
+        &cwd,
+        &[(
+            sai3_bench::constants::CONTROLLER_HOOK_ENV,
+            sai3_bench::constants::HOOK_PAUSE_IN_POST,
+        )],
+    );
+    wait_for_hook(&cwd, sai3_bench::constants::HOOK_PAUSE_IN_POST);
+    ctl.signal(libc::SIGINT);
+    let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+    assert_eq!(out.status.code(), Some(0), "{}", all_text(&out));
+    let (json, status) = ending_under(&cwd).expect("an ending");
+    assert_eq!(
+        (json["kind"].as_str(), json["complete"].as_bool()),
+        (Some("complete"), Some(true)),
+        "{json}"
+    );
+    assert!(status.starts_with("TEST STATUS: SUCCESS"), "{status}");
+    assert_one_ending(&status);
+}
+
+/// SIGTERM and SIGHUP end a run like Ctrl-C.
+#[test]
+fn sigterm_and_sighup_end_the_run_like_ctrl_c() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let (_tmp, agent, ctl) = start_long_stage("");
+        let cwd = ctl_cwd(&agent, "long");
+        ctl.signal(signal);
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert_eq!(
+            out.status.code(),
+            Some(130),
+            "signal {signal}: {}",
+            all_text(&out)
+        );
+        assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
+    }
+}
+
+/// A second Ctrl-C while the stopped run cleans up skips the rest of the cleanup and writes the ending at once.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_second_ctrl_c_during_cleanup_writes_the_ending_at_once() {
+    let (_tmp, agent, ctl) = start_long_stage_env(
+        "",
+        &[(
+            sai3_bench::constants::CONTROLLER_HOOK_ENV,
+            sai3_bench::constants::HOOK_SLOW_CLEANUP,
+        )],
+    );
+    let cwd = ctl_cwd(&agent, "long");
+    ctl.signal(libc::SIGINT);
+    wait_for_hook(&cwd, sai3_bench::constants::HOOK_SLOW_CLEANUP);
+    let second = Instant::now();
+    ctl.signal(libc::SIGINT);
+    let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+    assert!(
+        second.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        second.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(130), "{}", all_text(&out));
+    let json = assert_ending(&out, &cwd, "interrupted", "run", "agent-1");
+    assert!(
+        json["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cleanup"),
+        "{json}"
+    );
+}
+
+/// A panic in the run, in its main future or in one of its tasks, ends it as crashed, with a report.
+#[test]
+#[cfg_attr(not(feature = "test-hooks"), ignore)]
+fn a_panic_ends_the_run_as_crashed() {
+    for hook in [
+        sai3_bench::constants::HOOK_PANIC_IN_RUN,
+        sai3_bench::constants::HOOK_PANIC_IN_TASK,
+    ] {
+        let (_tmp, agent, ctl) =
+            start_long_stage_env("", &[(sai3_bench::constants::CONTROLLER_HOOK_ENV, hook)]);
+        let cwd = ctl_cwd(&agent, "long");
+        let out = ctl.finish(B006_LIMIT, || agent.agent_log());
+        assert_eq!(
+            out.status.code(),
+            Some(sai3_bench::constants::CONTROLLER_CRASHED_EXIT),
+            "{hook}: {}",
+            all_text(&out)
+        );
+        assert_ending(&out, &cwd, "crashed", "run", "agent-1");
+        wait_until_free(&agent, B006_LIMIT);
+    }
 }

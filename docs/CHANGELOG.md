@@ -69,8 +69,14 @@ All notable changes to sai3-bench are documented in this file.
 - **A report in every ending** (B-006): a refused build, an agent unreachable at the start, a failed pre-flight, a
   startup failure or timeout, Ctrl-C at any point and a host lost in the middle of a run now finish the results folder
   too: `run_ending.json` and a section of STATUS.txt say how, when and why the run ended, which agents were involved
-  and what results exist so far, marked incomplete. Exit statuses are unchanged; Ctrl-C before startup or after the
-  run exits with 130. See "How a distributed run ends" in docs/USAGE.md.
+  and what results exist so far (the agents' files included), marked incomplete. The ending is decided once and
+  written once, and the exit status is the decided ending's: a run that has finished stays complete when Ctrl-C comes
+  while its results are written. Ctrl-C, SIGTERM and SIGHUP end a run with 130 in every phase (it was 1 during the
+  startup and the run), and stop the agents first from the moment their streams open; a second signal during the
+  cleanup of deployed agents skips the rest of it, and that cleanup has a time limit. A panic ends a run as `crashed`
+  (101), with its report. When a run does not complete, the first line of STATUS.txt says so (never SUCCESS), and
+  `metadata.json` (`complete`, `ending`, the end time) and a last `# INCOMPLETE` line of every results TSV mark its
+  results. See "How a distributed run ends" in docs/USAGE.md.
 - **No run hangs on an operation that never returns** (B-005): every storage operation has a time limit
   (`op_timeout_secs`, 300 s by default, replacing the fixed 120 s of the workload) and fails past it, naming itself and
   its object; a stage's `timeout_secs` is enforced; a stopped job cuts off what does not end within 10 s and the agent

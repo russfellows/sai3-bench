@@ -178,6 +178,11 @@ impl ResultsDir {
         Ok(())
     }
 
+    /// The metadata is finished (its end time set)
+    pub fn is_finalized(&self) -> bool {
+        self.metadata.end_time.is_some()
+    }
+
     /// Finalize the results directory (write final metadata)
     pub fn finalize(&mut self, duration_secs: f64) -> Result<()> {
         self.metadata.finalize(duration_secs);
