@@ -7,6 +7,16 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.9.6] - 2026-12-18
+
+### Dependencies
+
+- **s3dlio v0.10.4** (was v0.10.2). `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request: `path` is the default,
+  `virtual` and `auto` are accepted, and any other value is an error at the first S3 operation. So
+  `AWS_S3_ADDRESSING_STYLE=virtual` now works for S3 targets. The controller already forwards every `AWS_*` variable to
+  the agents, so setting it on the controller also covers distributed runs. `Cargo.lock` also drops two `itertools`
+  versions and moves `socket2` and `windows-sys`, all transitive.
+
 ## [0.9.4] - 2026-12-18
 
 ### Added

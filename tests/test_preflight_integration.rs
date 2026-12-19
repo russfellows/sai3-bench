@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 
 // Import proto types
 pub mod pb {
+    // tonic-generated code returns tonic::Status (large) in Result; not ours to change
+    #[allow(clippy::result_large_err)]
     pub mod iobench {
         include!("../src/pb/iobench.rs");
     }

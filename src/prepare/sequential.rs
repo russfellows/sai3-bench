@@ -262,7 +262,12 @@ pub(crate) async fn prepare_sequential(
 
                     for i in 0..spec.count {
                         let key = if config.key_prefix_shards > 0 {
-                            format!("{:02x}/{}-{:08}.dat", i % config.key_prefix_shards as u64, prefix, i)
+                            format!(
+                                "{:02x}/{}-{:08}.dat",
+                                i % config.key_prefix_shards as u64,
+                                prefix,
+                                i
+                            )
                         } else {
                             format!("{}-{:08}.dat", prefix, i)
                         };
@@ -428,7 +433,12 @@ pub(crate) async fn prepare_sequential(
                             continue;
                         }
                         let key = if config.key_prefix_shards > 0 {
-                            format!("{:02x}/{}-{:08}.dat", idx % config.key_prefix_shards as u64, prefix, idx)
+                            format!(
+                                "{:02x}/{}-{:08}.dat",
+                                idx % config.key_prefix_shards as u64,
+                                prefix,
+                                idx
+                            )
                         } else {
                             format!("{}-{:08}.dat", prefix, idx)
                         };
@@ -493,7 +503,7 @@ pub(crate) async fn prepare_sequential(
                         let put_start = Instant::now();
 
                         let put_result = retry_with_backoff(
-                            &format!("PUT {}", &uri_clone),
+                            &format!("PUT {}", uri_clone),
                             &retry_config,
                             || {
                                 let store_ref = store.clone();

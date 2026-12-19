@@ -99,11 +99,16 @@ impl Agent {
         let t0 = Instant::now();
         loop {
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                eprintln!("agent exited early ({status}), new port\n{}", self.agent_log());
+                eprintln!(
+                    "agent exited early ({status}), new port\n{}",
+                    self.agent_log()
+                );
                 return false;
             }
             // Its own word first: another test's agent may have got the same port and answer there.
-            let says_so = self.agent_log().contains(&format!("on 127.0.0.1:{}", self.port))
+            let says_so = self
+                .agent_log()
+                .contains(&format!("on 127.0.0.1:{}", self.port))
                 && self.agent_log().contains("listening");
             if says_so && TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
                 return true;
@@ -345,7 +350,13 @@ fn run_ctl(args: &[&str], cwd: &Path, limit: Duration, agents: &[&Agent]) -> Out
 fn run_job(cfg: &Path, tag: &str, agents: &[&Agent]) -> Output {
     let cwd = ctl_cwd(agents[0], tag);
     run_ctl(
-        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
         &cwd,
         CTL_LIMIT,
         agents,
@@ -449,7 +460,11 @@ distributed:
         Duration::from_secs(30),
         &[&agent],
     );
-    assert!(conv.status.success(), "convert: {}", text_of(&conv, &[&agent]));
+    assert!(
+        conv.status.success(),
+        "convert: {}",
+        text_of(&conv, &[&agent])
+    );
     let converted = std::fs::read_to_string(&cfg).unwrap();
     assert!(
         converted.contains("preflight") && !converted.contains("\n  barrier_sync"),
@@ -473,7 +488,13 @@ fn two_agents_without_barrier_sync_complete() {
     let a2 = Agent::start(&work.join("a2"), "agent-2");
     let agents = [&a1, &a2];
     let stages = format!("{PREP}{}", exec(2, 1));
-    let cfg = write_cfg(&work.join("job.yaml"), &agents, &data, Barrier::None, &stages);
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &agents,
+        &data,
+        Barrier::None,
+        &stages,
+    );
     let out = run_job(&cfg, "two", &agents);
     assert_job_ok(&out, &agents);
     let tsvs = stage_tsvs(&results_dir(&out, &ctl_cwd(&a1, "two")));
@@ -495,7 +516,13 @@ fn rejected_stages_are_reported_with_the_agents_reason() {
         exec(1, 1),
         "    - {name: exec1, order: 2, type: execute, duration: 1s, completion: duration}\n"
     );
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, &stages);
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::None,
+        &stages,
+    );
     let t0 = Instant::now();
     let out = run_job(&cfg, "dup", &[&agent]);
     let text = text_of(&out, &[&agent]);
@@ -549,10 +576,19 @@ fn one_stage_job(barrier: Barrier, tag: &str) {
     agent.wait_idle_after(1);
 
     // Job 2 on the agent that already did a job: ONE execute stage.
-    let cfg1 = write_cfg(&work.join("job1.yaml"), &[&agent], &data, barrier, &exec(1, 1));
+    let cfg1 = write_cfg(
+        &work.join("job1.yaml"),
+        &[&agent],
+        &data,
+        barrier,
+        &exec(1, 1),
+    );
     let out = run_job(&cfg1, &format!("{tag}1"), &[&agent]);
     assert_job_ok(&out, &[&agent]);
-    assert_eq!(stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, &format!("{tag}1")))).len(), 1);
+    assert_eq!(
+        stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, &format!("{tag}1")))).len(),
+        1
+    );
 }
 
 #[test]
@@ -573,10 +609,19 @@ fn fresh_agent_one_stage(barrier: Barrier) {
     // Objects for the GET stage are made directly, no job is needed first.
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, barrier, &exec(1, 1));
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        barrier,
+        &exec(1, 1),
+    );
     let out = run_job(&cfg, "fresh", &[&agent]);
     assert_job_ok(&out, &[&agent]);
-    assert_eq!(stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, "fresh"))).len(), 1);
+    assert_eq!(
+        stage_tsvs(&results_dir(&out, &ctl_cwd(&agent, "fresh"))).len(),
+        1
+    );
 }
 
 #[test]
@@ -598,12 +643,24 @@ fn single_prepare_stage_job_completes() {
     let data = work.join("data");
     std::fs::create_dir(&data).unwrap();
     let agent = Agent::start(&work.join("a1"), "agent-1");
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, PREP);
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::None,
+        PREP,
+    );
     let out = run_job(&cfg, "prep", &[&agent]);
     assert_job_ok(&out, &[&agent]);
     let prepared = std::fs::read_dir(&data)
         .unwrap()
-        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("prepared-"))
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("prepared-")
+        })
         .count();
     assert_eq!(prepared, 6, "prepared objects");
 }
@@ -629,7 +686,13 @@ fn start_long_stage(extra: &str) -> (TempDir, Agent, Ctl) {
         extra,
     );
     let ctl = Ctl::spawn(
-        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
         &ctl_cwd(&agent, "long"),
     );
     let t0 = Instant::now();
@@ -866,7 +929,13 @@ fn run_against_fake(
     );
     let t0 = Instant::now();
     let out = run_ctl(
-        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
         &work.join("ctl"),
         limit,
         &[],
@@ -962,7 +1031,13 @@ fn second_job_right_after_the_first_is_accepted() {
     std::fs::create_dir(&data).unwrap();
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, &exec(1, 1));
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::None,
+        &exec(1, 1),
+    );
     assert_job_ok(&run_job(&cfg, "b1", &[&agent]), &[&agent]);
     let t0 = Instant::now();
     let out = run_job(&cfg, "b2", &[&agent]);
@@ -972,7 +1047,11 @@ fn second_job_right_after_the_first_is_accepted() {
         "second job refused:\n{}",
         agent.agent_log()
     );
-    assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        t0.elapsed()
+    );
 }
 
 /// A barrier is released as soon as the agent reports it: a 1 s job takes a few seconds
@@ -986,7 +1065,13 @@ fn a_short_job_is_not_held_back_by_a_start_countdown() {
     std::fs::create_dir(&data).unwrap();
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 1));
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::Enabled,
+        &exec(1, 1),
+    );
     let t0 = Instant::now();
     let out = run_job(&cfg, "fast", &[&agent]);
     let took = t0.elapsed();
@@ -1005,9 +1090,22 @@ fn controller_started_just_before_its_agent_waits_for_it() {
     make_objects(&data);
     let port = free_port();
     let spec = vec![(format!("127.0.0.1:{port}"), "agent-1".to_string())];
-    let cfg = write_cfg_for(&work.join("job.yaml"), &spec, &data, Barrier::Enabled, &exec(1, 1), "");
+    let cfg = write_cfg_for(
+        &work.join("job.yaml"),
+        &spec,
+        &data,
+        Barrier::Enabled,
+        &exec(1, 1),
+        "",
+    );
     let ctl = Ctl::spawn(
-        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
         &work.join("ctl"),
     );
     // Nothing listens on the port yet; the controller's first attempts are refused.
@@ -1042,7 +1140,9 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
         let t0 = Instant::now();
         let verdict = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                break Err(format!("agent exited early: {status} (port taken by another test)"));
+                break Err(format!(
+                    "agent exited early: {status} (port taken by another test)"
+                ));
             }
             if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)) {
                 c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1052,7 +1152,10 @@ fn agent_serves_on_the_socket_that_first_accepts_a_connection() {
                     .and_then(|_| c.read_exact(&mut buf));
                 break got.map_err(|e| format!("first connection was not served: {e}"));
             }
-            assert!(t0.elapsed() < Duration::from_secs(20), "agent did not listen");
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "agent did not listen"
+            );
         };
         unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
         let _ = child.wait();
@@ -1231,7 +1334,13 @@ fn agent_is_free_again_when_the_controller_leaves_during_validation() {
     let agent = Agent::start(&work.join("a1"), "agent-1");
 
     // A job whose validation lists 150 000 files.
-    let cfg = write_cfg(&work.join("slow.yaml"), &[&agent], &big, Barrier::None, &exec(1, 1));
+    let cfg = write_cfg(
+        &work.join("slow.yaml"),
+        &[&agent],
+        &big,
+        Barrier::None,
+        &exec(1, 1),
+    );
     let yaml = cfg_text(&cfg).replace(
         "path: \"prepared-*.dat\"",
         &format!("path: \"file://{}/prepared-*.dat\"", big.display()),
@@ -1243,7 +1352,13 @@ fn agent_is_free_again_when_the_controller_leaves_during_validation() {
 
     // Give the validation time to end, then a normal job must be accepted.
     std::thread::sleep(Duration::from_secs(4));
-    let cfg2 = write_cfg(&work.join("ok.yaml"), &[&agent], &small, Barrier::Enabled, &exec(1, 1));
+    let cfg2 = write_cfg(
+        &work.join("ok.yaml"),
+        &[&agent],
+        &small,
+        Barrier::Enabled,
+        &exec(1, 1),
+    );
     let out = run_job(&cfg2, "after-validation", &[&agent]);
     assert_job_ok(&out, &[&agent]);
     assert!(
@@ -1255,7 +1370,13 @@ fn agent_is_free_again_when_the_controller_leaves_during_validation() {
 
 /// An execute stage over data that is not there: the job fails at run time.
 fn failing_job_yaml(work: &Path, agent: &Agent, empty: &Path) -> String {
-    let cfg = write_cfg(&work.join("fail.yaml"), &[agent], empty, Barrier::None, &exec(1, 1));
+    let cfg = write_cfg(
+        &work.join("fail.yaml"),
+        &[agent],
+        empty,
+        Barrier::None,
+        &exec(1, 1),
+    );
     cfg_text(&cfg)
 }
 
@@ -1275,14 +1396,28 @@ fn agent_accepts_a_job_while_the_connection_of_a_failed_job_is_still_open() {
     let agent = Agent::start(&work.join("a1"), "agent-1");
 
     let mut a = Conn::open(&agent.address());
-    a.send(Command::Start, "agent-1", &failing_job_yaml(work, &agent, &empty));
+    a.send(
+        Command::Start,
+        "agent-1",
+        &failing_job_yaml(work, &agent, &empty),
+    );
     let err = a.until_status(3, Duration::from_secs(30));
     assert!(err.is_some(), "job A must fail:\n{}", agent.agent_log());
     // Connection A stays open. Job B must be accepted at once.
-    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 1));
+    let cfg = write_cfg(
+        &work.join("b.yaml"),
+        &[&agent],
+        &data,
+        Barrier::Enabled,
+        &exec(1, 1),
+    );
     let out = run_job(&cfg, "b-after-failed", &[&agent]);
     assert_job_ok(&out, &[&agent]);
-    assert!(!agent.agent_log().contains("Agent is busy"), "{}", agent.agent_log());
+    assert!(
+        !agent.agent_log().contains("Agent is busy"),
+        "{}",
+        agent.agent_log()
+    );
     a.close();
 }
 
@@ -1302,12 +1437,25 @@ fn a_failed_job_does_not_fail_the_job_that_follows_it() {
     let agent = Agent::start(&work.join("a1"), "agent-1");
 
     let mut a = Conn::open(&agent.address());
-    a.send(Command::Start, "agent-1", &failing_job_yaml(work, &agent, &empty));
-    assert!(a.until_status(3, Duration::from_secs(30)).is_some(), "job A must fail");
+    a.send(
+        Command::Start,
+        "agent-1",
+        &failing_job_yaml(work, &agent, &empty),
+    );
+    assert!(
+        a.until_status(3, Duration::from_secs(30)).is_some(),
+        "job A must fail"
+    );
     a.close();
 
     // Job B runs for longer than A's 5 s flush delay.
-    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 9));
+    let cfg = write_cfg(
+        &work.join("b.yaml"),
+        &[&agent],
+        &data,
+        Barrier::Enabled,
+        &exec(1, 9),
+    );
     let out = run_job(&cfg, "b-long", &[&agent]);
     assert_job_ok(&out, &[&agent]);
 }
@@ -1324,12 +1472,22 @@ fn an_aborted_job_does_not_reset_the_job_that_follows_it() {
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
 
-    let first = write_cfg(&work.join("a.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 2));
+    let first = write_cfg(
+        &work.join("a.yaml"),
+        &[&agent],
+        &data,
+        Barrier::Enabled,
+        &exec(1, 2),
+    );
     let mut a = Conn::open(&agent.address());
     a.send(Command::Start, "agent-1", &cfg_text(&first));
     let t0 = Instant::now();
     while !agent.agent_log().contains("Executing EXECUTE stage") {
-        assert!(t0.elapsed() < Duration::from_secs(60), "{}", agent.agent_log());
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{}",
+            agent.agent_log()
+        );
         let _ = a.next(Duration::from_millis(100));
     }
     a.abort_rpc(&agent.address());
@@ -1338,7 +1496,13 @@ fn an_aborted_job_does_not_reset_the_job_that_follows_it() {
     a.close();
 
     // Job B is still running 15 s after the abort.
-    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 13));
+    let cfg = write_cfg(
+        &work.join("b.yaml"),
+        &[&agent],
+        &data,
+        Barrier::Enabled,
+        &exec(1, 13),
+    );
     let out = run_job(&cfg, "after-abort", &[&agent]);
     assert_job_ok(&out, &[&agent]);
 }
@@ -1356,14 +1520,30 @@ fn a_connection_without_a_job_cannot_stop_the_running_job() {
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
 
-    let cfg = write_cfg(&work.join("b.yaml"), &[&agent], &data, Barrier::Enabled, &exec(1, 8));
+    let cfg = write_cfg(
+        &work.join("b.yaml"),
+        &[&agent],
+        &data,
+        Barrier::Enabled,
+        &exec(1, 8),
+    );
     let ctl = Ctl::spawn(
-        &["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"],
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ],
         &ctl_cwd(&agent, "running"),
     );
     let t0 = Instant::now();
     while !agent.agent_log().contains("Executing EXECUTE stage") {
-        assert!(t0.elapsed() < Duration::from_secs(60), "{}", agent.agent_log());
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{}",
+            agent.agent_log()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     // A stranger: no job of its own.
@@ -1375,7 +1555,9 @@ fn a_connection_without_a_job_cannot_stop_the_running_job() {
     // A second stranger whose START is refused (the agent is busy) and then goes away.
     let mut d = Conn::open(&agent.address());
     d.send(Command::Start, "agent-1", &cfg_text(&cfg));
-    let refused = d.until_status(3, Duration::from_secs(10)).expect("a refusal");
+    let refused = d
+        .until_status(3, Duration::from_secs(10))
+        .expect("a refusal");
     assert!(
         refused.error_message.contains("busy"),
         "the stranger's job must be refused as busy, not accepted: {}\n{}",
@@ -1406,7 +1588,13 @@ fn an_agent_that_waited_past_its_barrier_timeout_accepts_the_release() {
         exec(2, 1)
     );
     let agents = [&fast, &slow];
-    let cfg = write_cfg(&work.join("job.yaml"), &agents, &data, Barrier::None, &stages);
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &agents,
+        &data,
+        Barrier::None,
+        &stages,
+    );
     let out = run_job(&cfg, "barrier-wait", &agents);
     assert_job_ok(&out, &agents);
 }
@@ -1417,7 +1605,10 @@ fn number_after(text: &str, line_start: &str, prefix: &str) -> f64 {
         .lines()
         .find(|l| l.starts_with(line_start))
         .unwrap_or_else(|| panic!("no line starting with {line_start:?} in:\n{text}"));
-    let rest = line.split(prefix).nth(1).unwrap_or_else(|| panic!("no {prefix:?} in {line:?}"));
+    let rest = line
+        .split(prefix)
+        .nth(1)
+        .unwrap_or_else(|| panic!("no {prefix:?} in {line:?}"));
     rest.trim_start()
         .split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .next()
@@ -1437,7 +1628,13 @@ fn final_summary_uses_the_time_of_the_measured_stage() {
     std::fs::create_dir(&data).unwrap();
     make_objects(&data);
     let agent = Agent::start(&work.join("a1"), "agent-1");
-    let cfg = write_cfg(&work.join("job.yaml"), &[&agent], &data, Barrier::None, &exec(1, 2));
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::None,
+        &exec(1, 2),
+    );
     let out = run_job(&cfg, "rates", &[&agent]);
     assert_job_ok(&out, &[&agent]);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1457,7 +1654,10 @@ fn final_summary_uses_the_time_of_the_measured_stage() {
         (screen_secs - stage_secs).abs() < 0.05,
         "the screen rates are over {screen_secs:.2} s, the stage took {stage_secs:.2} s\n{stdout}"
     );
-    assert!(stage_secs > 1.9 && stage_secs < 2.6, "stage time {stage_secs}");
+    assert!(
+        stage_secs > 1.9 && stage_secs < 2.6,
+        "stage time {stage_secs}"
+    );
 
     // Saved metadata: the run's wall-clock time, not the padded agent time.
     let meta: serde_json::Value =
@@ -1487,7 +1687,13 @@ fn the_final_figures_are_those_of_the_results_file() {
             .map(|i| Agent::start(&work.join(format!("a{i}")), &format!("agent-{i}")))
             .collect();
         let agents: Vec<&Agent> = agents.iter().collect();
-        let cfg = write_cfg(&work.join("job.yaml"), &agents, &data, Barrier::Enabled, &stages);
+        let cfg = write_cfg(
+            &work.join("job.yaml"),
+            &agents,
+            &data,
+            Barrier::Enabled,
+            &stages,
+        );
         let out = run_job(&cfg, "figures", &agents);
         assert_job_ok(&out, &agents);
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1510,8 +1716,14 @@ fn the_final_figures_are_those_of_the_results_file() {
             number_after(&stdout, "GET:", "p95:"),
             number_after(&stdout, "Stage elapsed:", "elapsed:"),
         ];
-        let in_file =
-            [row[10], row[8], row[1], row[2], row[4], number_after(&tsv, "# Duration:", "Duration:")];
+        let in_file = [
+            row[10],
+            row[8],
+            row[1],
+            row[2],
+            row[4],
+            number_after(&tsv, "# Duration:", "Duration:"),
+        ];
         for (screen, file) in on_screen.iter().zip(in_file) {
             assert!(
                 (screen - file).abs() <= 0.51,
@@ -1571,23 +1783,43 @@ mod slow_s3 {
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let hang = Arc::new(AtomicBool::new(false));
-            let (let_go, refuse) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
-            let (s, h, g, f) =
-                (Arc::clone(&seen), Arc::clone(&hang), Arc::clone(&let_go), Arc::clone(&refuse));
+            let (let_go, refuse) = (
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let (s, h, g, f) = (
+                Arc::clone(&seen),
+                Arc::clone(&hang),
+                Arc::clone(&let_go),
+                Arc::clone(&refuse),
+            );
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let (s, h, g, f) =
-                        (Arc::clone(&s), Arc::clone(&h), Arc::clone(&g), Arc::clone(&f));
+                    let (s, h, g, f) = (
+                        Arc::clone(&s),
+                        Arc::clone(&h),
+                        Arc::clone(&g),
+                        Arc::clone(&f),
+                    );
                     std::thread::spawn(move || serve(stream, slow, &s, &h, &g, &f));
                 }
             });
-            SlowS3 { port, seen, hang, let_go, refuse }
+            SlowS3 {
+                port,
+                seen,
+                hang,
+                let_go,
+                refuse,
+            }
         }
 
         /// Requests for objects below `prefix`
         pub fn objects(&self, prefix: &str) -> Vec<Seen> {
             let seen = self.seen.lock().unwrap();
-            seen.iter().filter(|r| r.path.contains(prefix)).cloned().collect()
+            seen.iter()
+                .filter(|r| r.path.contains(prefix))
+                .cloned()
+                .collect()
         }
     }
 
@@ -1633,8 +1865,17 @@ mod slow_s3 {
             let mut method = method;
             let at = {
                 let mut seen = seen.lock().unwrap();
-                let path = if of_object { path.to_string() } else { "a listing".to_string() };
-                seen.push(Seen { method: method.clone(), path, began, ended: None });
+                let path = if of_object {
+                    path.to_string()
+                } else {
+                    "a listing".to_string()
+                };
+                seen.push(Seen {
+                    method: method.clone(),
+                    path,
+                    began,
+                    ended: None,
+                });
                 seen.len() - 1
             };
             if proceed {
@@ -1663,7 +1904,11 @@ mod slow_s3 {
             let bulk_delete = method == "POST" && query.split('&').any(|q| q.starts_with("delete"));
             if bulk_delete {
                 let text = String::from_utf8_lossy(&body).to_string();
-                let key = text.split("<Key>").nth(1).and_then(|k| k.split('<').next()).unwrap_or("?");
+                let key = text
+                    .split("<Key>")
+                    .nth(1)
+                    .and_then(|k| k.split('<').next())
+                    .unwrap_or("?");
                 method = "DELETE".to_string();
                 of_object = true;
                 let mut seen = seen.lock().unwrap();
@@ -1676,7 +1921,8 @@ mod slow_s3 {
                 continue;
             }
             let listing = method == "GET" && !of_object;
-            if (of_object && slow.contains(&method.as_str())) || (listing && slow.contains(&"LIST")) {
+            if (of_object && slow.contains(&method.as_str())) || (listing && slow.contains(&"LIST"))
+            {
                 std::thread::sleep(DELAY);
                 while hang.load(Ordering::SeqCst)
                     && let_go
@@ -1706,12 +1952,20 @@ mod slow_s3 {
             } else {
                 Vec::new()
             };
-            let status = if method == "DELETE" && !bulk_delete { "204 No Content" } else { "200 OK" };
+            let status = if method == "DELETE" && !bulk_delete {
+                "204 No Content"
+            } else {
+                "200 OK"
+            };
             let size = if method == "HEAD" { 1024 } else { body.len() };
             let head = format!("HTTP/1.1 {status}\r\nContent-Length: {size}\r\nETag: \"0\"\r\nLast-Modified: Wed, 01 Jan 2020 00:00:00 GMT\r\nContent-Type: application/xml\r\n\r\n");
             // Ended for us when the answer goes out: from then on the client may act on it.
             seen.lock().unwrap()[at].ended = Some(Instant::now());
-            if out.write_all(head.as_bytes()).and_then(|_| out.write_all(&body)).is_err() {
+            if out
+                .write_all(head.as_bytes())
+                .and_then(|_| out.write_all(&body))
+                .is_err()
+            {
                 return;
             }
         }
@@ -1956,7 +2210,11 @@ fn an_operation_that_never_returns_keeps_the_agent_busy() {
     let conn = t.start(&t.job("old", &exec(1, 60)));
     let t0 = Instant::now();
     while t.s3.objects("/old/").len() < 3 {
-        assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{}",
+            t.agent.agent_log()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     t.s3.hang.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1980,7 +2238,11 @@ fn an_operation_that_never_returns_keeps_the_agent_busy() {
     t.s3.hang.store(false, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
     while t.try_next(&next).1.is_some() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "{}", t.agent.agent_log());
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "{}",
+            t.agent.agent_log()
+        );
     }
 }
 
@@ -2000,7 +2262,11 @@ fn a_validation_that_was_given_up_is_over_before_the_next_job() {
     t.s3.hang.store(false, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
     while t.try_next(&job).1.is_some() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "{}", t.agent.agent_log());
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "{}",
+            t.agent.agent_log()
+        );
     }
 }
 
@@ -2009,7 +2275,11 @@ fn next_job_finds_nothing_of_the_old_one(t: &StopTest, limit: Duration) {
     let next = t.job("new", &exec(1, 1));
     let t0 = Instant::now();
     let (_conn, accepted) = loop {
-        assert!(t0.elapsed() < limit, "never free again\n{}", t.agent.agent_log());
+        assert!(
+            t0.elapsed() < limit,
+            "never free again\n{}",
+            t.agent.agent_log()
+        );
         if let (conn, None) = t.try_next(&next) {
             break (conn, Instant::now());
         }
@@ -2017,8 +2287,16 @@ fn next_job_finds_nothing_of_the_old_one(t: &StopTest, limit: Duration) {
     };
     std::thread::sleep(Duration::from_secs(2));
     let old = t.s3.objects("/old/");
-    let left = old.iter().filter(|r| r.ended.is_none_or(|e| e > accepted)).count();
-    assert_eq!(left, 0, "requests of the old job after the next one was accepted\n{}", t.agent.agent_log());
+    let left = old
+        .iter()
+        .filter(|r| r.ended.is_none_or(|e| e > accepted))
+        .count();
+    assert_eq!(
+        left,
+        0,
+        "requests of the old job after the next one was accepted\n{}",
+        t.agent.agent_log()
+    );
 }
 
 /// One worker of a job fails, and the job with it, while another is in the middle of an operation.
@@ -2027,12 +2305,19 @@ fn a_failed_job_is_over_before_the_next_job() {
     let t = StopTest::new(&["GET"]);
     let job = t
         .job("old", &exec(1, 60))
-        .replace("duration: 1s", "duration: 1s\nerror_handling: {max_total_errors: 1}")
+        .replace(
+            "duration: 1s",
+            "duration: 1s\nerror_handling: {max_total_errors: 1}",
+        )
         .replace("concurrency: 2", "concurrency: 8");
     let mut conn = t.start(&job);
     let t0 = Instant::now();
     while t.s3.objects("/old/").len() < 20 {
-        assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{}",
+            t.agent.agent_log()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     // Every worker is held in an operation. They are let go one by one, and the next request of each is refused. The job
@@ -2041,14 +2326,25 @@ fn a_failed_job_is_over_before_the_next_job() {
     t.s3.hang.store(true, SeqCst);
     t.s3.refuse.store(true, SeqCst);
     let t0 = Instant::now();
-    while conn.next(Duration::from_millis(1)).is_none_or(|m| m.status != 3) {
-        assert!(t0.elapsed() < Duration::from_secs(20), "must fail\n{}", t.agent.agent_log());
+    while conn
+        .next(Duration::from_millis(1))
+        .is_none_or(|m| m.status != 3)
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "must fail\n{}",
+            t.agent.agent_log()
+        );
         if t0.elapsed() > slow_s3::DELAY * 2 && t.s3.let_go.load(SeqCst) == 0 {
             t.s3.let_go.store(1, SeqCst);
             std::thread::sleep(Duration::from_millis(150));
         }
     }
-    let held = t.s3.objects("/old/").iter().filter(|r| r.ended.is_none()).count();
+    let held =
+        t.s3.objects("/old/")
+            .iter()
+            .filter(|r| r.ended.is_none())
+            .count();
     if held > 0 {
         let reason = t.try_next(&t.job("new", &exec(1, 1))).1;
         let reason = reason.expect("accepted while the failed job still had requests under way");
@@ -2086,11 +2382,21 @@ fn a_silent_controller_ends_its_job() {
         t.job("old", &exec(1, seconds));
         let cfg = t.tmp.path().join("old-run.yaml");
         std::fs::write(&cfg, t.job("old", &exec(1, seconds))).unwrap();
-        let args = ["run", "--config", cfg.to_str().unwrap(), "--start-delay", "0"];
+        let args = [
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--start-delay",
+            "0",
+        ];
         let ctl = Ctl::spawn(&args, &ctl_cwd(&t.agent, "silent"));
         let t0 = Instant::now();
         while t.s3.objects("/old/").len() < 3 {
-            assert!(t0.elapsed() < Duration::from_secs(60), "{}", t.agent.agent_log());
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "{}",
+                t.agent.agent_log()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let pid = ctl.child.as_ref().unwrap().id() as i32;
@@ -2155,17 +2461,28 @@ fn agents_make_and_remove_directories() {
     // These operations work on the directories of the tree, whatever their path says.
     fn directories(of: &Path) -> usize {
         let inside = std::fs::read_dir(of).unwrap().flatten().map(|e| e.path());
-        inside.filter(|p| p.is_dir()).map(|p| 1 + directories(&p)).sum()
+        inside
+            .filter(|p| p.is_dir())
+            .map(|p| 1 + directories(&p))
+            .sum()
     }
     run("prepare", PREP, "  - op: mkdir\n    path: \"x/\"\n");
     let tree = directories(&data);
     assert_eq!(tree, 2 + 4, "two levels, each directory with two below it");
-    for top in std::fs::read_dir(&data).unwrap().flatten().filter(|e| e.path().is_dir()) {
+    for top in std::fs::read_dir(&data)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+    {
         std::fs::remove_dir_all(top.path()).unwrap();
     }
     run("make", &exec(1, 1), "  - op: mkdir\n    path: \"x/\"\n");
     let made = directories(&data);
     assert!(made > 0, "mkdir\n{}", agent.agent_log());
-    run("remove", &exec(1, 1), "  - op: rmdir\n    path: \"x/\"\n    recursive: true\n");
+    run(
+        "remove",
+        &exec(1, 1),
+        "  - op: rmdir\n    path: \"x/\"\n    recursive: true\n",
+    );
     assert!(directories(&data) < made, "rmdir\n{}", agent.agent_log());
 }

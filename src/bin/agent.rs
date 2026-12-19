@@ -1,5 +1,7 @@
 // src/bin/agent.rs
 
+// tonic::Status (the gRPC error type) is large; boxing it would only add noise here
+#![allow(clippy::result_large_err)]
 use anyhow::{Context, Result};
 use clap::Parser;
 use dotenvy::dotenv;
@@ -26,6 +28,8 @@ use sai3_bench::cpu_monitor::{CpuMonitor, CpuUtilization};
 use sai3_bench::job_gate::gate;
 
 pub mod pb {
+    // tonic-generated code returns tonic::Status (large) in Result; not ours to change
+    #[allow(clippy::result_large_err)]
     pub mod iobench {
         include!("../pb/iobench.rs");
     }
@@ -519,7 +523,10 @@ impl AgentState {
                     .to_string(),
             );
         }
-        let job = self.job_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let job = self
+            .job_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         info!(
             "Agent state transition: {:?} → {:?} (job {} accepted)",
             *state, first, job
@@ -546,10 +553,7 @@ impl AgentState {
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
         if self.job_gen.load(std::sync::atomic::Ordering::SeqCst) != job {
-            return Err(format!(
-                "job {} no longer owns the agent ({})",
-                job, reason
-            ));
+            return Err(format!("job {} no longer owns the agent ({})", job, reason));
         }
         Self::apply_transition(&mut state, new_state, reason)
     }
@@ -568,7 +572,10 @@ impl AgentState {
         } else {
             WorkloadState::Idle
         };
-        info!("Agent state transition: {:?} → {:?} ({})", *state, next, reason);
+        info!(
+            "Agent state transition: {:?} → {:?} ({})",
+            *state, next, reason
+        );
         *state = next;
     }
 
@@ -584,7 +591,10 @@ impl AgentState {
         self.job_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if *state == WorkloadState::Aborting {
-            info!("Agent state transition: Aborting → Idle (nothing of job {} is left)", job);
+            info!(
+                "Agent state transition: Aborting → Idle (nothing of job {} is left)",
+                job
+            );
             *state = WorkloadState::Idle;
         }
         gate().reopen();
@@ -602,7 +612,10 @@ impl AgentState {
         if self.job_is_active() {
             gate().close();
             if matches!(*state, WorkloadState::AtStage { .. }) {
-                info!("Agent state transition: {:?} → Aborting ({})", *state, reason);
+                info!(
+                    "Agent state transition: {:?} → Aborting ({})",
+                    *state, reason
+                );
                 *state = WorkloadState::Aborting;
             }
             return Some(current);
@@ -1958,10 +1971,8 @@ impl Agent for AgentSvc {
 
         // The control reader hands the job's tracker to the stats writer once it has accepted
         // the job (dropping the sender tells the writer that no job was accepted).
-        let (tx_start, rx_start) = tokio::sync::oneshot::channel::<(
-            u64,
-            Arc<sai3_bench::live_stats::LiveStatsTracker>,
-        )>();
+        let (tx_start, rx_start) =
+            tokio::sync::oneshot::channel::<(u64, Arc<sai3_bench::live_stats::LiveStatsTracker>)>();
         let mut tx_start = Some(tx_start);
 
         // Clone state for use in tasks
@@ -3333,8 +3344,7 @@ async fn validate_targets(
         // Object storage target — do a quick bucket accessibility check.
         // Pass agent_id so we validate ONLY this agent's own endpoints, not the full
         // global multi_endpoint list (which may cover all agents' buckets).
-        let obj_endpoints =
-            extract_object_storage_endpoints_from_config(config, Some(agent_id));
+        let obj_endpoints = extract_object_storage_endpoints_from_config(config, Some(agent_id));
         if !obj_endpoints.is_empty() {
             // Run a write probe only when the workload has PUT/DELETE ops.
             // Skip for GET-only workloads where write permission is irrelevant.
@@ -3771,12 +3781,9 @@ async fn execute_stages_workflow(
                 // Execute custom command
                 let mut own = tokio::process::Command::new(command);
                 own.args(args);
-                let output = gate()
-                    .run_command(own)
-                    .await
-                    .map_err(|e| {
-                        format!("Custom command '{}' failed to execute: {}", command, e)
-                    })?;
+                let output = gate().run_command(own).await.map_err(|e| {
+                    format!("Custom command '{}' failed to execute: {}", command, e)
+                })?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3934,7 +3941,8 @@ async fn execute_stages_workflow(
         };
 
         if let Err(e) = agent_state
-            .transition_for(job, 
+            .transition_for(
+                job,
                 ready_state,
                 &format!("stage {} complete, at barrier", stage.name),
             )
