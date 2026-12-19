@@ -209,6 +209,8 @@ Capture I/O traces from production applications via s3dlio op-logs, then replay 
 
 See [docs/USAGE.md](docs/USAGE.md) for capture and replay examples including Python/Rust instrumentation, backpressure configuration, and URI remapping patterns.
 
+`tools/capture-convert/` turns a recorded run of an inference server with an on-disk KV cache into a trace for engine replay, the objects present at each starting minute, and the requests file for the replay's scores (a separate Python program under its own licence; see "Traces from a recorded inference server" in [docs/USAGE.md](docs/USAGE.md)).
+
 **Engine replay** (`replay --engines N`, `replay --simulate MODE`, `replay-prefill`) replays a trace as engines that load cached data before they compute: loads follow each other as the storage allows, with per-object order, a report and a replay log; see "Engine replay" in [docs/USAGE.md](docs/USAGE.md).
 
 ## 💾 Storage Efficiency Testing
@@ -285,3 +287,7 @@ See [Cloud Storage Setup](docs/CLOUD_STORAGE_SETUP.md) for authentication detail
 ## 📄 License
 
 GPL-3.0 License - See [LICENSE](LICENSE) for details.
+
+sai3-bench is licensed under GPL-3.0. One separate tool is included under a different licence:
+`tools/capture-convert/` (copyright Signal65 Inc., Signal65 Source-Available Licence 1.0; see the LICENSE file in
+that folder). It is a separate program that writes trace files; sai3-bench does not use its code.
