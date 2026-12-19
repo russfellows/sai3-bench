@@ -21,6 +21,28 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Added
 
+- **Engine replay on several hosts**: an `engine_replay` stage of a distributed job. Each agent replays a contiguous
+  share of the engine numbers; the work of each engine depends only on its number and the total, not on the number of
+  hosts. Agents with another trace (SHA-256) or program version are refused before any I/O. Prefill per host or by one
+  host for all. All hosts start at one moment, corrected for their clocks (more than 10 ms apart makes the result
+  invalid). With `recorded_duration` all engines on all hosts go on until all have finished, and one host that is too
+  slow stops all (exit status 3); a host that fails or is lost stops all at once, and the report still says why. Each
+  host's clock is measured with probes and reported with its uncertainty. One `engine_replay` stage per job. The
+  controller makes one report from everything the engines did, with each host's part and the worst host, and writes
+  `engine_replay_report.json`. See "Engine replay on several hosts" in docs/USAGE.md.
+- **One engine on several GPUs** in engine replay (`--gpus-per-engine G`, `--store-ranks 1`; the same for
+  `replay-prefill` and as stage settings). Every object becomes G parts `NAME.gpuK` of the recorded size divided by G,
+  rounded up to 4 KiB (the same bytes on every target); every operation one per GPU, each GPU with its own reads and
+  writes at once, and buffers and threads for them; a load ends with its last GPU's share. The report always names the
+  GPUs per engine, store ranks and parts per object, counts parts and chunks, and adds how far apart the GPUs start
+  and end measured loads and their writes, the slowest GPU, and the most reads at once per GPU and per engine. See "One engine on several GPUs" in
+  docs/USAGE.md.
+- **Returns on another node** in engine replay (`--moved-share`, `--moved-seed`, `--moved-storage per-node|shared`,
+  `--recompute-tokens-per-sec`, `--kv-bytes-per-token`, `--recompute-source`; the same as stage settings). A stated
+  share of the loads lands on another node, chosen by seed, engine and load only. On per-node storage the load is
+  recomputed (no reads; no load or read of that engine starts during the recompute, its writes and deletes go on) and the receiving node writes what the request wrote into
+  `engine-NNNN-moved/` (extra writes); on shared storage it is read as before. The report counts it all and gives the
+  GPU time saved with and without the moved loads. See "Returns on another node" in docs/USAGE.md.
 - **Engine replay** (`replay --engines N`, and `replay --simulate MODE` without storage). Replays a
   trace the way an inference engine that loads cached data before it computes would issue it: a
   *load* (all the GETs with one load number, the `thread` column of a GET) is read with a few reads at
@@ -49,6 +71,20 @@ All notable changes to sai3-bench are documented in this file.
 - **`replay-prefill`**: creates the objects that exist when each engine starts, from a "present list",
   with a space check, a refusal of folders that are not empty and a guarded `--clear`. Engine replay
   checks (with metadata only) that those objects exist, with their sizes, before it starts.
+
+### Changed
+
+- Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
+  thread per waiting operation. With more than 512 waiting operations the old code could not even
+  start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
+- `sai3-bench sort` and the multi-process op-log merge keep `thread`, `client_id`, `n_objects`,
+  `first_byte` and `end` of TSV input (they wrote 0 and empty values); only `idx` is renumbered.
+
+### Fixed
+
+- The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
+  earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
+  an error.
 
 ## [0.9.2] - 2026-12-18
 
@@ -81,11 +117,6 @@ All notable changes to sai3-bench are documented in this file.
 
 - **s3dlio and s3dlio-oplog v0.10.0 → v0.10.2**, with all other dependencies at their latest compatible
   versions. The AWS SDK and smithy crates stay at the versions in s3dlio v0.10.2's own `Cargo.lock`.
-- Replay waits for an operation's time on one shared precise timer thread instead of a blocking-pool
-  thread per waiting operation. With more than 512 waiting operations the old code could not even
-  start the wait of an operation that was due; typical lateness is now a few tens of microseconds.
-- `sai3-bench sort` and the multi-process op-log merge keep `thread`, `client_id`, `n_objects`,
-  `first_byte` and `end` of TSV input (they wrote 0 and empty values); only `idx` is renumbered.
 
 ### Fixed
 
@@ -158,9 +189,6 @@ All notable changes to sai3-bench are documented in this file.
   measured its lag, so a large write looked slow by that time. The data is now generated up to a second before the write is
   scheduled, in up to 1 GiB of memory. A write that does not fit generates its data when it is its turn, and that time
   shows as lag.
-- The op-log merge looked up the stream of a worker by position, which was wrong when the file of an
-  earlier worker was missing, and ended a worker's input silently at a row it could not read; it is now
-  an error.
 
 ### Distributed runs
 

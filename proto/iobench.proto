@@ -297,6 +297,10 @@ message LiveStats {
   // Populated when a stage completes (before barrier wait)
   // Controller writes TSV immediately to avoid data loss
   StageSummary stage_summary = 46;
+
+  // Engine replay on several hosts: one message of the agent to the controller (see engine_replay::multi::ToController,
+  // postcard encoded). A message with this set carries nothing else.
+  bytes engine_replay = 47;
 }
 
 service Agent {
@@ -342,6 +346,7 @@ message ControlMessage {
     GOODBYE = 6;        // v0.8.29: Graceful disconnect - controller is leaving, agent should return to Idle
     RESET = 7;          // v0.8.60: Force agent back to Idle state (controller/agent desync recovery)
     SYNC_STATE = 8;     // v0.8.60: Force agent to specific stage/phase (re-coordination after desync)
+    ENGINE_REPLAY = 9;  // Engine replay on several hosts: see engine_replay below
   }
   Command command = 1;
   
@@ -372,6 +377,9 @@ message ControlMessage {
   uint32 target_stage_index = 12;  // Stage index to jump to (0-based)
   string target_stage_name = 13;   // Stage name for logging (e.g., "epoch-2-execute")
   bool ready_for_next = 14;        // true = at barrier, false = executing stage
+
+  // With ENGINE_REPLAY: one message of the controller to the agent (engine_replay::multi::ToAgent, postcard encoded)
+  bytes engine_replay = 15;
 }
 
 // v0.8.23: Pre-flight validation request/response

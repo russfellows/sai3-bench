@@ -196,7 +196,8 @@ impl JobGate {
         )
     }
 
-    async fn wait_closed(&self) {
+    /// Returns when the gate is closed: the job is to stop.
+    pub async fn wait_closed(&self) {
         let mut closed = self.closed.subscribe();
         // The sender lives as long as the gate.
         let _ = closed.wait_for(|&c| c).await;

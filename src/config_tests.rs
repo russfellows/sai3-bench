@@ -361,6 +361,34 @@ mod barrier_defaults_tests {
 
         assert!(sorted[0].barrier.is_none());
     }
+
+    /// Two engine replay stages in one job are refused: each needs the hosts to itself.
+    #[test]
+    fn only_one_engine_replay_stage_per_job() {
+        let replay = |name: &str, order| StageConfig {
+            name: name.to_string(),
+            order,
+            completion: CompletionCriteria::TasksDone,
+            barrier: None,
+            timeout_secs: None,
+            optional: false,
+            config: StageSpecificConfig::EngineReplay(Box::new(
+                crate::engine_replay::multi::EngineReplayStage {
+                    op_log: "t.tsv".into(),
+                    target: None,
+                    prefill: Default::default(),
+                    present: None,
+                    args: Default::default(),
+                },
+            )),
+        };
+        let barrier_sync = BarrierSyncConfig::default();
+        let one = build_distributed_config(vec![replay("a", 1)], barrier_sync.clone());
+        assert!(one.get_sorted_stages().is_ok());
+        let two = build_distributed_config(vec![replay("a", 1), replay("b", 2)], barrier_sync);
+        let e = two.get_sorted_stages().unwrap_err();
+        assert!(e.contains("only one engine_replay stage"), "{e}");
+    }
 }
 
 // =============================================================================
