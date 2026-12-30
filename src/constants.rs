@@ -594,6 +594,10 @@ pub const ENGINE_WRITE_PREP_MAX_THREADS: usize = 32;
 /// that a tokio runtime makes at once.)
 pub const WORKER_THREADS_MAX: usize = 512;
 
+/// Threads that a worker with a thread of its own may need: itself, one for its blocking calls, and in an agent a second one for
+/// those, with some to spare for the rest of the program
+pub const THREADS_PER_WORKER: usize = 4;
+
 /// The kernel's large pages, which memory of at least this size is aligned to
 pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 

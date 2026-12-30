@@ -51,6 +51,7 @@ pub mod size_generator; // Size distributions for realistic workloads (v0.5.3+)
 pub mod size_parser; // Size string parsing (KB/KiB, MB/MiB, etc.) (v0.8.24+)
 pub mod ssh_deploy; // SSH-based distributed deployment (v0.6.11+)
 pub mod ssh_setup; // SSH key setup automation (v0.6.11+)
+pub mod thread_limits;
 pub mod tsv_export; // TSV export for machine-readable results (v0.5.1+)
 pub mod validation; // Configuration validation and summary display (v0.7.12+)
 pub mod workload;

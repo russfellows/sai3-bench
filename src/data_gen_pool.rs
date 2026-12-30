@@ -398,6 +398,18 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    /// Each small object has the share of zeros that was asked, and is not all zeros or all random.
+    #[test]
+    fn small_objects_compress_one_by_one() {
+        for size in [4096, 64 << 10, 600_000] {
+            for _ in 0..8 {
+                let data = generate_data_optimized(size, 1, 4);
+                let zeros = data.iter().filter(|b| **b == 0).count() as f64 / size as f64;
+                assert!((zeros - 0.751).abs() < 0.03, "{size} bytes: {zeros:.2}");
+            }
+        }
+    }
+
     #[test]
     fn large_objects_have_the_compressible_and_repeated_share_that_was_asked() {
         let size = 8 * POOL_BLOCK_SIZE;

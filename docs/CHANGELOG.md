@@ -15,15 +15,15 @@ All notable changes to sai3-bench are documented in this file.
 
   | | before | now |
   |---|---|---|
-  | write 4 MiB | 26 GB/s, 476 CPUs busy | 89 GB/s, 17 |
-  | write 16 MiB | 31 GB/s, 499 | 94 GB/s, 16 |
-  | read 4 MiB | 102 GB/s, 7 | 108 GB/s, 3.4 |
+  | write 4 MiB | 26 GB/s, 476 CPUs busy | 90 GB/s, 7.5 |
+  | write 16 MiB | 31 GB/s, 499 | 95 GB/s, 6.4 |
+  | read 4 MiB | 102 GB/s, 7 | 108 GB/s, 3.3 |
   | read 16 MiB | 49 GB/s, 61 | 109 GB/s, 2.4 |
 
   - *Workers on local files* (`file://`, `direct://`; up to 512) have a thread each with a small runtime of its own, so that data, buffer
     and system calls stay near one core, and blocking calls do not all pass one queue (which allowed some 35,000 a second: 1 MiB
     reads now run at 96 GB/s instead of 35). The system places the threads; nothing is pinned. Object storage uses the shared
-    runtime as before.
+    runtime as before, and so do local files if the process may not start enough threads (`pids.max`, `ulimit -u`).
   - *Small objects*: the data of a PUT of 4 KiB to 1 MiB lies on a page boundary, so direct I/O no longer copies it (1 MiB PUTs
     into 64 folders: 59 to 80 GB/s). Many workers that create small files in *one* folder still wait for each other in the file
     system; `prepare: key_prefix_shards` spreads them over folders.
@@ -41,6 +41,8 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Fixed
 
+- PUTs of up to 1 MiB with a `compress_factor` above 1 were all zeros or did not compress at all. Now each has its own share of
+  zeros.
 - Two replay hosts that started at nearly the same nanosecond could write the same data. Seeds are now random.
 
 ## [0.10.2] - 2026-12-19
