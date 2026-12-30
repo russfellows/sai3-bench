@@ -565,9 +565,6 @@ pub const DEFAULT_ENGINE_WRITES_AHEAD: usize = 64;
 /// memory
 pub const ENGINE_REFILL_SLOWDOWN: f64 = 2.0;
 
-/// Block in which the data generator works; one thread makes one block
-pub const ENGINE_GENERATOR_BLOCK_BYTES: usize = 1024 * 1024;
-
 /// Free memory that must remain beside the buffers
 pub const ENGINE_FREE_MEMORY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -589,6 +586,12 @@ pub const EXIT_CLIENT_LIMITED: i32 = 4;
 
 /// One in this many CPUs generates write data, for all engines together
 pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
+
+/// Never more threads than this generate write data: each makes gigabytes a second, and the memory is the limit by then
+pub const ENGINE_WRITE_PREP_MAX_THREADS: usize = 32;
+
+/// Idle write buffers that a workload keeps for its next PUTs. What is above it is given back when a PUT ends.
+pub const PUT_BUFFERS_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024 * 1024;
 
 /// Blocking threads of the runtime for what needs one now and then (deletes, the start-state check), besides
 /// one for every write that can be in flight

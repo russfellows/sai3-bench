@@ -10,6 +10,7 @@ use sai3_bench::engine_replay::trace::{load_trace, objects_present_at, Trace, Tr
 use sai3_bench::engine_replay::ClientLimited;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -602,4 +603,60 @@ fn a_starting_point_that_is_not_a_whole_minute_is_refused_by_replay_and_prefill(
         .unwrap_err()
         .to_string();
     assert!(e.contains("whole"), "{e}");
+}
+
+/// Counts the writes in flight; each takes a while.
+struct SlowWrites {
+    inner: S3dlioStore,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl EngineStore for SlowWrites {
+    async fn read_into(&self, uri: &str, dst: &mut [u8]) -> anyhow::Result<()> {
+        self.inner.read_into(uri, dst).await
+    }
+    async fn write(&self, uri: &str, data: bytes::Bytes) -> anyhow::Result<()> {
+        let now = self.now.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let result = self.inner.write(uri, data).await;
+        self.now.fetch_sub(1, SeqCst);
+        result
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.inner.delete(uri).await
+    }
+    async fn size_of(&self, uri: &str) -> anyhow::Result<Option<u64>> {
+        self.inner.size_of(uri).await
+    }
+    async fn names_in(&self, uri: &str) -> anyhow::Result<Vec<String>> {
+        self.inner.names_in(uri).await
+    }
+}
+
+/// The data of further objects is made ahead, but no more writes than asked for are in flight, and never fewer while there
+/// are objects left.
+#[test]
+fn as_many_writes_as_asked_for_are_in_flight() {
+    let dir = scratch();
+    let list = dir.path().join("many.present.tsv");
+    let mut text = String::from("minute\tfile\tbytes\n");
+    for i in 0..24 {
+        text.push_str(&format!("1\tobject{i}\t5000\n"));
+    }
+    std::fs::write(&list, text).unwrap();
+    let target = format!("file://{}/", dir.path().join("data").display());
+    let mut a = args(dir.path(), &list, &target, 1);
+    a.start_to = a.start_from;
+    a.writes_at_once = 3;
+    let store = Arc::new(SlowWrites {
+        inner: S3dlioStore::new(),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let summary = rt().block_on(prefill(&a, store.clone(), &Plenty)).unwrap();
+    assert_eq!(summary.objects_written, 24);
+    assert_eq!(store.most.load(SeqCst), 3);
 }

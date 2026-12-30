@@ -27,19 +27,17 @@
 //!
 //! # Generated data
 //!
-//! Each buffer is generated whole and anew for every write, from its first byte, by one `DataGenerator` with its own
-//! seed: nothing of an earlier write is left in it, so storage that finds equal or similar data gains nothing. (A fill
-//! that starts partway through a generator block can leave bytes unwritten, dgen-rs issue 11.) With more than one
-//! generator thread, the generator writes its blocks straight into the buffer; alone it makes each block in a temporary
-//! buffer first (dgen-rs issue 12).
+//! Each buffer is overwritten whole for every write, with random bytes of its own seed (`dgen_data::fill_random`): nothing
+//! of an earlier write is left in it, so storage that finds equal or similar data gains nothing. It is not zeroed in
+//! between. One thread makes one buffer, alone: threads that share a buffer spend far more time on finding each other
+//! than on the data, and those that have nothing to do here sleep.
 
 use crate::constants::{
-    ENGINE_BUFFER_ALIGN, ENGINE_FREE_MEMORY_MARGIN_BYTES, ENGINE_GENERATOR_BLOCK_BYTES,
-    ENGINE_REFILL_SLOWDOWN, ENGINE_WRITE_PREP_CPU_DIVISOR,
+    ENGINE_BUFFER_ALIGN, ENGINE_FREE_MEMORY_MARGIN_BYTES, ENGINE_REFILL_SLOWDOWN,
+    ENGINE_WRITE_PREP_CPU_DIVISOR, ENGINE_WRITE_PREP_MAX_THREADS,
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use dgen_data::{DataGenerator, GeneratorConfig, NumaMode};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
@@ -51,18 +49,18 @@ fn size_class(len: usize) -> usize {
     len.max(ENGINE_BUFFER_ALIGN).next_power_of_two()
 }
 
-/// Threads that generate write data, for all engines together.
+/// Threads that generate write data, for all engines together: as many as `DGEN_THREADS` says, or a share of the CPUs. More
+/// than ENGINE_WRITE_PREP_MAX_THREADS add nothing on a large machine, because the memory is the limit by then.
 pub fn generator_threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (cpus / ENGINE_WRITE_PREP_CPU_DIVISOR).max(1)
+    let asked = std::env::var("DGEN_THREADS").ok();
+    threads_for(cpus, asked.as_deref())
 }
 
-/// Tell the generator how many threads it may use. Call it first thing in a command: the generator reads the variable when it
-/// is first used, and the environment must not change while other threads run. A value the user has set stays.
-pub fn limit_generator_threads() {
-    const VARIABLE: &str = "DGEN_THREADS";
-    if std::env::var_os(VARIABLE).is_none() {
-        std::env::set_var(VARIABLE, generator_threads().to_string());
+fn threads_for(cpus: usize, asked: Option<&str>) -> usize {
+    match asked.and_then(|v| v.trim().parse().ok()) {
+        Some(n) if n > 0 => n,
+        _ => (cpus / ENGINE_WRITE_PREP_CPU_DIVISOR).clamp(1, ENGINE_WRITE_PREP_MAX_THREADS),
     }
 }
 
@@ -161,10 +159,27 @@ pub fn refill_ns(took: std::time::Duration, buffers: usize, engines: usize) -> f
     took.as_nanos() as f64 / buffers.max(1) as f64 * engines as f64 * ENGINE_REFILL_SLOWDOWN
 }
 
+/// The NUMA node of the CPU that runs this thread; 0 where the system does not say.
+fn current_node() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut node: libc::c_uint = 0;
+        let nothing = std::ptr::null_mut::<libc::c_uint>();
+        // SAFETY: the kernel writes the node to a c_uint of ours, and nothing where the pointer is null.
+        if unsafe { libc::syscall(libc::SYS_getcpu, nothing, &mut node, nothing) } == 0 {
+            return node;
+        }
+    }
+    0
+}
+
 /// A page-aligned, zero-initialised allocation.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     cap: usize,
+    /// NUMA node of the thread that made it. The kernel puts memory near the thread that touches it first, and that is the
+    /// same thread: it fills the buffer next.
+    node: u32,
 }
 
 // SAFETY: AlignedBuf owns its allocation exclusively, like a Vec<u8>.
@@ -178,7 +193,11 @@ impl AlignedBuf {
         // SAFETY: the layout has a non-zero size.
         let ptr = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, cap }
+        Self {
+            ptr,
+            cap,
+            node: current_node(),
+        }
     }
 
     /// Capacity in bytes.
@@ -276,11 +295,14 @@ impl BufferPool {
         let class = size_class(len);
         let found = {
             let mut free = self.inner.free.lock().unwrap_or_else(|e| e.into_inner());
+            // The smallest that is large enough; of those one near this thread; of those the one used last.
+            let node = current_node();
             let best = free
                 .iter()
                 .enumerate()
+                .rev()
                 .filter(|(_, b)| b.cap >= len)
-                .min_by_key(|(_, b)| b.cap)
+                .min_by_key(|(_, b)| (b.cap, b.node != node))
                 .map(|(i, _)| i);
             best.map(|i| free.swap_remove(i))
         };
@@ -304,6 +326,19 @@ impl BufferPool {
             len,
             pool: Arc::clone(&self.inner),
         }
+    }
+
+    /// Free the idle buffers.
+    pub fn drop_idle(&self) {
+        // In the order in which a returning buffer takes the locks.
+        let mut idle = self
+            .inner
+            .idle_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut free = self.inner.free.lock().unwrap_or_else(|e| e.into_inner());
+        // Not simply 0: a buffer that is being taken has left `free` but is still counted.
+        *idle -= free.drain(..).map(|b| b.cap).sum::<usize>();
     }
 
     /// Buffers allocated so far.
@@ -384,30 +419,9 @@ impl Drop for PooledBuf {
 // Generated data
 // ---------------------------------------------------------------------------------------
 
-/// Fill `buf` whole, from its first byte, with data from `seed` (the same seed gives the same
-/// data). Every byte is written. The generator's threads do it, as many as [`limit_generator_threads`] allows for the whole
-/// process.
+/// Overwrite `buf` whole with random bytes of `seed` (the same seed gives the same bytes), on the calling thread.
 pub fn fill_buffer(buf: &mut [u8], seed: u64) -> Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let mut generator = DataGenerator::new(GeneratorConfig {
-        size: buf.len(),
-        dedup_factor: 1,
-        compress_factor: 1,
-        numa_mode: NumaMode::Disabled,
-        max_threads: Some(generator_threads().max(2)), // 1 would copy every block once more
-        numa_node: None,
-        block_size: None,
-        seed: Some(seed),
-    });
-    let written = generator.fill_chunk(buf);
-    if written != buf.len() {
-        return Err(anyhow!(
-            "the data generator wrote {written} of {} bytes",
-            buf.len()
-        ));
-    }
+    dgen_data::fill_random(buf, seed);
     Ok(())
 }
 
@@ -498,21 +512,15 @@ impl Prepared {
 impl WritePrep {
     /// Start the preparation for a replay with this memory.
     pub fn for_memory(memory: &Memory) -> Arc<Self> {
-        // The generator's own threads fill one buffer together. So few buffers at once keep them busy, and the one that is
-        // needed first is ready soonest. Small buffers are filled by the calling thread alone.
-        let blocks = memory
-            .write_buffer_bytes
-            .div_ceil(ENGINE_GENERATOR_BLOCK_BYTES);
-        let at_once = generator_threads().div_ceil(blocks.max(1)) + 1;
         Self::start(
-            at_once,
+            generator_threads(),
             memory.write_buffers,
             memory.write_buffer_bytes,
             Arc::new(fill_buffer),
         )
     }
 
-    /// Fill up to `at_once` buffers at once, out of `buffers` of `buffer_bytes` bytes.
+    /// With `at_once` threads, each filling one buffer at a time, out of `buffers` of `buffer_bytes` bytes.
     pub fn start(
         at_once: usize,
         buffers: usize,
@@ -719,6 +727,17 @@ mod tests {
     }
 
     #[test]
+    fn the_number_of_generator_threads_suits_machines_of_any_size() {
+        for (cpus, threads) in [(1, 1), (2, 1), (8, 4), (64, 32), (576, 32)] {
+            assert_eq!(threads_for(cpus, None), threads, "{cpus} CPUs");
+        }
+        assert_eq!(threads_for(576, Some("100")), 100);
+        for nonsense in ["0", "", "many"] {
+            assert_eq!(threads_for(8, Some(nonsense)), 4, "{nonsense:?}");
+        }
+    }
+
+    #[test]
     fn different_seeds_give_different_data_and_the_same_seed_the_same() {
         let mut a = vec![0u8; 3 << 20];
         let mut b = vec![0u8; 3 << 20];
@@ -760,6 +779,11 @@ mod tests {
         let c = pool.acquire(4096);
         drop((a, b, c));
         assert_eq!(pool.idle_bytes(), 8192);
+        let in_use = pool.acquire(4096);
+        pool.drop_idle();
+        assert_eq!(pool.idle_bytes(), 0);
+        drop(in_use);
+        assert_eq!(pool.idle_bytes(), 4096);
     }
 
     fn runtime() -> tokio::runtime::Runtime {

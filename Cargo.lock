@@ -1729,10 +1729,23 @@ checksum = "6d76c9a7c215727e1764b012f161b45356d0bd118dd3ec4cdfa0fef8ee9d4a57"
 dependencies = [
  "anyhow",
  "bytes",
- "core_affinity",
  "num_cpus",
  "rand 0.9.5",
  "rand_xoshiro",
+ "rayon",
+ "thiserror 1.0.69",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dgen-data"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "num_cpus",
+ "rand 0.9.5",
  "rayon",
  "thiserror 1.0.69",
  "tracing",
@@ -4394,7 +4407,7 @@ checksum = "22505a5c94da8e3b7c2996394d1c933236c4d743e81a410bcca4e6989fc066a4"
 dependencies = [
  "bytes",
  "heck",
- "itertools 0.10.5",
+ "itertools 0.11.0",
  "log",
  "multimap",
  "once_cell",
@@ -4434,7 +4447,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81bddcdb20abf9501610992b6759a4c888aef7d1a7247ef75e2404275ac24af1"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.11.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4460,7 +4473,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5115,7 +5128,7 @@ dependencies = [
  "crc-fast",
  "crc32fast",
  "dashmap",
- "dgen-data",
+ "dgen-data 0.2.4",
  "dotenvy",
  "futures 0.3.34",
  "futures-core",
@@ -5201,7 +5214,7 @@ dependencies = [
  "chrono",
  "clap",
  "csv",
- "dgen-data",
+ "dgen-data 0.4.0",
  "dotenvy",
  "fjall",
  "fs2",
@@ -5240,6 +5253,8 @@ dependencies = [
  "sysinfo",
  "tar",
  "tempfile",
+ "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tokio-stream",
@@ -6023,6 +6038,17 @@ dependencies = [
  "integer-encoding 3.0.4",
  "ordered-float",
  "uuid",
+]
+
+[[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

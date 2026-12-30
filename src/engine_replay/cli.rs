@@ -1,6 +1,6 @@
 //! The command line side of engine replay: options, the run, and the printed report.
 
-use super::buffers::{free_memory, limit_generator_threads};
+use super::buffers::free_memory;
 use super::core::{CoreConfig, EnginePlan, Timing};
 use super::direct::DirectCheck;
 use super::multi::HostLink;
@@ -737,7 +737,6 @@ pub fn run_engines(
         };
         (runs, ending)
     } else {
-        limit_generator_threads();
         let target = target.ok_or_else(|| anyhow!("engine replay needs --target"))?;
         let mut params = RealParams {
             trace: Arc::clone(trace),

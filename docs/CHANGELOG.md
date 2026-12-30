@@ -7,6 +7,25 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.10.4] - unreleased
+
+### Changed
+
+- **Far less CPU for the same I/O, without any settings.** On a server with 576 CPUs, 64 workers and local NVMe drives,
+  4 MiB writes went from 26 GB/s with 476 CPUs busy to 66-81 GB/s with 24, and 16 MiB reads from 49 GB/s with 61 to
+  110 GB/s with 8. Three causes:
+  - *Write data*: a PUT above 1 MiB makes its own data, on its own thread, in a page-aligned buffer that is used again
+    afterwards and never zeroed in between. Before, every PUT woke a pool with a thread for each CPU, which spent nearly all of its time looking for work.
+    `DGEN_THREADS` no longer has a part in this.
+  - *Large reads*: the allocator keeps large buffers for the next read. Before, it gave each back to the kernel, which
+    mapped and zeroed the next one anew. The memory goes back to the system when a run ends. `_RJEM_MALLOC_CONF` still overrides the
+    settings. The agent now has this allocator too.
+  - *Engine replay*: each preparation thread fills one buffer alone; there are at most 32 of them (`DGEN_THREADS` overrides
+    it). A replay of 36 engines needs 4 CPUs instead of 23, with the same load times. `replay-prefill` makes the data of the
+    next objects during the writes.
+- Random data comes from dgen-data 0.4: 8 xoshiro256++ streams side by side. It passes dieharder like a cryptographic
+  generator does. A given seed gives other bytes than before.
+
 ## [0.10.2] - 2026-12-19
 
 ### Added

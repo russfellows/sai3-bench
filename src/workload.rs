@@ -1928,6 +1928,8 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     // Combines PID + nanosecond timestamp to ensure each run generates different data
     // This prevents successive runs from generating identical data patterns
     crate::data_gen_pool::set_global_rng_seed(None);
+    // An agent lives on after the run.
+    let _give_back = crate::allocator::GiveBackAtEnd;
 
     let start = Instant::now();
     let deadline = start + cfg.duration;
@@ -2719,8 +2721,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             (full_uri, sz)
                         };
 
-                        // OPTIMIZED: Use cached data generator to reuse thread pool (50+ GB/s)
-                        // Previously: s3dlio::generate_controlled_data() created new pool each call (~1-2 GB/s)
+                        // This thread makes the data it writes, in a reused buffer (see data_gen_pool)
                         let buf = crate::data_gen_pool::generate_data_optimized(
                             sz as usize,
                             *dedup_factor,
