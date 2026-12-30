@@ -598,6 +598,11 @@ pub const WORKER_THREADS_MAX: usize = 512;
 /// those, with some to spare for the rest of the program
 pub const THREADS_PER_WORKER: usize = 4;
 
+/// Threads that a process of this program may need beside its workers: for each CPU (the runtimes of the program and of the I/O library)
+/// and in all (blocking calls of a runtime). On 96 CPUs, up to some 1250 were seen.
+pub const THREADS_PER_PROCESS_AND_CPU: usize = 8;
+pub const THREADS_PER_PROCESS: usize = 512;
+
 /// The kernel's large pages, which memory of at least this size is aligned to
 pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 

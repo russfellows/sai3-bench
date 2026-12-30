@@ -1744,6 +1744,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "libc",
  "num_cpus",
  "rand 0.9.5",
  "rayon",

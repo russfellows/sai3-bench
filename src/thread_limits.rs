@@ -3,7 +3,7 @@
 //! Containers and service managers often limit them (the control group's `pids.max`), and tokio ends the program with a panic when
 //! it cannot start one. So whoever wants many asks here first. (The limits of control groups of version 1 are not read.)
 
-use crate::constants::THREADS_PER_WORKER;
+use crate::constants::{THREADS_PER_PROCESS, THREADS_PER_PROCESS_AND_CPU, THREADS_PER_WORKER};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use tracing::warn;
@@ -20,8 +20,18 @@ const UNDECIDED: u8 = 0;
 const NO: u8 = 1;
 const YES: u8 = 2;
 
-/// Whether each of `workers` may have threads of its own. Says so if not.
-pub fn room_for(workers: usize) -> bool {
+/// Threads that `processes` processes with `workers` workers in all may need
+fn needed(workers: usize, processes: usize, cpus: usize) -> usize {
+    let process = cpus
+        .saturating_mul(THREADS_PER_PROCESS_AND_CPU)
+        .saturating_add(THREADS_PER_PROCESS);
+    workers
+        .saturating_mul(THREADS_PER_WORKER)
+        .saturating_add(processes.saturating_mul(process))
+}
+
+/// Whether each of `workers`, in `processes` processes, may have threads of its own. Says so if not.
+pub fn room_for(workers: usize, processes: usize) -> bool {
     match DECISION.load(Ordering::SeqCst) {
         NO => return false,
         YES => return true,
@@ -32,10 +42,11 @@ pub fn room_for(workers: usize) -> bool {
         Ok("1") => return true,
         _ => {}
     }
-    let (needed, left) = (workers.saturating_mul(THREADS_PER_WORKER), threads_left());
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (needed, left) = (needed(workers, processes, cpus), threads_left());
     if needed > left {
         warn!(
-            "The {workers} workers share threads, which is slower: they may need {needed} of their own, and this process may start only {left} more (pids.max of its control group, or ulimit -u)"
+            "The {workers} workers share threads, which is slower: with their own, up to {needed} may be needed, and only {left} more may be started (pids.max of its control group, or ulimit -u)"
         );
     }
     needed <= left
@@ -44,7 +55,7 @@ pub fn room_for(workers: usize) -> bool {
 /// Decides once for all runtimes that this process is about to start, with `workers` in all. Each for itself would see the same
 /// room, before the others have used it. The decision holds until the result is dropped.
 pub fn decide_for_all(workers: usize) -> Decided {
-    let answer = if room_for(workers) { YES } else { NO };
+    let answer = if room_for(workers, 1) { YES } else { NO };
     DECISION.store(answer, Ordering::SeqCst);
     Decided
 }
@@ -110,12 +121,19 @@ mod tests {
 
     #[test]
     fn a_decision_for_all_holds_until_it_is_dropped() {
-        assert!(room_for(1));
-        assert!(!room_for(usize::MAX)); // more than any limit, or than a number holds
+        assert!(room_for(1, 1));
+        // More than any limit. (Without one, the greatest number is still allowed.)
         let decided = decide_for_all(usize::MAX);
-        assert!(!room_for(1));
+        let answer = room_for(1, 1);
+        assert_eq!(answer, threads_left() == usize::MAX);
         drop(decided);
-        assert!(room_for(1));
+        assert!(room_for(1, 1));
+    }
+
+    #[test]
+    fn every_process_counts_with_its_own_threads() {
+        assert_eq!(needed(1024, 4, 96), 1024 * 4 + 4 * (8 * 96 + 512));
+        assert_eq!(needed(usize::MAX, 2, 8), usize::MAX);
     }
 
     #[test]

@@ -1917,11 +1917,13 @@ pub fn collect_endpoint_stats(
     }
 }
 
-/// Whether each worker gets a thread of its own. For local files it does: its data, its buffer and its system calls then stay
+/// Whether each worker should have a thread of its own. For local files it should: its data, its buffer and its system calls then stay
 /// near one core, and the system places the threads well by itself. On a runtime shared by all, an operation goes on in
 /// whatever thread is free, with whatever buffer was returned last, and on a large machine that costs a third of the CPU
 /// time and a fifth of the speed. Object storage waits for the network and not for system calls: there the runtime is right.
-fn workers_have_threads(cfg: &Config) -> bool {
+///
+/// Whether the system allows so many threads is another question: see [`crate::thread_limits::room_for`].
+pub(crate) fn workers_want_threads(cfg: &Config) -> bool {
     let local = match &cfg.multi_endpoint {
         Some(me) => me.endpoints.iter().all(|uri| store_is_local(uri)),
         None => cfg.workload.iter().all(|w| {
@@ -1932,7 +1934,7 @@ fn workers_have_threads(cfg: &Config) -> bool {
             })
         }),
     };
-    local && cfg.concurrency <= WORKER_THREADS_MAX && room_for(cfg.concurrency)
+    local && cfg.concurrency <= WORKER_THREADS_MAX
 }
 
 /// Public entry: run a config and print a summary-like struct back.
@@ -2526,7 +2528,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     // the retry closure's ownership requirement — now it's a cheap Arc bump.
     let cfg = Arc::new(cfg.clone());
 
-    let own_threads = workers_have_threads(&cfg);
+    let own_threads = workers_want_threads(&cfg) && room_for(cfg.concurrency, 1);
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency {
         let op_sems = op_semaphores.clone();

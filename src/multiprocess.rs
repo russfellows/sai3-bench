@@ -43,7 +43,10 @@ pub async fn run_multiprocess(
     );
 
     // Once for all of them: each for itself would see the same room, before the others have used it.
-    let have_threads = crate::thread_limits::room_for(threads_per_process * process_count);
+    let mut child_cfg = cfg.clone();
+    child_cfg.concurrency = threads_per_process;
+    let have_threads = crate::workload::workers_want_threads(&child_cfg)
+        && crate::thread_limits::room_for(threads_per_process * process_count, process_count);
 
     // Spawn child processes
     let mut children = Vec::with_capacity(process_count);
