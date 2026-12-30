@@ -17,8 +17,8 @@ All notable changes to sai3-bench are documented in this file.
   |---|---|---|
   | write 4 MiB | 26 GB/s, 476 CPUs busy | 89 GB/s, 17 |
   | write 16 MiB | 31 GB/s, 499 | 94 GB/s, 16 |
-  | read 4 MiB | 102 GB/s, 7 | 106 GB/s, 5 |
-  | read 16 MiB | 49 GB/s, 61 | 108 GB/s, 3 |
+  | read 4 MiB | 102 GB/s, 7 | 108 GB/s, 3.4 |
+  | read 16 MiB | 49 GB/s, 61 | 109 GB/s, 2.4 |
 
   - *Workers on local files* (`file://`, `direct://`; up to 512) have a thread each with a small runtime of its own, so that data, buffer
     and system calls stay near one core, and blocking calls do not all pass one queue (which allowed some 35,000 a second: 1 MiB
