@@ -67,6 +67,9 @@ pub fn run_multiruntime(
         cfg.concurrency, base_concurrency, remainder
     );
 
+    // Once for all of them: each for itself would see the same room, before the others have used it.
+    let _decided = crate::thread_limits::decide_for_all(cfg.concurrency);
+
     // Spawn worker threads
     let mut handles = Vec::new();
 

@@ -38,11 +38,9 @@ pub use crate::cleanup::cleanup_prepared_objects;
 
 // -----------------------------------------------------------------------------
 // Import chunked read constants from constants module
-use crate::constants::{
-    CHUNKED_READ_THRESHOLD, DIRECT_IO_CHUNK_SIZE, THREADS_PER_WORKER, WORKER_THREADS_MAX,
-};
+use crate::constants::{CHUNKED_READ_THRESHOLD, DIRECT_IO_CHUNK_SIZE, WORKER_THREADS_MAX};
 use crate::job_gate::store_is_local;
-use crate::thread_limits::threads_left;
+use crate::thread_limits::room_for;
 
 // -----------------------------------------------------------------------------
 // Multi-backend support infrastructure
@@ -1934,17 +1932,7 @@ fn workers_have_threads(cfg: &Config) -> bool {
             })
         }),
     };
-    if !local || cfg.concurrency > WORKER_THREADS_MAX {
-        return false;
-    }
-    let (needed, left) = (cfg.concurrency * THREADS_PER_WORKER, threads_left());
-    if needed > left {
-        warn!(
-            "The {} workers share threads, which is slower: they may need {needed} of their own, and this process may start only {left} more (pids.max of its control group, or ulimit -u)",
-            cfg.concurrency
-        );
-    }
-    needed <= left
+    local && cfg.concurrency <= WORKER_THREADS_MAX && room_for(cfg.concurrency)
 }
 
 /// Public entry: run a config and print a summary-like struct back.

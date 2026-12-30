@@ -42,6 +42,9 @@ pub async fn run_multiprocess(
         threads_per_process * process_count
     );
 
+    // Once for all of them: each for itself would see the same room, before the others have used it.
+    let have_threads = crate::thread_limits::room_for(threads_per_process * process_count);
+
     // Spawn child processes
     let mut children = Vec::with_capacity(process_count);
 
@@ -60,7 +63,11 @@ pub async fn run_multiprocess(
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("internal-worker")
             .arg("--worker-id")
-            .arg(proc_id.to_string());
+            .arg(proc_id.to_string())
+            .env(
+                crate::thread_limits::DECISION_VARIABLE,
+                if have_threads { "1" } else { "0" },
+            );
 
         // Add op-log argument if enabled
         if let Some(base_path) = op_log_base_path {
