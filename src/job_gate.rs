@@ -189,7 +189,9 @@ where
     GATE.spawn(future)
 }
 
-/// Like [`spawn`], but the task runs on a thread of its own, with a small runtime of its own.
+/// Like [`spawn`], but for a task on local files, on a thread of its own with a small runtime of its own: timers and blocking
+/// calls, no network. (In a runtime shared by all, every blocking call passes one queue, which allows some 35,000 a second
+/// on a large machine.) What the task leaves under way when it ends goes on, and the thread stays for it.
 pub fn spawn_on_own_thread<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -572,10 +574,14 @@ impl JobGate {
         F::Output: Send + 'static,
     {
         let counted = Counted::new(self, Kind::Task);
-        let handle = tokio::spawn(async move {
+        self.ended_with_the_job(tokio::spawn(async move {
             let _counted = counted;
             future.await
-        });
+        }))
+    }
+
+    /// Remember a task, to end it with the job.
+    fn ended_with_the_job<T>(&self, handle: JoinHandle<T>) -> JoinHandle<T> {
         let mut handles = self.handles.lock().expect("gate");
         // Prepare starts a task for each object: do not keep the handles of those that have ended.
         if handles.len() == handles.capacity() {
@@ -591,49 +597,59 @@ impl JobGate {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        type Outcome<T> = std::thread::Result<T>;
-        let counted = Counted::new(self, Kind::Task);
-        let (mut result, outcome) = tokio::sync::oneshot::channel::<Outcome<F::Output>>();
-        let (work, has_work) = std::sync::mpsc::channel::<F>();
-        let started = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .and_then(|runtime| {
-                std::thread::Builder::new()
-                    .name("sai3-worker".to_string())
-                    .spawn(move || {
-                        let _counted = counted;
-                        let Ok(future) = has_work.recv() else {
-                            return;
-                        };
-                        let done = runtime.block_on(async {
-                            let future = std::panic::AssertUnwindSafe(future);
-                            tokio::select! {
-                                done = futures::FutureExt::catch_unwind(future) => Some(done),
-                                // The task that waits for the result was ended, and so this one ends too.
-                                _ = result.closed() => None,
-                            }
-                        });
-                        if let Some(done) = done {
-                            let _ = result.send(done);
-                        }
-                        // Not simply dropped: that would wait for an operation that hangs in a blocking thread.
-                        runtime.shutdown_background();
-                    })
+        let shared = tokio::runtime::Handle::current();
+        let (work, has_work) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("sai3-worker".to_string())
+            .spawn(move || {
+                let Ok(work) = has_work.recv() else {
+                    return;
+                };
+                // Without the part for the network, which would take open files for each worker.
+                let own = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build();
+                let Ok(own) = own else {
+                    return shared.block_on(work);
+                };
+                own.block_on(work);
+                // An operation past its time limit goes on in a task of this runtime, which must live as long.
+                own.block_on(async {
+                    let tasks = tokio::runtime::Handle::current().metrics();
+                    while tasks.num_alive_tasks() > 0 {
+                        tokio::time::sleep(JOB_STOP_POLL_INTERVAL).await;
+                    }
+                });
+                // Not simply dropped: that would wait for a blocking call that nobody counts, and it may hang.
+                own.shutdown_background();
             });
         if let Err(e) = started {
-            // No more threads or files for this process: the shared runtime does the work as well, if not as fast.
+            // This process may have no more threads: the shared ones do the work as well, if not as fast.
             warn!("A worker shares the threads of the others: it cannot have its own ({e})");
             return self.spawn(future);
         }
-        let _ = work.send(future);
-        self.spawn(async move {
+        let counted = Counted::new(self, Kind::Task);
+        let (mut result, outcome) = tokio::sync::oneshot::channel();
+        let _ = work.send(async move {
+            let _counted = counted;
+            let future = std::panic::AssertUnwindSafe(future);
+            let done = tokio::select! {
+                done = futures::FutureExt::catch_unwind(future) => Some(done),
+                // The task that waits for the result was ended, and so this one ends too.
+                _ = result.closed() => None,
+            };
+            if let Some(done) = done {
+                let _ = result.send(done);
+            }
+        });
+        // Not counted: the work on the thread is.
+        self.ended_with_the_job(tokio::spawn(async move {
             match outcome.await {
                 Ok(Ok(value)) => value,
                 Ok(Err(panic)) => std::panic::resume_unwind(panic),
                 Err(_) => panic!("a worker thread ended without a result"),
             }
-        })
+        }))
     }
 
     /// Run the work of a job. If the gate is closed meanwhile, the work is given up as soon as none of its operations is
@@ -1308,6 +1324,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("{} tasks still counted", gate.tasks());
+    }
+
+    /// An operation past its time limit goes on and is counted, also when the worker that began it has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_operation_outlasts_a_worker_with_its_own_thread() {
+        let gate = Arc::new(JobGate::default());
+        gate.set_op_limit(Duration::from_millis(50));
+        let written = Arc::new(AtomicBool::new(false));
+        let (worker_gate, worker_written) = (Arc::clone(&gate), Arc::clone(&written));
+        let worker = gate.spawn_on_own_thread(async move {
+            let runtime = tokio::runtime::Handle::current();
+            worker_gate
+                .blocking_op(
+                    "write",
+                    || "x".into(),
+                    move || {
+                        // As a local store does it: asynchronous code in a blocking thread, with timers and blocking calls.
+                        runtime.block_on(async {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            tokio::task::spawn_blocking(|| ()).await.unwrap();
+                        });
+                        worker_written.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+        });
+        assert!(worker.await.unwrap().is_err(), "it was past its limit");
+        assert!(!written.load(Ordering::SeqCst));
+        assert_eq!(gate.leftovers(), 1);
+        for _ in 0..200 {
+            if gate.leftovers() == 0 && gate.tasks() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(written.load(Ordering::SeqCst), "the write was cut off");
+        assert_eq!((gate.leftovers(), gate.tasks()), (0, 0));
     }
 
     /// The end of a job ends the thread too, although it waits for something that never comes.

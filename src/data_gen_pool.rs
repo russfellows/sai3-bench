@@ -375,6 +375,29 @@ mod tests {
         assert!(PUT_BUFFERS.reused() > 0, "no buffer was reused");
     }
 
+    /// Objects from a page to a block start on a page, and share no data with each other.
+    #[test]
+    fn small_objects_are_aligned_and_never_repeat_a_page() {
+        let mut seen = std::collections::HashSet::new();
+        for size in [4096, 5000, 128 << 10, 700_000, POOL_BLOCK_SIZE] {
+            for object in 0..40 {
+                let data = generate_data_optimized(size, 1, 1);
+                assert_eq!(data.len(), size);
+                assert_eq!(data.as_ptr() as usize % 4096, 0, "{size} bytes");
+                for page in data.as_chunks::<4096>().0 {
+                    let start: [u8; 16] = page[..16].try_into().unwrap();
+                    assert!(seen.insert(start), "{size} bytes, object {object}");
+                }
+            }
+        }
+        // Tiny ones follow each other without a gap.
+        let (a, b) = (
+            generate_data_optimized(100, 1, 1),
+            generate_data_optimized(100, 1, 1),
+        );
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn large_objects_have_the_compressible_and_repeated_share_that_was_asked() {
         let size = 8 * POOL_BLOCK_SIZE;

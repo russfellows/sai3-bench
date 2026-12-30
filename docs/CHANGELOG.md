@@ -17,11 +17,16 @@ All notable changes to sai3-bench are documented in this file.
   |---|---|---|
   | write 4 MiB | 26 GB/s, 476 CPUs busy | 89 GB/s, 17 |
   | write 16 MiB | 31 GB/s, 499 | 94 GB/s, 16 |
-  | read 4 MiB | 102 GB/s, 7 | 108 GB/s, 3.5 |
-  | read 16 MiB | 49 GB/s, 61 | 108 GB/s, 2.4 |
+  | read 4 MiB | 102 GB/s, 7 | 106 GB/s, 5 |
+  | read 16 MiB | 49 GB/s, 61 | 108 GB/s, 3 |
 
-  - *Workers on local files* (`file://`, `direct://`; up to 512) have a thread each, so that data, buffer and system calls stay near
-    one core. The system places the threads; nothing is pinned. Object storage uses the shared runtime as before.
+  - *Workers on local files* (`file://`, `direct://`; up to 512) have a thread each with a small runtime of its own, so that data, buffer
+    and system calls stay near one core, and blocking calls do not all pass one queue (which allowed some 35,000 a second: 1 MiB
+    reads now run at 96 GB/s instead of 35). The system places the threads; nothing is pinned. Object storage uses the shared
+    runtime as before.
+  - *Small objects*: the data of a PUT of 4 KiB to 1 MiB lies on a page boundary, so direct I/O no longer copies it (1 MiB PUTs
+    into 64 folders: 59 to 80 GB/s). Many workers that create small files in *one* folder still wait for each other in the file
+    system; `prepare: key_prefix_shards` spreads them over folders.
   - *Write data*: a PUT above 1 MiB makes its own data, on its own thread, in a page-aligned buffer that is used again
     afterwards and never zeroed in between. Before, every PUT woke a pool with a thread for each CPU, which spent nearly all of
     its time looking for work. `DGEN_THREADS` no longer has a part in this.

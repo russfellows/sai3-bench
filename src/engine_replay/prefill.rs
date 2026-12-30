@@ -439,8 +439,10 @@ pub async fn prefill(
                             "the data of {uri} was not made within {} s (data generation)",
                             limit.as_secs()
                         )
-                    })??;
-                // Closed: another write has failed, and no new one starts.
+                    })
+                    .and_then(|made| made)
+                    .inspect_err(|_| slots.close())?;
+                // Closed: another object has failed, and no new write starts.
                 let Ok(_slot) = slots.acquire().await else {
                     return Ok(None);
                 };
