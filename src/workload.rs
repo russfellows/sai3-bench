@@ -2528,7 +2528,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     // the retry closure's ownership requirement — now it's a cheap Arc bump.
     let cfg = Arc::new(cfg.clone());
 
-    let own_threads = workers_want_threads(&cfg) && room_for(cfg.concurrency, 1);
+    let own_threads = workers_want_threads(&cfg) && room_for(cfg.concurrency, 0);
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency {
         let op_sems = op_semaphores.clone();

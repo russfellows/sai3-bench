@@ -20,7 +20,7 @@ const UNDECIDED: u8 = 0;
 const NO: u8 = 1;
 const YES: u8 = 2;
 
-/// Threads that `processes` processes with `workers` workers in all may need
+/// Threads that may be needed for `workers` workers in all, and for `processes` processes (or runtimes) that are still to be started
 fn needed(workers: usize, processes: usize, cpus: usize) -> usize {
     let process = cpus
         .saturating_mul(THREADS_PER_PROCESS_AND_CPU)
@@ -30,7 +30,8 @@ fn needed(workers: usize, processes: usize, cpus: usize) -> usize {
         .saturating_add(processes.saturating_mul(process))
 }
 
-/// Whether each of `workers`, in `processes` processes, may have threads of its own. Says so if not.
+/// Whether each of `workers` may have threads of its own, if `processes` processes (or runtimes) are still to be started for them: 0
+/// if they run in this one, whose own threads the system has counted. Says so if not.
 pub fn room_for(workers: usize, processes: usize) -> bool {
     match DECISION.load(Ordering::SeqCst) {
         NO => return false,
@@ -54,8 +55,8 @@ pub fn room_for(workers: usize, processes: usize) -> bool {
 
 /// Decides once for all runtimes that this process is about to start, with `workers` in all. Each for itself would see the same
 /// room, before the others have used it. The decision holds until the result is dropped.
-pub fn decide_for_all(workers: usize) -> Decided {
-    let answer = if room_for(workers, 1) { YES } else { NO };
+pub fn decide_for_all(workers: usize, runtimes: usize) -> Decided {
+    let answer = if room_for(workers, runtimes) { YES } else { NO };
     DECISION.store(answer, Ordering::SeqCst);
     Decided
 }
@@ -121,19 +122,21 @@ mod tests {
 
     #[test]
     fn a_decision_for_all_holds_until_it_is_dropped() {
-        assert!(room_for(1, 1));
+        assert!(room_for(1, 0));
         // More than any limit. (Without one, the greatest number is still allowed.)
-        let decided = decide_for_all(usize::MAX);
-        let answer = room_for(1, 1);
+        let decided = decide_for_all(usize::MAX, 2);
+        let answer = room_for(1, 0);
         assert_eq!(answer, threads_left() == usize::MAX);
         drop(decided);
-        assert!(room_for(1, 1));
+        assert!(room_for(1, 0));
     }
 
     #[test]
     fn every_process_counts_with_its_own_threads() {
         assert_eq!(needed(1024, 4, 96), 1024 * 4 + 4 * (8 * 96 + 512));
         assert_eq!(needed(usize::MAX, 2, 8), usize::MAX);
+        // Those of this process are there already.
+        assert_eq!(needed(64, 0, 576), 64 * 4);
     }
 
     #[test]

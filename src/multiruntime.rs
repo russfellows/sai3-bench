@@ -71,7 +71,7 @@ pub fn run_multiruntime(
     let mut largest = cfg.clone();
     largest.concurrency = cfg.concurrency.div_ceil(num_workers);
     let _decided = crate::workload::workers_want_threads(&largest)
-        .then(|| crate::thread_limits::decide_for_all(cfg.concurrency));
+        .then(|| crate::thread_limits::decide_for_all(cfg.concurrency, num_workers));
 
     // Spawn worker threads
     let mut handles = Vec::new();
