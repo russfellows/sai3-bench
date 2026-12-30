@@ -33,8 +33,8 @@
 //! than on the data, and those that have nothing to do here sleep.
 
 use crate::constants::{
-    ENGINE_BUFFER_ALIGN, ENGINE_FREE_MEMORY_MARGIN_BYTES, ENGINE_REFILL_SLOWDOWN,
-    ENGINE_WRITE_PREP_CPU_DIVISOR, ENGINE_WRITE_PREP_MAX_THREADS,
+    BUFFER_SIZE_STEPS, ENGINE_BUFFER_ALIGN, ENGINE_FREE_MEMORY_MARGIN_BYTES,
+    ENGINE_REFILL_SLOWDOWN, ENGINE_WRITE_PREP_CPU_DIVISOR, ENGINE_WRITE_PREP_MAX_THREADS,
 };
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
@@ -46,7 +46,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// Capacity of the buffer for an object of `len` bytes.
 fn size_class(len: usize) -> usize {
-    len.max(ENGINE_BUFFER_ALIGN).next_power_of_two()
+    let len = len.max(ENGINE_BUFFER_ALIGN);
+    let step = (len.next_power_of_two() / BUFFER_SIZE_STEPS).max(ENGINE_BUFFER_ALIGN);
+    len.next_multiple_of(step)
 }
 
 /// Threads that generate write data, for all engines together: as many as `DGEN_THREADS` says, or a share of the CPUs. More
@@ -177,8 +179,8 @@ fn current_node() -> u32 {
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     cap: usize,
-    /// NUMA node of the thread that made it. The kernel puts memory near the thread that touches it first, and that is the
-    /// same thread: it fills the buffer next.
+    /// NUMA node of the thread that made it. New memory comes from there, since that thread is the first to use it (memory that
+    /// the allocator had before may be elsewhere). A wrong node costs a little speed, nothing else.
     node: u32,
 }
 
@@ -543,10 +545,8 @@ impl WritePrep {
             buffers: buffers.max(1),
             buffer_bytes: size_class(buffer_bytes),
         });
-        // Mix the clock into the seeds so that two runs do not write the same data.
-        let base = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+        // Random, so that no two runs and no two hosts write the same data.
+        let base = rand::random::<u64>();
         let threads = (0..at_once.max(1))
             .map(|n| {
                 let inner = Arc::clone(&inner);
@@ -560,18 +560,14 @@ impl WritePrep {
         Arc::new(Self {
             inner,
             threads: Mutex::new(threads),
-            next_seed: AtomicU64::new(base | 1),
+            next_seed: AtomicU64::new(base),
         })
     }
 
     /// Ask for `len` bytes of fresh data, needed at `due` (ns since the start of the replay; an estimate will do).
     pub fn request(&self, len: usize, due: i64) -> Prepared {
         let (reply, data) = tokio::sync::oneshot::channel();
-        // Seeds are spread with an odd multiplier so that nearby seeds are unrelated.
-        let seed = self
-            .next_seed
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let seed = self.next_seed.fetch_add(1, Ordering::Relaxed);
         let mut s = self.inner.lock();
         let id = s.next_id;
         s.next_id += 1;
@@ -723,6 +719,21 @@ mod tests {
             fill_buffer(&mut b, 42).unwrap();
             let unwritten = a.iter().zip(&b).filter(|(x, y)| x != y).count();
             assert_eq!(unwritten, 0, "{unwritten} of {len} bytes left unwritten");
+        }
+    }
+
+    #[test]
+    fn little_of_a_buffer_is_unused_and_the_usual_sizes_fit_exactly() {
+        for power in [4096, 1 << 20, 4 << 20, 32 << 20] {
+            assert_eq!(size_class(power), power);
+        }
+        for len in [1, 4097, 5_000_000, 65 << 20, 9 << 30] {
+            let class = size_class(len);
+            assert!(class >= len && class.is_multiple_of(ENGINE_BUFFER_ALIGN));
+            assert!(
+                class <= len + len / 4 + ENGINE_BUFFER_ALIGN,
+                "{len}: {class}"
+            );
         }
     }
 

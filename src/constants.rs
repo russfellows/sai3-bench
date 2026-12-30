@@ -590,7 +590,21 @@ pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
 /// Never more threads than this generate write data: each makes gigabytes a second, and the memory is the limit by then
 pub const ENGINE_WRITE_PREP_MAX_THREADS: usize = 32;
 
-/// Idle write buffers that a workload keeps for its next PUTs. What is above it is given back when a PUT ends.
+/// Up to this many workers on local files have a thread each; more share the runtime. (It is also the number of blocking calls
+/// that a tokio runtime makes at once.)
+pub const WORKER_THREADS_MAX: usize = 512;
+
+/// The kernel's large pages, which memory of at least this size is aligned to
+pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The allocator remembers for this many large pages (32 GiB) that the kernel was asked for them
+pub const HUGE_PAGES_REMEMBERED: usize = 16 * 1024;
+
+/// Buffers have sizes in steps of one part in this many of the next power of two, so at most so much is unused
+pub const BUFFER_SIZE_STEPS: usize = 8;
+
+/// Idle write buffers that a workload keeps for its next PUTs; above it the allocator gets them, for any use. There are never
+/// more of them than were in use at once.
 pub const PUT_BUFFERS_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024 * 1024;
 
 /// Blocking threads of the runtime for what needs one now and then (deletes, the start-state check), besides

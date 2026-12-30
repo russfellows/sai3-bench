@@ -1457,6 +1457,7 @@ impl Agent for AgentSvc {
         req: Request<RunWorkloadRequest>,
     ) -> Result<Response<WorkloadSummary>, Status> {
         info!("Received run_workload request");
+        let _give_back = sai3_bench::allocator::GiveBackAtEnd;
 
         let RunWorkloadRequest {
             config_yaml,
@@ -2798,6 +2799,8 @@ impl Agent for AgentSvc {
 
                                                 // Every storage operation of this job has the job's time limit (B-005).
                                                 sai3_bench::job_gate::begin_job(config.op_limit_secs());
+                                                // The stages of a job share their buffers; the agent lives on without them.
+                                                let _give_back = sai3_bench::allocator::GiveBackAtEnd;
                                                 // Execute stage-driven workflow
                                                 let work = execute_stages_workflow(
                                                     stages,

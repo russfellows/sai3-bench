@@ -391,7 +391,7 @@ pub async fn prefill(
     // one that is ready. The memory has room for both.
     let slots = Arc::new(tokio::sync::Semaphore::new(args.writes_at_once));
     let tasks_at_once = args.writes_at_once.saturating_mul(2);
-    let mut tasks: tokio::task::JoinSet<Result<u64>> = tokio::task::JoinSet::new();
+    let mut tasks: tokio::task::JoinSet<Result<Option<u64>>> = tokio::task::JoinSet::new();
     let mut failure: Option<anyhow::Error> = None;
     'engines: for (s, _, objects) in &wanted {
         let folder = engine_folder(&args.target, s.number);
@@ -409,11 +409,12 @@ pub async fn prefill(
             while tasks.len() >= tasks_at_once {
                 if let Some(r) = tasks.join_next().await {
                     match r {
-                        Ok(Ok(b)) => {
+                        Ok(Ok(Some(b))) => {
                             summary.objects_written += 1;
                             summary.bytes_written += b;
                             summary.empty_objects += u64::from(b == 0);
                         }
+                        Ok(Ok(None)) => {}
                         Ok(Err(e)) => failure = Some(failure.take().unwrap_or(e)),
                         Err(e) => failure = Some(failure.take().unwrap_or_else(|| e.into())),
                     }
@@ -439,9 +440,12 @@ pub async fn prefill(
                             limit.as_secs()
                         )
                     })??;
-                let _slot = slots.acquire_owned().await?;
-                match crate::job_gate::limit_outside_gate() {
-                    None => store.write(&uri, data).await?,
+                // Closed: another write has failed, and no new one starts.
+                let Ok(_slot) = slots.acquire().await else {
+                    return Ok(None);
+                };
+                let written = match crate::job_gate::limit_outside_gate() {
+                    None => store.write(&uri, data).await,
                     Some(limit) => tokio::time::timeout(limit, store.write(&uri, data))
                         .await
                         .map_err(|_| {
@@ -449,19 +453,25 @@ pub async fn prefill(
                                 "storage operation write on {uri} took longer than its time limit of {} s (op_timeout_secs)",
                                 limit.as_secs_f64()
                             )
-                        })??,
+                        })
+                        .and_then(|written| written),
+                };
+                if let Err(e) = written {
+                    slots.close(); // before the slot is free
+                    return Err(e);
                 }
-                Ok(bytes)
+                Ok(Some(bytes))
             });
         }
     }
     while let Some(r) = tasks.join_next().await {
         match r {
-            Ok(Ok(b)) => {
+            Ok(Ok(Some(b))) => {
                 summary.objects_written += 1;
                 summary.bytes_written += b;
                 summary.empty_objects += u64::from(b == 0);
             }
+            Ok(Ok(None)) => {}
             Ok(Err(e)) => failure = Some(failure.take().unwrap_or(e)),
             Err(e) => failure = Some(failure.take().unwrap_or_else(|| e.into())),
         }

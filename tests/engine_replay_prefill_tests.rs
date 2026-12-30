@@ -608,6 +608,8 @@ fn a_starting_point_that_is_not_a_whole_minute_is_refused_by_replay_and_prefill(
 /// Counts the writes in flight; each takes a while.
 struct SlowWrites {
     inner: S3dlioStore,
+    fail: bool,
+    started: AtomicUsize,
     now: AtomicUsize,
     most: AtomicUsize,
 }
@@ -620,8 +622,12 @@ impl EngineStore for SlowWrites {
     async fn write(&self, uri: &str, data: bytes::Bytes) -> anyhow::Result<()> {
         let now = self.now.fetch_add(1, SeqCst) + 1;
         self.most.fetch_max(now, SeqCst);
+        self.started.fetch_add(1, SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let result = self.inner.write(uri, data).await;
+        let result = match self.fail {
+            true => Err(anyhow::anyhow!("made-up failure")),
+            false => self.inner.write(uri, data).await,
+        };
         self.now.fetch_sub(1, SeqCst);
         result
     }
@@ -636,10 +642,8 @@ impl EngineStore for SlowWrites {
     }
 }
 
-/// The data of further objects is made ahead, but no more writes than asked for are in flight, and never fewer while there
-/// are objects left.
-#[test]
-fn as_many_writes_as_asked_for_are_in_flight() {
+/// Prefill 24 objects with 3 writes at once.
+fn prefill_24(fail: bool) -> (anyhow::Result<u64>, Arc<SlowWrites>) {
     let dir = scratch();
     let list = dir.path().join("many.present.tsv");
     let mut text = String::from("minute\tfile\tbytes\n");
@@ -653,10 +657,29 @@ fn as_many_writes_as_asked_for_are_in_flight() {
     a.writes_at_once = 3;
     let store = Arc::new(SlowWrites {
         inner: S3dlioStore::new(),
+        fail,
+        started: AtomicUsize::new(0),
         now: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
     });
-    let summary = rt().block_on(prefill(&a, store.clone(), &Plenty)).unwrap();
-    assert_eq!(summary.objects_written, 24);
+    let result = rt().block_on(prefill(&a, store.clone(), &Plenty));
+    (result.map(|s| s.objects_written), store)
+}
+
+/// The data of further objects is made ahead, but no more writes than asked for are in flight, and never fewer while there
+/// are objects left.
+#[test]
+fn as_many_writes_as_asked_for_are_in_flight() {
+    let (written, store) = prefill_24(false);
+    assert_eq!(written.unwrap(), 24);
     assert_eq!(store.most.load(SeqCst), 3);
+}
+
+/// Those under way end; those whose data is ready do not start.
+#[test]
+fn no_write_starts_after_one_has_failed() {
+    let (written, store) = prefill_24(true);
+    let error = format!("{:#}", written.unwrap_err());
+    assert!(error.contains("made-up failure"), "{error}");
+    assert_eq!(store.started.load(SeqCst), 3);
 }

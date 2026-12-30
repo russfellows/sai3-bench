@@ -50,6 +50,7 @@ pub fn set_global_rng_seed(agent_id: Option<&str>) {
 
     let mut hasher = DefaultHasher::new();
     std::process::id().hash(&mut hasher);
+    rand::random::<u64>().hash(&mut hasher); // hosts may have the same process number and time
     if let Some(id) = agent_id {
         id.hash(&mut hasher);
     }
@@ -141,10 +142,6 @@ pub(crate) fn drop_idle_buffers() {
 /// Large objects generated so far: each has a seed of its own.
 static LARGE_OBJECTS: AtomicU64 = AtomicU64::new(0);
 
-/// Objects have seeds this far apart (2^64 over the golden ratio, odd). The generator gives the blocks of an object the seeds
-/// that follow the object's, so seeds counted up by one would give neighbouring objects the same blocks.
-const OBJECT_SEED_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
-
 fn generate_large(size: usize, dedup: usize, compress: usize, seed: u64) -> Bytes {
     let object = LARGE_OBJECTS.fetch_add(1, Ordering::Relaxed);
     let mut buf = PUT_BUFFERS.acquire(size);
@@ -156,11 +153,10 @@ fn generate_large(size: usize, dedup: usize, compress: usize, seed: u64) -> Byte
         max_threads: Some(1),
         numa_node: None,
         block_size: None,
-        seed: Some(seed.wrapping_add(object.wrapping_mul(OBJECT_SEED_STEP))),
+        seed: Some(seed.wrapping_add(object)),
     })
     .fill_chunk(buf.as_mut_slice());
-    // What was in the buffer before must never be written again.
-    assert_eq!(written, size, "the data generator left bytes unwritten");
+    assert_eq!(written, size, "the generator was made for this size");
     Bytes::from_owner(buf)
 }
 

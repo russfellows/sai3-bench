@@ -38,7 +38,8 @@ pub use crate::cleanup::cleanup_prepared_objects;
 
 // -----------------------------------------------------------------------------
 // Import chunked read constants from constants module
-use crate::constants::{CHUNKED_READ_THRESHOLD, DIRECT_IO_CHUNK_SIZE};
+use crate::constants::{CHUNKED_READ_THRESHOLD, DIRECT_IO_CHUNK_SIZE, WORKER_THREADS_MAX};
+use crate::job_gate::store_is_local;
 
 // -----------------------------------------------------------------------------
 // Multi-backend support infrastructure
@@ -1915,6 +1916,24 @@ pub fn collect_endpoint_stats(
     }
 }
 
+/// Whether each worker gets a thread of its own. For local files it does: its data, its buffer and its system calls then stay
+/// near one core, and the system places the threads well by itself. On a runtime shared by all, an operation goes on in
+/// whatever thread is free, with whatever buffer was returned last, and on a large machine that costs a third of the CPU
+/// time and a fifth of the speed. Object storage waits for the network and not for system calls: there the runtime is right.
+fn workers_have_threads(cfg: &Config) -> bool {
+    let local = match &cfg.multi_endpoint {
+        Some(me) => me.endpoints.iter().all(|uri| store_is_local(uri)),
+        None => cfg.workload.iter().all(|w| {
+            store_is_local(&match &w.spec {
+                op @ OpSpec::Get { .. } => cfg.get_uri(op),
+                op @ OpSpec::Put { .. } => cfg.get_put_size_spec(op).0,
+                op => cfg.get_meta_uri(op),
+            })
+        }),
+    };
+    local && cfg.concurrency <= WORKER_THREADS_MAX
+}
+
 /// Public entry: run a config and print a summary-like struct back.
 pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Summary> {
     // The job's limit (an agent began the job already; its counts stay across stages)
@@ -1928,8 +1947,6 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     // Combines PID + nanosecond timestamp to ensure each run generates different data
     // This prevents successive runs from generating identical data patterns
     crate::data_gen_pool::set_global_rng_seed(None);
-    // An agent lives on after the run.
-    let _give_back = crate::allocator::GiveBackAtEnd;
 
     let start = Instant::now();
     let deadline = start + cfg.duration;
@@ -2508,6 +2525,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     // the retry closure's ownership requirement — now it's a cheap Arc bump.
     let cfg = Arc::new(cfg.clone());
 
+    let own_threads = workers_have_threads(&cfg);
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency {
         let op_sems = op_semaphores.clone();
@@ -2524,7 +2542,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
         let multi_ep_cache = multi_ep_cache.clone(); // Clone multi-endpoint cache for this worker
         let error_tracker = error_tracker.clone(); // Clone error tracker for this worker
 
-        handles.push(crate::job_gate::spawn(async move {
+        let worker = async move {
             //let mut ws = WorkerStats::new();
             let mut ws: WorkerStats = Default::default();
 
@@ -2574,16 +2592,18 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             let base_uri = if use_multi_ep {
                                 if let Some(ref me_cfg) = cfg.multi_endpoint {
                                     // Extract file index from path (e.g., "file_00000009.dat" → 9)
-                                    let file_idx = extract_file_index_from_path(&file_path)
-                                        .unwrap_or(0);  // Fallback to endpoint 0
+                                    let file_idx =
+                                        extract_file_index_from_path(&file_path).unwrap_or(0); // Fallback to endpoint 0
                                     let endpoint_idx = file_idx % me_cfg.endpoints.len();
                                     &me_cfg.endpoints[endpoint_idx]
                                 } else {
-                                    cfg.target.as_ref()
-                                        .ok_or_else(|| anyhow!("target or multi_endpoint required in tree mode"))?
+                                    cfg.target.as_ref().ok_or_else(|| {
+                                        anyhow!("target or multi_endpoint required in tree mode")
+                                    })?
                                 }
                             } else {
-                                cfg.target.as_ref()
+                                cfg.target
+                                    .as_ref()
                                     .ok_or_else(|| anyhow!("target required in tree mode"))?
                             };
                             if base_uri.ends_with('/') {
@@ -2593,7 +2613,8 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             }
                         } else {
                             let original_uri = cfg.get_uri(op);
-                            let uri = rewrite_pattern_for_pool(&original_uri, false, separate_pools);
+                            let uri =
+                                rewrite_pattern_for_pool(&original_uri, false, separate_pools);
                             let src = pre.get_for_uri(&uri).unwrap();
                             let mut r = rng();
                             let uris_guard = src.full_uris.read().unwrap();
@@ -2606,23 +2627,21 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let cfg_for_get = cfg.clone();
                         let uri_for_closure = full_uri.clone();
 
-                        let result = execute_with_error_handling(
-                            "GET",
-                            &error_tracker,
-                            || async {
-                                let t0 = Instant::now();
-                                let bytes = get_object_cached(
-                                    &uri_for_closure,
-                                    &store_cache_get,
-                                    &multi_ep_cache_get,
-                                    &cfg_for_get,
-                                    None,  // agent_config: None for standalone mode
-                                    use_multi_ep,
-                                ).await?;
-                                let duration = t0.elapsed();
-                                Ok((bytes, duration))
-                            }
-                        ).await;
+                        let result = execute_with_error_handling("GET", &error_tracker, || async {
+                            let t0 = Instant::now();
+                            let bytes = get_object_cached(
+                                &uri_for_closure,
+                                &store_cache_get,
+                                &multi_ep_cache_get,
+                                &cfg_for_get,
+                                None, // agent_config: None for standalone mode
+                                use_multi_ep,
+                            )
+                            .await?;
+                            let duration = t0.elapsed();
+                            Ok((bytes, duration))
+                        })
+                        .await;
 
                         match result {
                             Ok(Some((bytes, duration))) => {
@@ -2654,7 +2673,11 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             }
                         }
                     }
-                    OpSpec::Put { dedup_factor, compress_factor, .. } => {
+                    OpSpec::Put {
+                        dedup_factor,
+                        compress_factor,
+                        ..
+                    } => {
                         // Multi-endpoint routing is automatic when a multi_endpoint block is present.
                         let use_multi_ep = cfg.multi_endpoint.is_some();
 
@@ -2676,15 +2699,18 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             // v0.8.53: Multi-endpoint support for tree mode with round-robin mapping
                             let base_uri = if use_multi_ep {
                                 if let Some(ref me_cfg) = cfg.multi_endpoint {
-                                    let file_idx = extract_file_index_from_path(&file_path).unwrap_or(0);
+                                    let file_idx =
+                                        extract_file_index_from_path(&file_path).unwrap_or(0);
                                     let endpoint_idx = file_idx % me_cfg.endpoints.len();
                                     &me_cfg.endpoints[endpoint_idx]
                                 } else {
-                                    cfg.target.as_ref()
-                                        .ok_or_else(|| anyhow!("target or multi_endpoint required in tree mode"))?
+                                    cfg.target.as_ref().ok_or_else(|| {
+                                        anyhow!("target or multi_endpoint required in tree mode")
+                                    })?
                                 }
                             } else {
-                                cfg.target.as_ref()
+                                cfg.target
+                                    .as_ref()
                                     .ok_or_else(|| anyhow!("target required in tree mode"))?
                             };
                             let full_uri = if base_uri.ends_with('/') {
@@ -2704,7 +2730,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             let key = {
                                 let mut r = rng();
                                 let rand_val = r.random::<u64>();
-                                let shards = cfg.prepare.as_ref()
+                                let shards = cfg
+                                    .prepare
+                                    .as_ref()
                                     .map(|p| p.key_prefix_shards)
                                     .unwrap_or(0);
                                 if shards > 0 {
@@ -2725,7 +2753,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let buf = crate::data_gen_pool::generate_data_optimized(
                             sz as usize,
                             *dedup_factor,
-                            *compress_factor
+                            *compress_factor,
                         );
 
                         let store_cache_put = store_cache.clone();
@@ -2733,38 +2761,36 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let cfg_for_put = cfg.clone();
                         let uri_for_closure = full_uri.clone();
 
-                        let result = execute_with_error_handling(
-                            "PUT",
-                            &error_tracker,
-                            || async {
-                                // Internal (setup) latency: everything from the start of the Put
-                                // handler (t_pre, set before data-gen) to this point where we are
-                                // about to issue the I/O.  Includes data-gen, URI construction,
-                                // Arc clones, and the Tokio task-scheduling delay.
-                                // Note: t_pre is Copy (Instant), captured cheaply into this Fn closure.
-                                let setup_dur = t_pre.elapsed();
+                        let result = execute_with_error_handling("PUT", &error_tracker, || async {
+                            // Internal (setup) latency: everything from the start of the Put
+                            // handler (t_pre, set before data-gen) to this point where we are
+                            // about to issue the I/O.  Includes data-gen, URI construction,
+                            // Arc clones, and the Tokio task-scheduling delay.
+                            // Note: t_pre is Copy (Instant), captured cheaply into this Fn closure.
+                            let setup_dur = t_pre.elapsed();
 
-                                let t_call = Instant::now();
-                                // External (I/O) latency: returned directly from put_object_cached.
-                                let io_dur = put_object_cached(
-                                    &uri_for_closure,
-                                    buf.clone(),  // Clone is cheap: Bytes is Arc-like
-                                    &store_cache_put,
-                                    &multi_ep_cache_put,
-                                    &cfg_for_put,
-                                    None,  // agent_config: None for standalone mode
-                                    use_multi_ep,
-                                ).await?;
-                                let total_dur = t_call.elapsed(); // includes get_cached_store + io
-                                Ok((setup_dur, io_dur, total_dur))
-                            }
-                        ).await;
+                            let t_call = Instant::now();
+                            // External (I/O) latency: returned directly from put_object_cached.
+                            let io_dur = put_object_cached(
+                                &uri_for_closure,
+                                buf.clone(), // Clone is cheap: Bytes is Arc-like
+                                &store_cache_put,
+                                &multi_ep_cache_put,
+                                &cfg_for_put,
+                                None, // agent_config: None for standalone mode
+                                use_multi_ep,
+                            )
+                            .await?;
+                            let total_dur = t_call.elapsed(); // includes get_cached_store + io
+                            Ok((setup_dur, io_dur, total_dur))
+                        })
+                        .await;
 
                         match result {
                             Ok(Some((setup_dur, io_dur, total_dur))) => {
                                 let bucket = crate::metrics::bucket_index(buf.len());
                                 ws.hist_put.record(bucket, total_dur);
-                                ws.hist_put_setup.record_nanos(bucket, setup_dur);  // sub-µs: use ns resolution
+                                ws.hist_put_setup.record_nanos(bucket, setup_dur); // sub-µs: use ns resolution
                                 ws.hist_put_io.record(bucket, io_dur);
                                 ws.put_ops += 1;
                                 ws.put_bytes += sz;
@@ -2783,7 +2809,11 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                                         if full_uri.starts_with(&format!("{}/", src_base))
                                             || full_uri.starts_with(src_base)
                                         {
-                                            get_src.full_uris.write().unwrap().push(full_uri.clone());
+                                            get_src
+                                                .full_uris
+                                                .write()
+                                                .unwrap()
+                                                .push(full_uri.clone());
                                             break;
                                         }
                                     }
@@ -2816,23 +2846,22 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let multi_ep_cache_list = multi_ep_cache.clone();
                         let cfg_for_list = cfg.clone();
 
-                        let result = execute_with_error_handling(
-                            "LIST",
-                            &error_tracker,
-                            || async {
+                        let result =
+                            execute_with_error_handling("LIST", &error_tracker, || async {
                                 let t0 = Instant::now();
                                 let _keys = list_objects_cached(
                                     &uri,
                                     &store_cache_list,
                                     &multi_ep_cache_list,
                                     &cfg_for_list,
-                                    None,  // agent_config: None for standalone mode
+                                    None, // agent_config: None for standalone mode
                                     use_multi_ep,
-                                ).await?;
+                                )
+                                .await?;
                                 let duration = t0.elapsed();
                                 Ok(duration)
-                            }
-                        ).await;
+                            })
+                            .await;
 
                         match result {
                             Ok(Some(duration)) => {
@@ -2870,15 +2899,18 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             // v0.8.53: Multi-endpoint support for tree mode with round-robin mapping
                             let base_uri = if use_multi_ep {
                                 if let Some(ref me_cfg) = cfg.multi_endpoint {
-                                    let file_idx = extract_file_index_from_path(&file_path).unwrap_or(0);
+                                    let file_idx =
+                                        extract_file_index_from_path(&file_path).unwrap_or(0);
                                     let endpoint_idx = file_idx % me_cfg.endpoints.len();
                                     &me_cfg.endpoints[endpoint_idx]
                                 } else {
-                                    cfg.target.as_ref()
-                                        .ok_or_else(|| anyhow!("target or multi_endpoint required in tree mode"))?
+                                    cfg.target.as_ref().ok_or_else(|| {
+                                        anyhow!("target or multi_endpoint required in tree mode")
+                                    })?
                                 }
                             } else {
-                                cfg.target.as_ref()
+                                cfg.target
+                                    .as_ref()
                                     .ok_or_else(|| anyhow!("target required in tree mode"))?
                             };
                             if base_uri.ends_with('/') {
@@ -2888,9 +2920,11 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             }
                         } else {
                             let original_pattern = cfg.get_meta_uri(op);
-                            let pattern = rewrite_pattern_for_pool(&original_pattern, false, separate_pools);
-                            let src = pre.stat_for_uri(&pattern)
-                                .ok_or_else(|| anyhow!("No pre-resolved URIs for STAT pattern: {}", pattern))?;
+                            let pattern =
+                                rewrite_pattern_for_pool(&original_pattern, false, separate_pools);
+                            let src = pre.stat_for_uri(&pattern).ok_or_else(|| {
+                                anyhow!("No pre-resolved URIs for STAT pattern: {}", pattern)
+                            })?;
                             let mut r = rng();
                             let uris_guard = src.full_uris.read().unwrap();
                             let uri_idx = r.random_range(0..uris_guard.len());
@@ -2902,23 +2936,22 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let cfg_for_stat = cfg.clone();
                         let uri_for_closure = full_uri.clone();
 
-                        let result = execute_with_error_handling(
-                            "STAT",
-                            &error_tracker,
-                            || async {
+                        let result =
+                            execute_with_error_handling("STAT", &error_tracker, || async {
                                 let t0 = Instant::now();
                                 let _size = stat_object_cached(
                                     &uri_for_closure,
                                     &store_cache_stat,
                                     &multi_ep_cache_stat,
                                     &cfg_for_stat,
-                                    None,  // agent_config: None for standalone mode
+                                    None, // agent_config: None for standalone mode
                                     use_multi_ep,
-                                ).await?;
+                                )
+                                .await?;
                                 let duration = t0.elapsed();
                                 Ok(duration)
-                            }
-                        ).await;
+                            })
+                            .await;
 
                         match result {
                             Ok(Some(duration)) => {
@@ -2956,15 +2989,18 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             // v0.8.53: Multi-endpoint support for tree mode with round-robin mapping
                             let base_uri = if use_multi_ep {
                                 if let Some(ref me_cfg) = cfg.multi_endpoint {
-                                    let file_idx = extract_file_index_from_path(&file_path).unwrap_or(0);
+                                    let file_idx =
+                                        extract_file_index_from_path(&file_path).unwrap_or(0);
                                     let endpoint_idx = file_idx % me_cfg.endpoints.len();
                                     &me_cfg.endpoints[endpoint_idx]
                                 } else {
-                                    cfg.target.as_ref()
-                                        .ok_or_else(|| anyhow!("target or multi_endpoint required in tree mode"))?
+                                    cfg.target.as_ref().ok_or_else(|| {
+                                        anyhow!("target or multi_endpoint required in tree mode")
+                                    })?
                                 }
                             } else {
-                                cfg.target.as_ref()
+                                cfg.target
+                                    .as_ref()
                                     .ok_or_else(|| anyhow!("target required in tree mode"))?
                             };
                             if base_uri.ends_with('/') {
@@ -2974,9 +3010,11 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             }
                         } else {
                             let original_pattern = cfg.get_meta_uri(op);
-                            let pattern = rewrite_pattern_for_pool(&original_pattern, true, separate_pools);
-                            let src = pre.delete_for_uri(&pattern)
-                                .ok_or_else(|| anyhow!("No pre-resolved URIs for DELETE pattern: {}", pattern))?;
+                            let pattern =
+                                rewrite_pattern_for_pool(&original_pattern, true, separate_pools);
+                            let src = pre.delete_for_uri(&pattern).ok_or_else(|| {
+                                anyhow!("No pre-resolved URIs for DELETE pattern: {}", pattern)
+                            })?;
                             let mut r = rng();
                             let uris_guard = src.full_uris.read().unwrap();
                             let uri_idx = r.random_range(0..uris_guard.len());
@@ -2988,23 +3026,22 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let cfg_for_delete = cfg.clone();
                         let uri_for_closure = full_uri.clone();
 
-                        let result = execute_with_error_handling(
-                            "DELETE",
-                            &error_tracker,
-                            || async {
+                        let result =
+                            execute_with_error_handling("DELETE", &error_tracker, || async {
                                 let t0 = Instant::now();
                                 delete_object_cached(
                                     &uri_for_closure,
                                     &store_cache_delete,
                                     &multi_ep_cache_delete,
                                     &cfg_for_delete,
-                                    None,  // agent_config: None for standalone mode
+                                    None, // agent_config: None for standalone mode
                                     use_multi_ep,
-                                ).await?;
+                                )
+                                .await?;
                                 let duration = t0.elapsed();
                                 Ok(duration)
-                            }
-                        ).await;
+                            })
+                            .await;
 
                         match result {
                             Ok(Some(duration)) => {
@@ -3044,7 +3081,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             ));
                         };
 
-                        let base_uri = cfg.target.as_ref()
+                        let base_uri = cfg
+                            .target
+                            .as_ref()
                             .ok_or_else(|| anyhow!("target required in tree mode"))?;
                         let full_uri = if base_uri.ends_with('/') {
                             format!("{}{}", base_uri, dir_name)
@@ -3056,20 +3095,19 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let page_cache = cfg.page_cache_mode;
                         let uri_for_closure = full_uri.clone();
 
-                        let result = execute_with_error_handling(
-                            "MKDIR",
-                            &error_tracker,
-                            || async {
+                        let result =
+                            execute_with_error_handling("MKDIR", &error_tracker, || async {
                                 let t0 = Instant::now();
                                 mkdir_with_config(
                                     &uri_for_closure,
                                     range_engine.as_ref(),
                                     page_cache,
-                                ).await?;
+                                )
+                                .await?;
                                 let duration = t0.elapsed();
                                 Ok(duration)
-                            }
-                        ).await;
+                            })
+                            .await;
 
                         match result {
                             Ok(Some(duration)) => {
@@ -3109,7 +3147,9 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             ));
                         };
 
-                        let base_uri = cfg.target.as_ref()
+                        let base_uri = cfg
+                            .target
+                            .as_ref()
                             .ok_or_else(|| anyhow!("target required in tree mode"))?;
                         let full_uri = if base_uri.ends_with('/') {
                             format!("{}{}", base_uri, dir_name)
@@ -3122,21 +3162,20 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                         let uri_for_closure = full_uri.clone();
                         let is_recursive = *recursive;
 
-                        let result = execute_with_error_handling(
-                            "RMDIR",
-                            &error_tracker,
-                            || async {
+                        let result =
+                            execute_with_error_handling("RMDIR", &error_tracker, || async {
                                 let t0 = Instant::now();
                                 rmdir_with_config(
                                     &uri_for_closure,
                                     is_recursive,
                                     range_engine.as_ref(),
                                     page_cache,
-                                ).await?;
+                                )
+                                .await?;
                                 let duration = t0.elapsed();
                                 Ok(duration)
-                            }
-                        ).await;
+                            })
+                            .await;
 
                         match result {
                             Ok(Some(duration)) => {
@@ -3174,7 +3213,12 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
             }
 
             Ok::<WorkerStats, anyhow::Error>(ws)
-        }));
+        };
+        handles.push(if own_threads {
+            crate::job_gate::spawn_on_own_thread(worker)
+        } else {
+            crate::job_gate::spawn(worker)
+        });
     }
 
     // v0.7.13: Merge results from all workers with error handling
