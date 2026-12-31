@@ -16,11 +16,6 @@ All notable changes to sai3-bench are documented in this file.
   `direct:// writes copied because memory was not page aligned: 0 of 12345`. It is also in `metadata.json`. Reads are not
   counted.
 
-### Fixed
-
-- A run with several processes and an op-log name ending in `.tsv.zst` could not merge the per-process op-logs, and ended with
-  `Failed to open worker file` without its results.
-
 ### Changed
 
 - **Behaviour change:** a measured run with errors in which no operation succeeded now fails, with the number of errors and the
@@ -64,6 +59,8 @@ All notable changes to sai3-bench are documented in this file.
   zeros.
 - Two replay hosts that started at nearly the same nanosecond could write the same data. Seeds are now random.
 - With several runtimes in one process (`processing_mode: multi_runtime`), the summary had the errors of only one of them.
+- A run with several processes and an op-log name ending in `.tsv.zst` could not merge the per-process op-logs, and ended with
+  `Failed to open worker file` without its results.
 
 ## [0.10.2] - 2026-12-19
 

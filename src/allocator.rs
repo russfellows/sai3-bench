@@ -218,28 +218,35 @@ mod tests {
         assert!(v.iter().copied().eq(0..1000));
     }
 
-    /// Pages of this process that are in memory.
+    /// How much of the memory from `address` on is resident. Only this memory: other tests of this process allocate too.
     #[cfg(target_os = "linux")]
-    fn resident_bytes() -> usize {
-        let text = std::fs::read_to_string("/proc/self/statm").unwrap();
-        text.split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<usize>()
-            .unwrap()
-            * 4096
+    fn resident_bytes_of(address: usize, len: usize) -> usize {
+        const PAGE: usize = 4096;
+        let mut pages = vec![0u8; len / PAGE];
+        // SAFETY: the kernel only writes one byte for each page into `pages`.
+        let status = unsafe { libc::mincore(address as *mut _, len, pages.as_mut_ptr().cast()) };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        pages.iter().filter(|p| **p & 1 == 1).count() * PAGE
     }
 
     #[test]
     #[cfg(target_os = "linux")]
     fn a_large_buffer_is_kept_for_reuse_until_the_run_is_over() {
         const LEN: usize = 1 << 30;
-        drop(vec![1u8; LEN]);
-        // Other tests of this process allocate too, but nothing like this much.
-        let kept = resident_bytes();
-        assert!(kept > LEN, "{kept} bytes: it was given back at once");
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+        let buffer = vec![1u8; LEN];
+        let address = buffer.as_ptr() as usize;
+        drop(buffer);
+        let kept = resident_bytes_of(address, LEN);
+        assert!(kept > LEN / 2, "{kept} bytes: it was given back at once");
         give_back_idle_memory();
-        let after = resident_bytes();
-        assert!(after + LEN / 2 < kept, "{kept} bytes before, {after} after");
+        // Another test may take a part of this memory again, or may be giving it back at this moment.
+        let start = std::time::Instant::now();
+        let mut after = resident_bytes_of(address, LEN);
+        while after > LEN / 2 && start.elapsed() < PATIENCE {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after = resident_bytes_of(address, LEN);
+        }
+        assert!(after <= LEN / 2, "{after} of {LEN} bytes are still there");
     }
 }
