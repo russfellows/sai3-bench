@@ -16,7 +16,8 @@ use crate::workload::{IpcSummary, OpAgg, SizeBins, Summary};
 
 /// Execute workload with multi-process scaling
 /// Spawns N child processes, each running workload with adjusted concurrency
-/// Returns merged results from all processes
+/// Returns merged results from all processes. The caller decides with [`Summary::check_some_success`] whether the run
+/// failed.
 pub async fn run_multiprocess(
     cfg: &Config,
     tree_manifest: Option<TreeManifest>,
@@ -26,7 +27,7 @@ pub async fn run_multiprocess(
 
     if process_count == 1 {
         // Single process mode - use existing workload::run directly
-        return crate::workload::run(cfg, tree_manifest).await;
+        return crate::workload::run_unchecked(cfg, tree_manifest).await;
     }
 
     info!(
@@ -145,9 +146,7 @@ pub async fn run_multiprocess(
     info!("All child processes completed, merging results");
 
     // Merge summaries from all processes
-    let merged = merge_summaries(summaries)?;
-    merged.check_some_success()?;
-    Ok(merged)
+    merge_summaries(summaries)
 }
 
 /// Merge multiple IpcSummary results into a single Summary
@@ -225,11 +224,8 @@ fn merge_summaries(summaries: Vec<IpcSummary>) -> Result<Summary> {
 
     // v0.7.13: Aggregate error statistics across all processes
     let total_errors: u64 = summaries.iter().map(|s| s.total_errors).sum();
-    let avg_error_rate: f64 = if !summaries.is_empty() {
-        summaries.iter().map(|s| s.error_rate).sum::<f64>() / summaries.len() as f64
-    } else {
-        0.0
-    };
+    // The processes run at once, so their rates add.
+    let error_rate: f64 = summaries.iter().map(|s| s.error_rate).sum();
 
     Ok(Summary {
         wall_seconds: total_wall_seconds,
@@ -250,7 +246,7 @@ fn merge_summaries(summaries: Vec<IpcSummary>) -> Result<Summary> {
         put_hists_io: crate::metrics::OpHists::new(),    // Not available in distributed mode
         meta_hists: merged_meta_hists,
         total_errors,
-        error_rate: avg_error_rate,
+        error_rate,
         endpoint_stats: None, // Not supported in multiprocess mode
         direct_transfers: summaries.iter().map(|s| s.direct_transfers).sum(),
         last_error: summaries.iter().find_map(|s| s.last_error.clone()),
@@ -386,6 +382,17 @@ mod tests {
             message.contains("5 errors") && message.contains("why"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn the_error_rates_of_processes_that_run_at_once_are_added() {
+        let with = |rate: f64| {
+            let mut c = child(None);
+            c.error_rate = rate;
+            c
+        };
+        let merged = merge_summaries(vec![with(2.0), with(3.0)]).unwrap();
+        assert_eq!(merged.error_rate, 5.0);
     }
 
     #[test]

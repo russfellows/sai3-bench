@@ -702,17 +702,28 @@ fn main() -> Result<()> {
             skip_prepare,
             no_cleanup,
             tsv_name,
-        } => run_workload(
-            &config,
-            dry_run,
-            prepare_only,
-            cleanup_only,
-            verify,
-            skip_prepare,
-            no_cleanup,
-            tsv_name.as_deref(),
-            cli.op_log.as_deref(),
-        )?,
+        } => {
+            let done = run_workload(
+                &config,
+                dry_run,
+                prepare_only,
+                cleanup_only,
+                verify,
+                skip_prepare,
+                no_cleanup,
+                tsv_name.as_deref(),
+                cli.op_log.as_deref(),
+            );
+            if let Err(e) = done {
+                // The op-log of a run that failed is as complete as any other.
+                if cli.op_log.is_some() {
+                    if let Err(e) = workload::finalize_operation_logger() {
+                        warn!("Failed to finalize operation logger: {:#}", e);
+                    }
+                }
+                return Err(e);
+            }
+        }
         Commands::Replay {
             op_log,
             target,
@@ -2774,6 +2785,15 @@ fn run_workload(
                 std::thread::sleep(std::time::Duration::from_secs(delay_secs));
             }
 
+            // After the prepare's own results are written: nothing of them is lost.
+            if let Err(e) = prepare_metrics.check_some_success() {
+                let msg = format!("RUN FAILED: {e:#}");
+                println!("{}", msg);
+                results_dir.write_console(&msg)?;
+                results_dir.finalize(0.0)?;
+                return Err(e);
+            }
+
             (prepared, manifest)
         } else {
             (Vec::new(), None)
@@ -3076,7 +3096,10 @@ fn run_workload(
         };
 
         // Run workload with LiveStatsTracker
-        let summary = rt.block_on(workload::run(&config_with_tracker, tree_manifest.clone()))?;
+        let summary = rt.block_on(workload::run_unchecked(
+            &config_with_tracker,
+            tree_manifest.clone(),
+        ))?;
 
         // Stop perf_log writer and wait for completion
         if let Some(handle) = perf_log_task {
@@ -3107,6 +3130,14 @@ fn run_workload(
     let results_header = "\n=== Results ===";
     println!("{}", results_header);
     results_dir.write_console(results_header)?;
+
+    // A run in which nothing succeeded fails, but only when everything has been saved and cleaned up.
+    let failed = summary.check_some_success().err();
+    let failed_msg = failed.as_ref().map(|e| format!("RUN FAILED: {e:#}"));
+    if let Some(ref msg) = failed_msg {
+        println!("{}", msg);
+        results_dir.write_console(msg)?;
+    }
 
     let config_header = "Configuration:";
     println!("{}", config_header);
@@ -3493,10 +3524,16 @@ fn run_workload(
         }
     }
 
+    if let Some(ref msg) = failed_msg {
+        println!("\n{}", msg);
+    }
     let final_msg = format!("\nResults saved to: {}", results_dir.path().display());
     println!("{}", final_msg);
 
-    Ok(())
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Whether replay keeps the order of operations on one object: `--no-object-order` turns it

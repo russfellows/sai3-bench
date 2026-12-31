@@ -16,11 +16,18 @@ All notable changes to sai3-bench are documented in this file.
   `direct:// writes copied because memory was not page aligned: 0 of 12345`. It is also in `metadata.json`. Reads are not
   counted.
 
+### Fixed
+
+- A run with several processes and an op-log name ending in `.tsv.zst` could not merge the per-process op-logs, and ended with
+  `Failed to open worker file` without its results.
+
 ### Changed
 
 - **Behaviour change:** a measured run with errors in which no operation succeeded now fails, with the number of errors and the
-  last one. Before, it ended with success and 0 operations, and a distributed run said `Test PASSED`. Error messages also
-  give the causes under them, such as the system's error.
+  last one. Before, it ended with success and 0 operations, and a distributed run said `Test PASSED`. A prepare with errors
+  that neither created nor found any object fails in the same way. The results, op-log and cleanup of a failed run are
+  done as for any other. In a distributed run one agent on which nothing succeeded fails the job, also if others had
+  successes. Error messages also give the causes under them, such as the system's error.
 - s3dlio 0.11.0. A `direct://` transfer on a file system without O_DIRECT now fails with the reason; before, it was done through
   the page cache and the run measured memory. Direct reads of large objects need fewer copies.
 - **Far less CPU for the same I/O, without any settings.** On a server with 576 CPUs, 64 workers and local NVMe drives:

@@ -1681,7 +1681,11 @@ the others. `metadata.json` records `duration_secs` as the wall-clock time of th
 
 A run that wrote to `direct://` with memory of its own also prints `direct:// writes copied because memory was not page
 aligned: 0 of 12345` among its results, and saves it in `metadata.json`; the controller adds all stages and agents and ends the
-line with `(all stages)`. Reads are not counted. A measured run with errors in which no operation succeeded ends with an error.
+line with `(all stages)`. Reads are not counted.
+
+A measured run with errors in which no operation succeeded ends with an error, and so does a prepare with errors that neither
+created nor found any object. Results, op-log and cleanup are done first. In a distributed run one agent on which nothing
+succeeded fails the job, also if other agents had successes, as any other failure of an agent does.
 
 ## Startup Handshake Protocol (v0.7.12)
 

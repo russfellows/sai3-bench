@@ -215,6 +215,8 @@ pub(crate) async fn prepare_sequential(
                     (listing_result.file_count, listing_result.indices)
                 };
 
+            metrics.objects_found += existing_count;
+
             // v0.8.29: Only say "Found" when an actual LIST was done
             if did_list {
                 info!(
@@ -636,11 +638,14 @@ pub(crate) async fn prepare_sequential(
                 if let Some(e) = error_result {
                     let (total_errors, _) = error_tracker.get_stats();
                     warn!("Prepare phase failed with {} errors", total_errors);
+                    metrics.add_failures(total_errors, &error_tracker.get_failures());
+                    metrics.check_some_success()?;
                     return Err(e);
                 }
 
                 // Log any partial failures
                 let (total_errors, _) = error_tracker.get_stats();
+                metrics.add_failures(total_errors, &error_tracker.get_failures());
                 if total_errors > 0 {
                     warn!(
                         "⚠️ Pool {} completed with {} failed objects",

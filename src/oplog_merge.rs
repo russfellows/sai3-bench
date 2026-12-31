@@ -36,20 +36,27 @@ pub use s3dlio_oplog::{OpLogEntry, OpLogStreamReader, OpType};
 /// - Worker 0: "/tmp/test-worker-0.tsv"
 /// - Worker 1: "/tmp/test-worker-1.tsv"
 /// - etc.
+///
+/// and from "/tmp/test.tsv.zst", "/tmp/test-worker-0.tsv.zst".
 pub fn worker_oplog_path(base_path: &Path, worker_id: usize) -> PathBuf {
-    let base_stem = base_path
+    // `.zst` stays at the end and the format stays before it: the reader takes both from the name.
+    let compressed = base_path.extension().and_then(|s| s.to_str()) == Some("zst");
+    let plain = if compressed {
+        base_path.with_extension("")
+    } else {
+        base_path.to_path_buf()
+    };
+    let base_stem = plain
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("oplog");
 
-    let extension = base_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tsv");
+    let extension = plain.extension().and_then(|s| s.to_str()).unwrap_or("tsv");
+    let zst = if compressed { ".zst" } else { "" };
 
     let parent = base_path.parent().unwrap_or(Path::new("."));
 
-    parent.join(format!("{}-worker-{}.{}", base_stem, worker_id, extension))
+    parent.join(format!("{base_stem}-worker-{worker_id}.{extension}{zst}"))
 }
 
 /// Wrapper for OpLogEntry that tracks which worker it came from
@@ -598,6 +605,21 @@ mod tests {
     const ROW_A: &str = "7\t3\tGET\tclient-a\t2\t4096\tfile://\tobj-a\t\t2030-01-01T00:00:02.000000123Z\t2030-01-01T00:00:02.000500000Z\t2030-01-01T00:00:02.001000000Z\t1000000";
     const ROW_B: &str =
         "8\t0\tPUT\t\t1\t100\tfile://\tobj-b\t\t2030-01-01T00:00:01.000000000Z\t\t\t5";
+
+    #[test]
+    fn a_worker_file_keeps_the_format_in_its_name() {
+        for (base, want) in [
+            ("/t/ops.tsv.zst", "/t/ops-worker-1.tsv.zst"),
+            ("ops.tsv.zst", "ops-worker-1.tsv.zst"),
+            ("/t/ops.tsv", "/t/ops-worker-1.tsv"),
+        ] {
+            assert_eq!(
+                worker_oplog_path(Path::new(base), 1),
+                PathBuf::from(want),
+                "{base}"
+            );
+        }
+    }
 
     #[test]
     fn sort_keeps_all_thirteen_columns_and_renumbers_idx() {

@@ -16,7 +16,8 @@ use tracing::{error, info};
 ///
 /// This mode creates N separate OS threads, each with its own tokio runtime.
 /// Each runtime executes the workload with concurrency/N threads.
-/// Results are collected via native Rust channels (zero-copy, no serialization).
+/// Results are collected via native Rust channels (zero-copy, no serialization). The caller decides with
+/// [`Summary::check_some_success`] whether the run failed.
 ///
 /// **Note on op_log**: Per-worker op-logs are not supported in MultiRuntime mode
 /// because all workers share the same process and s3dlio uses a global logger.
@@ -53,7 +54,8 @@ pub fn run_multiruntime(
         info!("Single worker mode - running directly in current runtime");
         // Optimization: skip the complexity for single worker
         let runtime = Runtime::new().context("Failed to create tokio runtime")?;
-        return runtime.block_on(async { crate::workload::run(cfg, tree_manifest).await });
+        return runtime
+            .block_on(async { crate::workload::run_unchecked(cfg, tree_manifest).await });
     }
 
     // Create channel for collecting results from workers
@@ -177,7 +179,6 @@ pub fn run_multiruntime(
     // Merge all summaries
     let mut merged = merge_summaries(summaries)?;
     merged.direct_transfers = DirectTransfers::now().since(direct_at_start);
-    merged.check_some_success()?;
     Ok(merged)
 }
 

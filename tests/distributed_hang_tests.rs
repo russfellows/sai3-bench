@@ -4377,3 +4377,29 @@ fn a_stage_in_which_nothing_succeeded_fails_the_run() {
     assert!(!text.contains("Test PASSED"), "{text}");
     assert!(text.contains("No operation succeeded"), "{text}");
 }
+
+#[test]
+fn a_prepare_stage_in_which_nothing_succeeded_fails_the_run() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    // A folder where each object is to be: every write of the prepare fails.
+    for i in 0..6 {
+        std::fs::create_dir_all(data.join(format!("prepared-{i:08}.dat"))).unwrap();
+    }
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::None,
+        PREP,
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("enable_metadata_cache: false\n{text}")).unwrap();
+    let out = run_job(&cfg, "noprep", &[&agent]);
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(!text.contains("Test PASSED"), "{text}");
+    assert!(text.contains("No object was prepared: 6 errors"), "{text}");
+}

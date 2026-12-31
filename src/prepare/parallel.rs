@@ -252,6 +252,8 @@ pub(crate) async fn prepare_parallel(
                     (listing_result.file_count, listing_result.indices)
                 };
 
+            metrics.objects_found += existing_count;
+
             // v0.8.29: Only say "Found" when an actual LIST was done
             if did_list {
                 info!(
@@ -974,11 +976,14 @@ pub(crate) async fn prepare_parallel(
             }
         }
 
+        metrics.add_failures(total_errors, &failures);
+        metrics.check_some_success()?;
         return Err(e);
     }
 
     // Log any partial failures that didn't exceed threshold
     let (total_errors, _) = error_tracker.get_stats();
+    metrics.add_failures(total_errors, &error_tracker.get_failures());
     if total_errors > 0 {
         warn!(
             "⚠️ Prepare completed with {} failed objects (below threshold, continuing)",

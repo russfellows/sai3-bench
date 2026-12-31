@@ -1726,6 +1726,10 @@ impl Agent for AgentSvc {
                     prepare_tsv_path.display()
                 );
             }
+            prepare_metrics.check_some_success().map_err(|e| {
+                error!("Prepare phase failed: {:#}", e);
+                Status::internal(format!("Prepare phase failed: {:#}", e))
+            })?;
 
             // Use configurable delay from YAML (only if objects were created)
             if prepared.iter().any(|p| p.created) && prepare_config.post_prepare_delay > 0 {
@@ -4012,6 +4016,7 @@ async fn execute_stages_workflow(
                         .await
                         {
                             Ok((prepared, manifest, prepare_metrics)) => {
+                                let failed = prepare_metrics.check_some_success();
                                 info!("Prepare stage complete: {} objects", prepared.len());
                                 prepared_objects = prepared;
                                 tree_manifest = manifest;
@@ -4048,6 +4053,10 @@ async fn execute_stages_workflow(
 
                                 // Send prepare metrics via channel (for legacy flow compatibility)
                                 let _ = tx_prepare.send(prepare_metrics).await;
+                                // After the ledger and the metrics are out.
+                                failed.map_err(|e| {
+                                    format!("Prepare stage '{}' failed: {:#}", stage.name, e)
+                                })?;
                                 // NOTE: Do NOT reset tracker here - stats must persist until
                                 // stage summary is computed at barrier. reset_for_stage() at
                                 // the start of the NEXT stage will clear stats.
