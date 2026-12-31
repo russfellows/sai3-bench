@@ -62,6 +62,8 @@ All notable changes to sai3-bench are documented in this file.
 - With several runtimes in one process (`processing_mode: multi_runtime`), the summary had the errors of only one of them.
 - A run with several processes and an op-log could not merge the per-process op-logs under most names
   (`ops.tsv.zst`, `ops`, `ops.tsv`, `file:///...` and others): it ended with `Failed to open worker file` without its results. A merge that fails now only warns, and keeps the files.
+- An op-log merge (or `sort`) that could not write its last bytes, for example on a full disk, reported success, and the merge then
+  deleted the per-process op-logs. It is an error now; the per-process files stay, and a partial output file is removed.
 - A prepare with a `concurrency` below 4 never ended when a write failed.
 
 ## [0.10.2] - 2026-12-19

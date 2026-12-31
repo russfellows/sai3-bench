@@ -301,7 +301,7 @@ fn several_processes_with_an_op_log_named_without_zst_merge_it() {
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{text}");
     assert!(!text.contains("could not be merged"), "{text}");
-    // The merged log has the name that was given, and holds rows of both processes.
+    // The merged log has the name that was given, and holds rows.
     let log = zstd::decode_all(std::fs::File::open(dir.path().join("ops.tsv")).unwrap()).unwrap();
     let log = String::from_utf8(log).unwrap();
     assert!(log.lines().count() > 1, "{log}");
