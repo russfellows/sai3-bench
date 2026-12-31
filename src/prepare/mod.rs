@@ -469,7 +469,7 @@ pub async fn prepare_objects(
                         checkpoint_success_count += 1;
                     }
                     Err(e) => {
-                        warn!("⚠️  Failed to create final checkpoint: {}", e);
+                        warn!("⚠️  Failed to create final checkpoint: {:#}", e);
                         warn!(
                             "   Prepare completed successfully but resume capability unavailable"
                         );
@@ -489,7 +489,7 @@ pub async fn prepare_objects(
                         checkpoint_success_count += 1;
                     }
                     Err(e) => {
-                        warn!("⚠️  Endpoint {} checkpoint failed: {}", idx, e);
+                        warn!("⚠️  Endpoint {} checkpoint failed: {:#}", idx, e);
                         warn!("   Resume capability unavailable for endpoint {}", idx);
                         checkpoint_failure_count += 1;
                     }

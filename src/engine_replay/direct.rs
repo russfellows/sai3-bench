@@ -32,8 +32,8 @@ impl DirectCheck {
         })
     }
 
-    /// Print what was counted since the start. An error if any operation went through the page cache: one that fell
-    /// back, or one of the `reads` and `writes` that succeeded (empty objects aside) and was not counted as direct.
+    /// Print what was counted since the start. An error if any operation is not known to be direct: one counted as
+    /// buffered, or one of the `reads` and `writes` that succeeded (empty objects aside) and was not counted as direct.
     pub fn finish(&self, reads: u64, writes: u64) -> (DirectCounts, Result<()>) {
         let d = difference(&self.before, &direct_io_counters());
         println!(

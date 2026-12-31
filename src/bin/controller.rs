@@ -5821,6 +5821,7 @@ async fn run_distributed_workload_inner(
     // Unlike the figures above, one total for the whole run: all stages of all agents.
     let direct = total_direct_transfers(stage_summaries.values().flatten().map(|(_, s)| s));
     if let Some(msg) = direct.line() {
+        let msg = format!("{msg} (all stages)");
         println!("{msg}");
         results_dir.write_console(&msg)?;
         results_dir.set_direct_transfers(direct);
@@ -6518,7 +6519,7 @@ fn print_distributed_results(
     Ok(())
 }
 
-/// The `direct://` transfers of all stages of all agents. An agent that does not send them counts as none.
+/// The `direct://` transfers of all stages of all agents. A stage without the field (no measured run) counts as none.
 fn total_direct_transfers<'a>(stages: impl Iterator<Item = &'a StageSummary>) -> DirectTransfers {
     stages
         .filter_map(|s| s.direct_transfers.as_ref())
@@ -7691,6 +7692,8 @@ async fn validate_workload_config(config: &sai3_bench::config::Config) -> Result
 mod tests {
     use super::*;
 
+    use sai3_bench::config::Config;
+
     #[test]
     fn direct_transfers_of_all_stages_come_through_the_protocol_and_are_added() {
         use prost::Message;
@@ -7706,7 +7709,7 @@ mod tests {
             };
             StageSummary::decode(sent.encode_to_vec().as_slice()).unwrap()
         };
-        // The second is from an older agent: it sends no such field.
+        // The second is of a stage that sends no such field.
         let stages = [stage(Some((10, 1))), stage(None), stage(Some((5, 2)))];
         assert_eq!(
             total_direct_transfers(stages.iter()),
@@ -7716,7 +7719,6 @@ mod tests {
             }
         );
     }
-    use sai3_bench::config::Config;
 
     fn tracker_silent_for(id: &str, state: ControllerAgentState, secs: u64) -> AgentTracker {
         let mut t = AgentTracker::new(id.to_string());

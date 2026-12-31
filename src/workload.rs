@@ -122,6 +122,14 @@ impl ObjectStore for ArcMultiEndpointWrapper {
         self.0.put(uri, data).await
     }
 
+    async fn put_with_report(
+        &self,
+        uri: &str,
+        data: bytes::Bytes,
+    ) -> anyhow::Result<s3dlio::object_store::TransferReport> {
+        self.0.put_with_report(uri, data).await
+    }
+
     async fn put_multipart(
         &self,
         uri: &str,
@@ -1454,6 +1462,9 @@ pub struct IpcSummary {
 
     #[serde(default)]
     pub direct_transfers: DirectTransfers,
+
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl IpcSummary {
@@ -1496,6 +1507,7 @@ impl IpcSummary {
             total_errors: s.total_errors,
             error_rate: s.error_rate,
             direct_transfers: s.direct_transfers,
+            last_error: s.last_error.clone(),
         })
     }
 }
@@ -1547,6 +1559,24 @@ pub struct Summary {
 
     /// `direct://` transfers of the measured run, over all its processes
     pub direct_transfers: DirectTransfers,
+
+    /// The last operation error, with its whole chain of causes
+    pub last_error: Option<String>,
+}
+
+impl Summary {
+    /// A run in which there were errors and no operation at all succeeded is a failed run. For several processes or
+    /// runtimes this is decided on the merged result.
+    pub fn check_some_success(&self) -> Result<()> {
+        if self.total_ops == 0 && self.total_errors > 0 {
+            let last = self.last_error.as_deref().unwrap_or("not kept");
+            return Err(anyhow!(
+                "No operation succeeded: {} errors, the last: {last}",
+                self.total_errors
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Snapshot of per-endpoint statistics (v0.8.22+)
@@ -1597,6 +1627,8 @@ struct WorkerStats {
 struct ErrorTracker {
     total_errors: Arc<AtomicU64>,
     recent_errors: Arc<Mutex<Vec<Instant>>>,
+    /// The last operation error, with its whole chain of causes
+    last_error: Arc<Mutex<Option<String>>>,
     config: crate::config::ErrorHandlingConfig,
 }
 
@@ -1605,6 +1637,7 @@ impl ErrorTracker {
         Self {
             total_errors: Arc::new(AtomicU64::new(0)),
             recent_errors: Arc::new(Mutex::new(Vec::new())),
+            last_error: Arc::new(Mutex::new(None)),
             config,
         }
     }
@@ -1630,6 +1663,14 @@ impl ErrorTracker {
         let should_abort = total >= self.config.max_total_errors;
 
         (should_backoff, should_abort, total, error_rate)
+    }
+
+    fn keep_error(&self, operation_name: &str, error: &anyhow::Error) {
+        *self.last_error.lock().unwrap() = Some(format!("{operation_name} error: {error:#}"));
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
     }
 
     fn get_stats(&self) -> (u64, f64) {
@@ -1790,6 +1831,7 @@ where
             Ok(result) => return Ok(Some(result)),
             Err(e) => {
                 // Record error and check thresholds
+                error_tracker.keep_error(operation_name, &e);
                 let (should_backoff, should_abort, total_errors, error_rate) =
                     error_tracker.record_error();
 
@@ -1838,7 +1880,7 @@ where
                         "⚠️  {} FAILED after {} attempts - SKIPPING (total errors: {})",
                         operation_name, max_attempts, total_errors
                     );
-                    warn!("   Last error: {}", e);
+                    warn!("   Last error: {:#}", e);
                     return Ok(None); // Skip operation, don't abort workload
                 } else {
                     // v0.8.13: Apply exponential backoff with jitter before retry
@@ -1858,7 +1900,7 @@ where
                     let delay = Duration::from_millis(delay_with_jitter_ms as u64);
 
                     info!(
-                        "🔄 Retrying {} (attempt {}/{}) in {:?} after error: {}",
+                        "🔄 Retrying {} (attempt {}/{}) in {:?} after error: {:#}",
                         operation_name,
                         attempt + 1,
                         max_attempts,
@@ -1945,8 +1987,16 @@ pub(crate) fn workers_want_threads(cfg: &Config) -> bool {
     local && cfg.concurrency <= WORKER_THREADS_MAX
 }
 
-/// Public entry: run a config and print a summary-like struct back.
+/// One measured run in this process. A run in which nothing succeeded is an error.
 pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Summary> {
+    let summary = run_unchecked(cfg, tree_manifest).await?;
+    summary.check_some_success()?;
+    Ok(summary)
+}
+
+/// [`run`] without [`Summary::check_some_success`]: for one of several processes or runtimes, whose caller decides on
+/// the merged result.
+pub async fn run_unchecked(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Summary> {
     // The job's limit (an agent began the job already; its counts stay across stages)
     crate::job_gate::set_op_limit_for_job(cfg.op_limit_secs());
     info!(
@@ -2028,7 +2078,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                     )))
                 }
                 Err(e) => {
-                    warn!("Failed to create MultiEndpointStore for pattern resolution: {}. Falling back to single-endpoint.", e);
+                    warn!("Failed to create MultiEndpointStore for pattern resolution: {:#}. Falling back to single-endpoint.", e);
                     None
                 }
             }
@@ -2088,7 +2138,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                                     }
                                     Err(e) => {
                                         // Non-fatal: pre-stat optimization failed, but workload can continue
-                                        warn!("Pre-stat failed (workload will continue): {}", e);
+                                        warn!("Pre-stat failed (workload will continue): {:#}", e);
                                     }
                                 }
                             }
@@ -2102,7 +2152,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             return Err(anyhow!("No URIs found for GET pattern: {}", uri));
                         }
                         Err(e) => {
-                            return Err(anyhow!("Failed to resolve GET pattern {}: {}", uri, e));
+                            return Err(anyhow!("Failed to resolve GET pattern {}: {:#}", uri, e));
                         }
                     }
                 }
@@ -2145,7 +2195,11 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             return Err(anyhow!("No URIs found for DELETE pattern: {}", uri));
                         }
                         Err(e) => {
-                            return Err(anyhow!("Failed to resolve DELETE pattern {}: {}", uri, e));
+                            return Err(anyhow!(
+                                "Failed to resolve DELETE pattern {}: {:#}",
+                                uri,
+                                e
+                            ));
                         }
                     }
                 }
@@ -2188,7 +2242,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                             return Err(anyhow!("No URIs found for STAT pattern: {}", uri));
                         }
                         Err(e) => {
-                            return Err(anyhow!("Failed to resolve STAT pattern {}: {}", uri, e));
+                            return Err(anyhow!("Failed to resolve STAT pattern {}: {:#}", uri, e));
                         }
                     }
                 }
@@ -3307,13 +3361,13 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
                     }
                     Ok(Err(e)) => {
                         // Worker returned Err (error threshold exceeded)
-                        error!("Worker task failed: {}", e);
+                        error!("Worker task failed: {:#}", e);
                         workload_error = Some(e);
                         break;
                     }
                     Err(e) => {
                         // Worker task panicked
-                        error!("Worker task panicked: {}", e);
+                        error!("Worker task panicked: {:#}", e);
                         workload_error = Some(anyhow!("Worker task panicked: {}", e));
                         break;
                     }
@@ -3466,6 +3520,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
         error_rate: final_error_rate,
         endpoint_stats,
         direct_transfers: DirectTransfers::now().since(direct_at_start),
+        last_error: error_tracker.last_error(),
     })
 }
 
@@ -4335,5 +4390,32 @@ mod glob_list_params_tests {
             "Total file count must be 784 leaf dirs × 64 files"
         );
         assert_eq!(manifest.files_per_dir, 64);
+    }
+}
+
+#[cfg(test)]
+mod arc_multi_endpoint_wrapper_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn put_with_report_reaches_the_store() {
+        // A store says something about a write only for direct I/O, which not every temporary directory has.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap();
+        let store = s3dlio::MultiEndpointStore::new(
+            vec![format!("direct://{}/", dir.path().display())],
+            s3dlio::LoadBalanceStrategy::RoundRobin,
+            None,
+        )
+        .unwrap();
+        let wrapper = ArcMultiEndpointWrapper(Arc::new(store));
+        let uri = format!("direct://{}/a", dir.path().display());
+        let report = wrapper
+            .put_with_report(&uri, bytes::Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert!(
+            report.copied_because_unaligned.is_some(),
+            "the trait's default says nothing"
+        );
     }
 }

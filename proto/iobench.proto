@@ -192,7 +192,7 @@ message StageSummary {
   // Per-endpoint statistics
   repeated EndpointStatsSnapshot endpoint_stats = 20;
 
-  // direct:// transfers of the stage's measured run (execute and hybrid stages). Absent from an older agent.
+  // direct:// transfers of the stage's measured run (execute and hybrid stages). Absent is the same as zero.
   DirectTransfers direct_transfers = 21;
 }
 

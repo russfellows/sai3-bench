@@ -145,7 +145,9 @@ pub async fn run_multiprocess(
     info!("All child processes completed, merging results");
 
     // Merge summaries from all processes
-    merge_summaries(summaries)
+    let merged = merge_summaries(summaries)?;
+    merged.check_some_success()?;
+    Ok(merged)
 }
 
 /// Merge multiple IpcSummary results into a single Summary
@@ -251,6 +253,7 @@ fn merge_summaries(summaries: Vec<IpcSummary>) -> Result<Summary> {
         error_rate: avg_error_rate,
         endpoint_stats: None, // Not supported in multiprocess mode
         direct_transfers: summaries.iter().map(|s| s.direct_transfers).sum(),
+        last_error: summaries.iter().find_map(|s| s.last_error.clone()),
     })
 }
 
@@ -332,7 +335,7 @@ pub async fn run_internal_worker(config_json: &str) -> Result<()> {
     let cfg: Config = serde_json::from_str(config_json).context("Failed to parse worker config")?;
 
     // Run workload
-    let summary = crate::workload::run(&cfg, None).await?;
+    let summary = crate::workload::run_unchecked(&cfg, None).await?;
 
     // Convert to IPC format and output as JSON
     let ipc_summary = IpcSummary::from(&summary);
@@ -365,6 +368,24 @@ mod tests {
             });
         }
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn one_process_without_a_success_does_not_fail_the_run_but_all_do() {
+        let with = |ops: u64, errors: u64, last: &str| {
+            let mut c = child(None);
+            (c.total_ops, c.total_errors) = (ops, errors);
+            c.last_error = (!last.is_empty()).then(|| last.to_string());
+            c
+        };
+        let some = merge_summaries(vec![with(0, 3, "why"), with(7, 0, "")]).unwrap();
+        some.check_some_success().unwrap();
+        let none = merge_summaries(vec![with(0, 3, ""), with(0, 2, "why")]).unwrap();
+        let message = none.check_some_success().unwrap_err().to_string();
+        assert!(
+            message.contains("5 errors") && message.contains("why"),
+            "{message}"
+        );
     }
 
     #[test]

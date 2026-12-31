@@ -1600,8 +1600,8 @@ impl Agent for AgentSvc {
                         num_agents as usize,
                     )
                     .map_err(|e| {
-                        error!("Failed to generate cleanup objects: {}", e);
-                        Status::internal(format!("Failed to generate cleanup objects: {}", e))
+                        error!("Failed to generate cleanup objects: {:#}", e);
+                        Status::internal(format!("Failed to generate cleanup objects: {:#}", e))
                     })?;
                     info!("Generated {} objects for cleanup", objects.len());
                     (objects, None)
@@ -1663,8 +1663,8 @@ impl Agent for AgentSvc {
             )
             .await
             .map_err(|e| {
-                error!("Prepare phase failed: {}", e);
-                Status::internal(format!("Prepare phase failed: {}", e))
+                error!("Prepare phase failed: {:#}", e);
+                Status::internal(format!("Prepare phase failed: {:#}", e))
             })?;
             info!(
                 "Prepared {} objects ({} created, {} existed) in {:.2}s",
@@ -1782,8 +1782,8 @@ impl Agent for AgentSvc {
             )
             .await
             .map_err(|e| {
-                error!("Cleanup execution failed: {}", e);
-                Status::internal(format!("Cleanup execution failed: {}", e))
+                error!("Cleanup execution failed: {:#}", e);
+                Status::internal(format!("Cleanup execution failed: {:#}", e))
             })?;
 
             // Generate summary from tracker stats
@@ -1820,6 +1820,7 @@ impl Agent for AgentSvc {
                     error_rate: 0.0,
                     endpoint_stats: None,
                     direct_transfers: Default::default(),
+                    last_error: None,
                 }
             } else {
                 // No tracker - return empty summary
@@ -1845,6 +1846,7 @@ impl Agent for AgentSvc {
                     error_rate: 0.0,
                     endpoint_stats: None,
                     direct_transfers: Default::default(),
+                    last_error: None,
                 }
             }
         } else {
@@ -1857,8 +1859,8 @@ impl Agent for AgentSvc {
             sai3_bench::workload::run(&config, tree_manifest.clone())
                 .await
                 .map_err(|e| {
-                    error!("Workload execution failed: {}", e);
-                    Status::internal(format!("Workload execution failed: {}", e))
+                    error!("Workload execution failed: {:#}", e);
+                    Status::internal(format!("Workload execution failed: {:#}", e))
                 })?
         };
 
@@ -1894,7 +1896,7 @@ impl Agent for AgentSvc {
                     )
                     .await
                     {
-                        error!("Cleanup phase failed for agent {}: {}", agent_id, e);
+                        error!("Cleanup phase failed for agent {}: {:#}", agent_id, e);
                     } else {
                         info!("Cleanup phase completed for agent {}", agent_id);
                     }
@@ -4052,7 +4054,7 @@ async fn execute_stages_workflow(
                             }
                             Err(e) => {
                                 return Err(format!(
-                                    "Prepare stage '{}' failed: {}",
+                                    "Prepare stage '{}' failed: {:#}",
                                     stage.name, e
                                 ));
                             }
@@ -4114,12 +4116,12 @@ async fn execute_stages_workflow(
                         }
                         Err(e) => {
                             error!(
-                                "Execute stage '{}' failed after {:.1}s: {}",
+                                "Execute stage '{}' failed after {:.1}s: {:#}",
                                 stage.name,
                                 exec_start.elapsed().as_secs_f64(),
                                 e
                             );
-                            return Err(format!("Execute stage '{}' failed: {}", stage.name, e));
+                            return Err(format!("Execute stage '{}' failed: {:#}", stage.name, e));
                         }
                     }
                 }
@@ -4143,7 +4145,7 @@ async fn execute_stages_workflow(
                         )
                         .await
                         {
-                            return Err(format!("Cleanup stage '{}' failed: {}", stage.name, e));
+                            return Err(format!("Cleanup stage '{}' failed: {:#}", stage.name, e));
                         }
 
                         info!("Cleanup stage complete");
@@ -4213,7 +4215,7 @@ async fn execute_stages_workflow(
                             info!("Hybrid stage complete");
                         }
                         Err(e) => {
-                            return Err(format!("Hybrid stage '{}' failed: {}", stage.name, e));
+                            return Err(format!("Hybrid stage '{}' failed: {:#}", stage.name, e));
                         }
                     }
                 }
@@ -4716,6 +4718,7 @@ async fn execute_stages_workflow(
         error_rate: 0.0,
         endpoint_stats: None,
         direct_transfers: Default::default(),
+        last_error: None,
     })
 }
 
@@ -5484,6 +5487,15 @@ mod tests {
     // They are kept for historical reference but marked as #[ignore].
     // New state machine tests should use WorkloadState::AtStage instead.
     // ============================================================================
+
+    #[test]
+    fn direct_transfers_go_into_the_protocol_as_they_are() {
+        let sent = direct_transfers_to_proto(DirectTransfers {
+            transfers: 12,
+            copied_because_unaligned: 3,
+        });
+        assert_eq!((sent.transfers, sent.copied_because_unaligned), (12, 3));
+    }
 
     #[test]
     #[ignore = "Uses deprecated Ready/Running states removed in v0.8.29"]

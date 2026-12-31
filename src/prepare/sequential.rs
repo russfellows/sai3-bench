@@ -511,7 +511,6 @@ pub(crate) async fn prepare_sequential(
                                 let data_ref = data.clone();  // Cheap: Bytes is Arc-like
                                 async move {
                                     store_ref.put(&uri_ref, data_ref).await  // Zero-copy: Bytes passed directly
-                                        .map_err(|e| anyhow::anyhow!("{}", e))
                                 }
                             }
                         ).await;
@@ -546,7 +545,7 @@ pub(crate) async fn prepare_sequential(
                             }
                             RetryResult::Failed(e) => {
                                 // v0.8.13: All retries failed - record error and check thresholds
-                                let error_msg = format!("{}", e);
+                                let error_msg = format!("{:#}", e);
                                 let (should_abort, total_errors, consecutive_errors) =
                                     err_tracker.record_error(&uri_clone, size, &error_msg);
 
@@ -625,7 +624,7 @@ pub(crate) async fn prepare_sequential(
                             }
                         }
                         Err(e) => {
-                            warn!("Prepare task failed: {}", e);
+                            warn!("Prepare task failed: {:#}", e);
                         }
                     }
                 }

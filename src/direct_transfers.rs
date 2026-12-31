@@ -1,8 +1,9 @@
-//! How many `direct://` transfers had to copy because the memory given to them did not start on a page.
+//! How many `direct://` writes had to copy because the memory given to them did not start on a page.
 //!
 //! s3dlio counts both numbers for the whole process (`direct_transfer_counters`): one total at the start of a measured
 //! run and one at its end give the run's own, at no cost per operation. They cover the transfers with memory of the
-//! caller, here sai3-bench's own. A read through `get()` uses memory that s3dlio allocates itself and is not counted.
+//! caller, here sai3-bench's own. A workload reads with `get()`, into memory that s3dlio allocates itself, so only its
+//! writes are counted.
 
 use serde::{Deserialize, Serialize};
 
@@ -33,11 +34,11 @@ impl DirectTransfers {
         }
     }
 
-    /// The result line; none if there were no such transfers.
+    /// The result line; none if there were no such writes.
     pub fn line(&self) -> Option<String> {
         (self.transfers > 0).then(|| {
             format!(
-                "direct:// transfers copied because memory was not page aligned: {} of {}",
+                "direct:// writes copied because memory was not page aligned: {} of {}",
                 self.copied_because_unaligned, self.transfers
             )
         })
@@ -80,11 +81,11 @@ mod tests {
     fn the_line_says_both_numbers_also_when_nothing_was_copied() {
         assert_eq!(
             of(12345, 0).line().unwrap(),
-            "direct:// transfers copied because memory was not page aligned: 0 of 12345"
+            "direct:// writes copied because memory was not page aligned: 0 of 12345"
         );
         assert_eq!(
             of(12345, 67).line().unwrap(),
-            "direct:// transfers copied because memory was not page aligned: 67 of 12345"
+            "direct:// writes copied because memory was not page aligned: 67 of 12345"
         );
         assert_eq!(of(0, 0).line(), None);
     }

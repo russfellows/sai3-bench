@@ -11,13 +11,16 @@ All notable changes to sai3-bench are documented in this file.
 
 ### Added
 
-- The run summary says how many `direct://` transfers had to copy because sai3-bench's memory did not start on a page, one total
-  over all processes and agents (the measured run, not prepare):
-  `direct:// transfers copied because memory was not page aligned: 0 of 12345`. It is also in `metadata.json`. Reads that
-  s3dlio puts into memory of its own are not counted.
+- The run summary says how many `direct://` writes had to copy because sai3-bench's memory did not start on a page, one total
+  over all processes, stages and agents (the measured run, not prepare):
+  `direct:// writes copied because memory was not page aligned: 0 of 12345`. It is also in `metadata.json`. Reads are not
+  counted.
 
 ### Changed
 
+- **Behaviour change:** a measured run with errors in which no operation succeeded now fails, with the number of errors and the
+  last one. Before, it ended with success and 0 operations, and a distributed run said `Test PASSED`. Error messages also
+  give the causes under them, such as the system's error.
 - s3dlio 0.11.0. A `direct://` transfer on a file system without O_DIRECT now fails with the reason; before, it was done through
   the page cache and the run measured memory. Direct reads of large objects need fewer copies.
 - **Far less CPU for the same I/O, without any settings.** On a server with 576 CPUs, 64 workers and local NVMe drives:

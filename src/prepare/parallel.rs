@@ -686,7 +686,6 @@ pub(crate) async fn prepare_parallel(
                                 let data_ref = data.clone();
                                 async move {
                                     store_ref.put(&uri_ref, data_ref).await
-                                        .map_err(|e| anyhow::anyhow!("{}", e))
                                 }
                             }
                         ).await;
@@ -716,7 +715,7 @@ pub(crate) async fn prepare_parallel(
                                 Ok::<Option<(String, u64, u64, u64)>, anyhow::Error>(Some((task.uri, task.size, latency_us, task.file_idx)))
                             }
                             RetryResult::Failed(e) => {
-                                let error_msg = format!("{}", e);
+                                let error_msg = format!("{:#}", e);
                                 let (should_abort, total_errors, consecutive_errors) =
                                     err_tracker.record_error(&task.uri, task.size, &error_msg);
 
@@ -788,7 +787,7 @@ pub(crate) async fn prepare_parallel(
                             }
                         }
                         Err(e) => {
-                            warn!("Prepare task failed: {}", e);
+                            warn!("Prepare task failed: {:#}", e);
                         }
                     }
                 }
@@ -850,7 +849,6 @@ pub(crate) async fn prepare_parallel(
                         let data_ref = data.clone();
                         async move {
                             store_ref.put(&uri_ref, data_ref).await
-                                .map_err(|e| anyhow::anyhow!("{}", e))
                         }
                     }
                 ).await;
@@ -880,7 +878,7 @@ pub(crate) async fn prepare_parallel(
                         Ok::<Option<(String, u64, u64, u64)>, anyhow::Error>(Some((task.uri, task.size, latency_us, task.file_idx)))
                     }
                     RetryResult::Failed(e) => {
-                        let error_msg = format!("{}", e);
+                        let error_msg = format!("{:#}", e);
                         let (should_abort, total_errors, consecutive_errors) =
                             err_tracker.record_error(&task.uri, task.size, &error_msg);
 
@@ -952,7 +950,7 @@ pub(crate) async fn prepare_parallel(
                     }
                 }
                 Err(e) => {
-                    warn!("Prepare task failed: {}", e);
+                    warn!("Prepare task failed: {:#}", e);
                 }
             }
         }

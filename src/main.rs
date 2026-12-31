@@ -763,7 +763,7 @@ fn main() -> Result<()> {
 
             // Run the workload
             let rt = RtBuilder::new_multi_thread().enable_all().build()?;
-            let summary = rt.block_on(async { workload::run(&config, None).await })?;
+            let summary = rt.block_on(async { workload::run_unchecked(&config, None).await })?;
 
             // Finalize op-logger if enabled
             if op_log.is_some() {

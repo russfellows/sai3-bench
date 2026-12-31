@@ -115,8 +115,8 @@ pub fn run_multiruntime(
             info!("Worker {} runtime created, starting workload", worker_id);
 
             // Run workload in this runtime
-            let result =
-                runtime.block_on(async { crate::workload::run(&worker_cfg, worker_tree).await });
+            let result = runtime
+                .block_on(async { crate::workload::run_unchecked(&worker_cfg, worker_tree).await });
 
             match result {
                 Ok(summary) => {
@@ -131,7 +131,7 @@ pub fn run_multiruntime(
                     }
                 }
                 Err(e) => {
-                    error!("Worker {} failed: {}", worker_id, e);
+                    error!("Worker {} failed: {:#}", worker_id, e);
                     // Don't send anything on failure - coordinator will detect missing results
                 }
             }
@@ -177,6 +177,7 @@ pub fn run_multiruntime(
     // Merge all summaries
     let mut merged = merge_summaries(summaries)?;
     merged.direct_transfers = DirectTransfers::now().since(direct_at_start);
+    merged.check_some_success()?;
     Ok(merged)
 }
 
@@ -198,6 +199,8 @@ fn merge_summaries(summaries: Vec<Summary>) -> Result<Summary> {
 
     // Start with first summary as base
     let mut merged = summaries[0].clone();
+    // Not a sum: each runtime's figure holds the others' transfers too. The caller takes the total around all of them.
+    merged.direct_transfers = DirectTransfers::default();
 
     // Merge remaining summaries
     for (i, summary) in summaries.iter().skip(1).enumerate() {
@@ -206,6 +209,9 @@ fn merge_summaries(summaries: Vec<Summary>) -> Result<Summary> {
         // Accumulate simple metrics
         merged.total_ops += summary.total_ops;
         merged.total_bytes += summary.total_bytes;
+        merged.total_errors += summary.total_errors;
+        merged.error_rate += summary.error_rate;
+        merged.last_error = merged.last_error.take().or(summary.last_error.clone());
 
         // Take maximum wall time (workers run in parallel)
         merged.wall_seconds = merged.wall_seconds.max(summary.wall_seconds);
@@ -365,6 +371,59 @@ mod tests {
     use super::*;
     use crate::metrics::OpHists;
 
+    /// What one runtime returns: `ops` that succeeded and `errors`, the last of them `last`.
+    fn part(ops: u64, errors: u64, last: Option<&str>) -> Summary {
+        Summary {
+            wall_seconds: 1.0,
+            total_bytes: 0,
+            total_ops: ops,
+            p50_us: 0,
+            p95_us: 0,
+            p99_us: 0,
+            get: Default::default(),
+            put: Default::default(),
+            meta: Default::default(),
+            get_bins: Default::default(),
+            put_bins: Default::default(),
+            meta_bins: Default::default(),
+            get_hists: OpHists::new(),
+            put_hists: OpHists::new(),
+            put_hists_io: OpHists::new(),
+            put_hists_setup: OpHists::new(),
+            meta_hists: OpHists::new(),
+            total_errors: errors,
+            error_rate: 0.0,
+            endpoint_stats: None,
+            direct_transfers: DirectTransfers {
+                transfers: 5,
+                copied_because_unaligned: 1,
+            },
+            last_error: last.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn merged_errors_are_added_and_one_success_anywhere_is_enough() {
+        let none = merge_summaries(vec![part(0, 3, None), part(0, 2, Some("why"))]).unwrap();
+        let message = none.check_some_success().unwrap_err().to_string();
+        assert!(
+            message.contains("5 errors") && message.contains("why"),
+            "{message}"
+        );
+        let some = merge_summaries(vec![part(0, 3, Some("why")), part(10, 0, None)]).unwrap();
+        assert_eq!(some.total_errors, 3);
+        some.check_some_success().unwrap();
+        // Nothing done and nothing failed stays as it was.
+        part(0, 0, None).check_some_success().unwrap();
+    }
+
+    #[test]
+    fn a_merge_leaves_the_direct_transfers_to_the_caller() {
+        // Each runtime's figure holds the others' transfers too: only a total taken around all of them is right.
+        let merged = merge_summaries(vec![part(1, 0, None), part(1, 0, None)]).unwrap();
+        assert_eq!(merged.direct_transfers, DirectTransfers::default());
+    }
+
     #[test]
     fn test_summary_merge_simple() {
         // Create two simple summaries
@@ -390,6 +449,7 @@ mod tests {
             error_rate: 0.0,
             endpoint_stats: None,
             direct_transfers: Default::default(),
+            last_error: None,
         };
 
         let sum2 = Summary {
@@ -414,6 +474,7 @@ mod tests {
             error_rate: 0.0,
             endpoint_stats: None,
             direct_transfers: Default::default(),
+            last_error: None,
         };
 
         // Add some data to histograms (bucket 0)

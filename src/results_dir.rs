@@ -230,6 +230,8 @@ impl ResultsDir {
 mod tests {
     use super::*;
 
+    use tempfile::TempDir;
+
     #[test]
     fn direct_transfers_are_saved_with_the_metadata_only_if_there_were_any() {
         let dir = tempfile::tempdir().unwrap();
@@ -246,7 +248,6 @@ mod tests {
             assert_eq!(text.contains("direct_transfers"), saved, "{text}");
         }
     }
-    use tempfile::TempDir;
 
     #[test]
     fn test_results_dir_creation() {

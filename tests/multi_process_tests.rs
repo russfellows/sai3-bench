@@ -208,6 +208,7 @@ fn test_ipc_summary_serialization() {
         put_hists_serialized: vec![],
         meta_hists_serialized: vec![],
         direct_transfers: Default::default(),
+        last_error: None,
     };
 
     // Serialize to JSON

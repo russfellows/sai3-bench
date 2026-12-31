@@ -215,7 +215,7 @@ pub async fn cleanup_prepared_objects(
                                         );
                                     }
                                     _ => {
-                                        tracing::warn!("Failed to delete {}: {}", uri, e);
+                                        tracing::warn!("Failed to delete {}: {:#}", uri, e);
                                     }
                                 }
                             }
@@ -228,7 +228,7 @@ pub async fn cleanup_prepared_objects(
                     if let Some(ref t) = tracker {
                         t.record_meta(start.elapsed());
                     }
-                    tracing::warn!("Failed to create store for {}: {}", uri, e);
+                    tracing::warn!("Failed to create store for {}: {:#}", uri, e);
                 }
             }
 

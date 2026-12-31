@@ -314,7 +314,7 @@ pub struct StageSummary {
     /// Per-endpoint statistics
     #[prost(message, repeated, tag = "20")]
     pub endpoint_stats: ::prost::alloc::vec::Vec<EndpointStatsSnapshot>,
-    /// direct:// transfers of the stage's measured run (execute and hybrid stages). Absent from an older agent.
+    /// direct:// transfers of the stage's measured run (execute and hybrid stages). Absent is the same as zero.
     #[prost(message, optional, tag = "21")]
     pub direct_transfers: ::core::option::Option<DirectTransfers>,
 }

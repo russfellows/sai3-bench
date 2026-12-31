@@ -1679,6 +1679,10 @@ The counters restart with every stage, so these totals and rates are those of th
 stage's own time (the same time as in its `NN_<stage>_results.tsv`). With several stages, read the per-stage files for
 the others. `metadata.json` records `duration_secs` as the wall-clock time of the run.
 
+A run that wrote to `direct://` with memory of its own also prints `direct:// writes copied because memory was not page
+aligned: 0 of 12345` among its results, and saves it in `metadata.json`; the controller adds all stages and agents and ends the
+line with `(all stages)`. Reads are not counted. A measured run with errors in which no operation succeeded ends with an error.
+
 ## Startup Handshake Protocol (v0.7.12)
 
 The controller implements a sophisticated startup handshake with improved timing:
