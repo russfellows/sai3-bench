@@ -6,9 +6,24 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.94.1%2B-green.svg)](https://www.rust-lang.org/)
 
-**Latest: v0.10.4** — Far less CPU for the same I/O, without any settings: on a server with 576 CPUs, writing 4 MiB objects to local NVMe drives goes from 26 GB/s with 476 CPUs busy to 90 GB/s with 7.5. See [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
+**Latest: v0.10.4** — **Much higher read and write rates, with far less CPU and no settings to change.** On one server, writes went from 26 to **90 GB/s** and large reads from 49 to **109 GB/s**. See [Performance](#-performance) below and [docs/CHANGELOG.md](docs/CHANGELOG.md) for the full release history.
 
 A comprehensive storage performance testing tool supporting multiple backends through a unified interface. Built on the [s3dlio Rust library](https://github.com/russfellows/s3dlio) for multi-protocol support.
+
+## ⚡ Performance
+
+Version 0.10.4 against 0.10.2, with default settings:
+
+| `direct://` | v0.10.2 | v0.10.4 | Rate | Busy CPUs |
+|---|---|---|---|---|
+| Write 4 MiB | 26 GB/s | **90 GB/s** | **3.5×** | 476 → 7.5 |
+| Write 16 MiB | 31 GB/s | **95 GB/s** | **3.1×** | 499 → 6.4 |
+| Read 1 MiB | 35 GB/s | **96 GB/s** | **2.7×** | 7.6 → 8.8 |
+| Read 4 MiB | 102 GB/s | **108 GB/s** | 1.06× | 7 → 3.3 |
+| Read 16 MiB | 49 GB/s | **109 GB/s** | **2.2×** | 61 → 2.4 |
+
+One server with 576 CPUs and local NVMe drives, 64 workers for the 4 and 16 MiB rows. Every write sends new random data. Object
+storage was not measured for this table.
 
 ## 🚀 What Makes sai3-bench Unique?
 
