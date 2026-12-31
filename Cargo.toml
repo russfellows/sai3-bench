@@ -1,6 +1,6 @@
 [package]
 name = "sai3-bench"
-version = "0.10.2"
+version = "0.10.4"
 edition = "2021"
 rust-version = "1.94.1"
 build   = "build.rs"
@@ -44,8 +44,7 @@ s3dlio-oplog = { git = "https://github.com/russfellows/s3dlio.git", tag = "v0.10
 # High-performance data generation (replaces s3dlio::fill_controlled_data in data_gen_pool.rs)
 # default-features = false: excludes PyO3 python-bindings (not needed in a pure Rust binary)
 # thread-pinning: enables core_affinity for optional CPU thread pinning (no hwloc dependency)
-# NOT RELEASED YET: the branch fast-fill of dgen-rs, beside this folder. Becomes version = "0.4.0" when that is published.
-dgen-data = { path = "../dgen-rs", default-features = false }
+dgen-data = { version = "0.4.1", default-features = false }
 
 # gRPC (aligned with dl-driver)
 tonic = { version = "^0.13.1", features = ["transport", "codegen", "tls-webpki-roots"] }
