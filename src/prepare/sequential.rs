@@ -638,7 +638,11 @@ pub(crate) async fn prepare_sequential(
                 if let Some(e) = error_result {
                     let (total_errors, _) = error_tracker.get_stats();
                     warn!("Prepare phase failed with {} errors", total_errors);
-                    metrics.add_failures(total_errors, &error_tracker.get_failures());
+                    let failures = error_tracker.get_failures();
+                    metrics.add_failures(total_errors, &failures);
+                    let stores =
+                        std::collections::HashMap::from([(base_uri.clone(), shared_store.clone())]);
+                    metrics.find_existing(&stores, &failures).await;
                     metrics.check_some_success()?;
                     return Err(e);
                 }
@@ -705,6 +709,9 @@ pub(crate) async fn prepare_sequential(
                             }
                         }
                     }
+                    metrics
+                        .find_existing(&store_cache, &error_tracker.get_failures())
+                        .await;
                 }
 
                 pb.finish_with_message(format!("created {} {} objects", actual_to_create, prefix));

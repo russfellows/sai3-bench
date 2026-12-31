@@ -105,6 +105,9 @@ pub(crate) async fn retry_failed_objects(
         };
     }
 
+    // Callers ask for a part of their concurrency, which can be none: nothing would ever be retried, or end.
+    let concurrency = concurrency.max(1);
+
     // v0.8.52: Adaptive retry based on failure rate
     let (should_retry, max_retries, strategy_desc) =
         determine_retry_strategy(failures.len(), total_attempted);
@@ -333,5 +336,26 @@ mod failure_text_tests {
             results.permanent_failures[0].1,
             "the write failed: the cause"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_workers_asked_for_still_ends() {
+        let store: Box<dyn ObjectStore> = Box::new(FailingPut);
+        let stores = Arc::new(std::collections::HashMap::from([(
+            "x://a/".to_string(),
+            Arc::new(store),
+        )]));
+        let failure = PrepareFailure {
+            uri: "x://a/b".to_string(),
+            size: 16,
+            error: String::new(),
+            timestamp: Instant::now(),
+        };
+        // A quarter of a concurrency below 4 is 0.
+        let retry = retry_failed_objects(vec![failure], &stores, None, 0, 4);
+        let results = tokio::time::timeout(Duration::from_secs(60), retry)
+            .await
+            .expect("the retry never ended");
+        assert_eq!(results.permanent_failures.len(), 1);
     }
 }

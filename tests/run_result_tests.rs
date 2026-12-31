@@ -229,3 +229,86 @@ fn a_prepare_in_which_nothing_succeeded_fails_and_says_why() {
         }
     }
 }
+
+/// A flat prepare on a local target writes all objects again (B-012). Objects that are there and cannot be written are
+/// still there: the prepare has not failed.
+#[test]
+fn a_prepare_over_objects_that_cannot_be_written_passes() {
+    use std::os::unix::fs::PermissionsExt;
+    let id = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&id.stdout).trim() == "0" {
+        return; // Permissions do not stop root.
+    }
+    for strategy in ["sequential", "parallel"] {
+        let dir = scratch();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let uri = format!("file://{}/", data.display());
+        let config = format!(
+            "target: \"{uri}\"\nduration: 1s\nconcurrency: 2\nenable_metadata_cache: false\nprepare:\n  \
+             prepare_strategy: {strategy}\n  cleanup: false\n  ensure_objects:\n    - base_uri: \"{uri}p/\"\n      \
+             count: 6\n      size_spec: 1024\nworkload:\n  - op: get\n    path: \"p/*\"\n    weight: 1\n"
+        );
+        std::fs::write(dir.path().join("job.yaml"), config).unwrap();
+        let run = || {
+            let out = Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+                .args(["run", "--config", "job.yaml"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            (out.status.success(), text)
+        };
+        let (ok, text) = run();
+        assert!(ok, "{strategy}: {text}");
+        let objects: Vec<_> = std::fs::read_dir(data.join("p"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(objects.len(), 6, "{strategy}: {text}");
+        for o in &objects {
+            std::fs::set_permissions(o, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        // Results folders are named by the second: not the same one twice.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let (ok, text) = run();
+        assert!(text.contains("Permission denied"), "{strategy}: {text}");
+        assert!(ok, "{strategy}: {text}");
+    }
+}
+
+#[test]
+fn several_processes_with_an_op_log_named_without_zst_merge_it() {
+    let dir = scratch();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(
+        dir.path().join("job.yaml"),
+        format!(
+            "target: \"file://{}/\"\nduration: 1s\nconcurrency: 2\nprocesses: 2\nprocessing_mode: multi_process\n\
+             workload:\n  - op: put\n    path: \"o/\"\n    object_size: 1024\n    weight: 1\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sai3-bench"))
+        .args(["--op-log", "ops.tsv", "run", "--config", "job.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("could not be merged"), "{text}");
+    // The merged log has the name that was given, and holds rows of both processes.
+    let log = zstd::decode_all(std::fs::File::open(dir.path().join("ops.tsv")).unwrap()).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.lines().count() > 1, "{log}");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("-worker-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

@@ -20,8 +20,9 @@ All notable changes to sai3-bench are documented in this file.
 
 - **Behaviour change:** a measured run with errors in which no operation succeeded now fails, with the number of errors and the
   last one. Before, it ended with success and 0 operations, and a distributed run said `Test PASSED`. A prepare with errors
-  that neither created nor found any object fails in the same way. The results, op-log and cleanup of a failed run are
-  done as for any other. In a distributed run one agent on which nothing succeeded fails the job, also if others had
+  that neither created nor found any object fails in the same way. The results, op-log and cleanup of such a run are
+  done as for any other, unless it was stopped by an error limit (`max_total_errors`, `error_rate_threshold`, or a
+  prepare's own limit): then nothing is saved, merged or cleaned up. In a distributed run one agent on which nothing succeeded fails the job, also if others had
   successes. Error messages also give the causes under them, such as the system's error.
 - s3dlio 0.11.0. A `direct://` transfer on a file system without O_DIRECT now fails with the reason; before, it was done through
   the page cache and the run measured memory. Direct reads of large objects need fewer copies.
@@ -59,8 +60,9 @@ All notable changes to sai3-bench are documented in this file.
   zeros.
 - Two replay hosts that started at nearly the same nanosecond could write the same data. Seeds are now random.
 - With several runtimes in one process (`processing_mode: multi_runtime`), the summary had the errors of only one of them.
-- A run with several processes and an op-log name ending in `.tsv.zst` could not merge the per-process op-logs, and ended with
-  `Failed to open worker file` without its results.
+- A run with several processes and an op-log could not merge the per-process op-logs under most names
+  (`ops.tsv.zst`, `ops`, `ops.tsv`, `file:///...` and others): it ended with `Failed to open worker file` without its results. A merge that fails now only warns, and keeps the files.
+- A prepare with a `concurrency` below 4 never ended when a write failed.
 
 ## [0.10.2] - 2026-12-19
 

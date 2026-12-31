@@ -977,6 +977,7 @@ pub(crate) async fn prepare_parallel(
         }
 
         metrics.add_failures(total_errors, &failures);
+        metrics.find_existing(&store_cache, &failures).await;
         metrics.check_some_success()?;
         return Err(e);
     }
@@ -1046,6 +1047,9 @@ pub(crate) async fn prepare_parallel(
                 }
             }
         }
+        metrics
+            .find_existing(&store_cache, &error_tracker.get_failures())
+            .await;
     }
 
     // Wait for monitoring task to complete cleanly

@@ -69,6 +69,34 @@ impl PrepareMetrics {
         Ok(())
     }
 
+    /// Before a prepare is declared failed: the listing may not have seen objects that are there and could not be
+    /// written again. Look up some of those whose write failed; one with the expected size means it has not failed.
+    pub(crate) async fn find_existing(
+        &mut self,
+        stores: &std::collections::HashMap<String, std::sync::Arc<Box<dyn s3dlio::ObjectStore>>>,
+        failures: &[super::PrepareFailure],
+    ) {
+        if self.check_some_success().is_ok() {
+            return;
+        }
+        for f in failures
+            .iter()
+            .take(crate::constants::PREPARE_EXISTING_PROBE_LIMIT)
+        {
+            let Some((_, store)) = stores.iter().find(|(uri, _)| f.uri.starts_with(*uri)) else {
+                continue;
+            };
+            // An empty object may be what is left of a failed write.
+            match store.stat(&f.uri).await {
+                Ok(m) if m.size > 0 && m.size == f.size => {
+                    self.objects_found += 1;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Add the failed writes of one part of the prepare.
     pub(crate) fn add_failures(&mut self, errors: u64, failures: &[super::PrepareFailure]) {
         self.errors += errors;

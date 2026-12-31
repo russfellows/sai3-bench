@@ -32,31 +32,31 @@ pub use s3dlio_oplog::{OpLogEntry, OpLogStreamReader, OpType};
 
 /// Generate worker-specific op-log path
 ///
-/// Given a base path like "/tmp/test.tsv", generates:
-/// - Worker 0: "/tmp/test-worker-0.tsv"
-/// - Worker 1: "/tmp/test-worker-1.tsv"
-/// - etc.
-///
-/// and from "/tmp/test.tsv.zst", "/tmp/test-worker-0.tsv.zst".
+/// From "/tmp/test.tsv", "/tmp/test.tsv.zst" or "file:///tmp/test": "/tmp/test-worker-0.tsv.zst",
+/// "/tmp/test-worker-1.tsv.zst", and so on.
 pub fn worker_oplog_path(base_path: &Path, worker_id: usize) -> PathBuf {
-    // `.zst` stays at the end and the format stays before it: the reader takes both from the name.
-    let compressed = base_path.extension().and_then(|s| s.to_str()) == Some("zst");
-    let plain = if compressed {
-        base_path.with_extension("")
-    } else {
-        base_path.to_path_buf()
-    };
+    // The logger writes zstd-compressed TSV whatever the name, and the reader takes both from the name.
+    let base = local_oplog_path(base_path);
+    let mut plain = base.clone();
+    if plain.extension().is_some_and(|e| e == "zst") {
+        plain.set_extension("");
+    }
     let base_stem = plain
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("oplog");
 
-    let extension = plain.extension().and_then(|s| s.to_str()).unwrap_or("tsv");
-    let zst = if compressed { ".zst" } else { "" };
+    let parent = base.parent().unwrap_or(Path::new("."));
 
-    let parent = base_path.parent().unwrap_or(Path::new("."));
+    parent.join(format!("{base_stem}-worker-{worker_id}.tsv.zst"))
+}
 
-    parent.join(format!("{base_stem}-worker-{worker_id}.{extension}{zst}"))
+/// The file the logger writes for `path`: it takes `file://` off.
+fn local_oplog_path(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix("file://")) {
+        Some(local) => PathBuf::from(local),
+        None => path.to_path_buf(),
+    }
 }
 
 /// Wrapper for OpLogEntry that tracks which worker it came from
@@ -160,7 +160,7 @@ pub fn merge_worker_oplogs_report(
     info!("Opened {} worker files for merging", streams.len());
 
     // Create output file
-    let output_path = base_path.to_path_buf();
+    let output_path = local_oplog_path(base_path);
     let output_file = File::create(&output_path)
         .with_context(|| format!("Failed to create merged op-log: {}", output_path.display()))?;
     let buf_writer = BufWriter::new(output_file);
@@ -585,6 +585,13 @@ mod tests {
         tempfile::Builder::new().tempdir_in(root).unwrap()
     }
 
+    /// A worker's file is what the logger writes: zstd-compressed.
+    fn write_worker(path: &Path, rows: &[&str]) {
+        write_plain(path, rows);
+        let packed = zstd::encode_all(std::fs::File::open(path).unwrap(), 1).unwrap();
+        std::fs::write(path, packed).unwrap();
+    }
+
     fn write_plain(path: &Path, rows: &[&str]) {
         let mut text = String::from(HEADER);
         text.push('\n');
@@ -607,11 +614,20 @@ mod tests {
         "8\t0\tPUT\t\t1\t100\tfile://\tobj-b\t\t2030-01-01T00:00:01.000000000Z\t\t\t5";
 
     #[test]
-    fn a_worker_file_keeps_the_format_in_its_name() {
+    fn worker_files_are_named_for_what_the_logger_writes() {
         for (base, want) in [
             ("/t/ops.tsv.zst", "/t/ops-worker-1.tsv.zst"),
             ("ops.tsv.zst", "ops-worker-1.tsv.zst"),
-            ("/t/ops.tsv", "/t/ops-worker-1.tsv"),
+            ("/t/ops.tsv", "/t/ops-worker-1.tsv.zst"),
+            ("ops", "ops-worker-1.tsv.zst"),
+            ("ops.csv", "ops-worker-1.tsv.zst"),
+            ("ops.jsonl", "ops-worker-1.tsv.zst"),
+            ("ops.log", "ops-worker-1.tsv.zst"),
+            ("ops.log.zst", "ops-worker-1.tsv.zst"),
+            ("ops.jsonl.zst", "ops-worker-1.tsv.zst"),
+            ("ops.zst", "ops-worker-1.tsv.zst"),
+            ("/t/a.b.tsv.zst", "/t/a.b-worker-1.tsv.zst"),
+            ("file:///t/ops.tsv.zst", "/t/ops-worker-1.tsv.zst"),
         ] {
             assert_eq!(
                 worker_oplog_path(Path::new(base), 1),
@@ -645,8 +661,8 @@ mod tests {
     fn merge_keeps_all_thirteen_columns() {
         let dir = scratch_dir();
         let base = dir.path().join("merged.tsv");
-        write_plain(&worker_oplog_path(&base, 0), &[ROW_A]);
-        write_plain(&worker_oplog_path(&base, 1), &[ROW_B]);
+        write_worker(&worker_oplog_path(&base, 0), &[ROW_A]);
+        write_worker(&worker_oplog_path(&base, 1), &[ROW_B]);
         let out = merge_worker_oplogs(&base, 2, true).unwrap();
         let lines = read_zst_lines(&out);
         assert_eq!(lines.len(), 3);
@@ -661,8 +677,8 @@ mod tests {
         // worker 0 has no file; worker 1 and 2 do. The next row of each must still be read.
         let dir = scratch_dir();
         let base = dir.path().join("merged.tsv");
-        write_plain(&worker_oplog_path(&base, 1), &[ROW_B, ROW_A]);
-        write_plain(&worker_oplog_path(&base, 2), &[ROW_A]);
+        write_worker(&worker_oplog_path(&base, 1), &[ROW_B, ROW_A]);
+        write_worker(&worker_oplog_path(&base, 2), &[ROW_A]);
         let out = merge_worker_oplogs(&base, 3, true).unwrap();
         assert_eq!(read_zst_lines(&out).len(), 1 + 3);
     }
@@ -783,11 +799,11 @@ mod tests {
         let dir = scratch_dir();
         let base = dir.path().join("merged.tsv");
         let rows = issue_rows();
-        write_plain(
+        write_worker(
             &worker_oplog_path(&base, 0),
             &[rows[1].as_str(), rows[3].as_str()],
         );
-        write_plain(
+        write_worker(
             &worker_oplog_path(&base, 1),
             &[rows[2].as_str(), rows[0].as_str(), rows[4].as_str()],
         );

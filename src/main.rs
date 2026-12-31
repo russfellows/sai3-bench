@@ -3114,15 +3114,22 @@ fn run_workload(
     if needs_oplog_merge {
         if let Some(op_log_base) = op_log_path {
             info!("Merging worker op-log files...");
-            let merged_path = sai3_bench::oplog_merge::merge_worker_oplogs(
+            match sai3_bench::oplog_merge::merge_worker_oplogs(
                 op_log_base,
                 num_processes,
                 false, // Delete worker files after merge
-            )?;
-
-            let merge_msg = format!("\nOp-log merged: {}", merged_path.display());
-            println!("{}", merge_msg);
-            info!("Op-log merge complete: {}", merged_path.display());
+            ) {
+                Ok(merged_path) => {
+                    let merge_msg = format!("\nOp-log merged: {}", merged_path.display());
+                    println!("{}", merge_msg);
+                    info!("Op-log merge complete: {}", merged_path.display());
+                }
+                // The workers' files stay, and the results are still to be saved.
+                Err(e) => warn!(
+                    "The workers' op-logs could not be merged, they are kept: {:#}",
+                    e
+                ),
+            }
         }
     }
 

@@ -69,6 +69,9 @@ pub const DEFAULT_RETRY_JITTER_FACTOR: f64 = 0.25;
 /// Similar to workload error handling, but for object creation
 pub const DEFAULT_PREPARE_MAX_ERRORS: u64 = 100;
 
+/// How many objects whose write failed are looked up before a prepare is declared failed for want of any object
+pub const PREPARE_EXISTING_PROBE_LIMIT: usize = 10;
+
 /// Maximum consecutive errors during prepare before aborting
 /// Indicates backend is completely unreachable
 pub const DEFAULT_PREPARE_MAX_CONSECUTIVE_ERRORS: u64 = 10;
