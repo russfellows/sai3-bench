@@ -250,6 +250,7 @@ fn merge_summaries(summaries: Vec<IpcSummary>) -> Result<Summary> {
         total_errors,
         error_rate: avg_error_rate,
         endpoint_stats: None, // Not supported in multiprocess mode
+        direct_transfers: summaries.iter().map(|s| s.direct_transfers).sum(),
     })
 }
 
@@ -341,4 +342,40 @@ pub async fn run_internal_worker(config_json: &str) -> Result<()> {
     println!("{}", json);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct_transfers::DirectTransfers;
+
+    /// What a child process prints, with `direct` as its totals of direct transfers (none: left out).
+    fn child(direct: Option<(u64, u64)>) -> IpcSummary {
+        let mut json = serde_json::json!({
+            "wall_seconds": 1.0, "total_bytes": 0, "total_ops": 0, "p50_us": 0, "p95_us": 0, "p99_us": 0,
+            "get": OpAgg::default(), "put": OpAgg::default(), "meta": OpAgg::default(),
+            "get_bins": SizeBins::default(), "put_bins": SizeBins::default(), "meta_bins": SizeBins::default(),
+            "get_hists_serialized": [], "put_hists_serialized": [], "meta_hists_serialized": [],
+            "total_errors": 0, "error_rate": 0.0,
+        });
+        if let Some((transfers, copied_because_unaligned)) = direct {
+            json["direct_transfers"] = serde_json::json!(DirectTransfers {
+                transfers,
+                copied_because_unaligned
+            });
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn the_direct_transfers_of_all_processes_are_added() {
+        let merged = merge_summaries(vec![child(Some((10, 1))), child(None), child(Some((5, 2)))]);
+        assert_eq!(
+            merged.unwrap().direct_transfers,
+            DirectTransfers {
+                transfers: 15,
+                copied_because_unaligned: 3
+            }
+        );
+    }
 }

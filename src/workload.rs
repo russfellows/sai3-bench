@@ -15,6 +15,7 @@ use rand::distr::weighted::WeightedIndex;
 use rand_distr::Distribution;
 
 use crate::config::{Config, OpSpec, PathSelectionStrategy};
+use crate::direct_transfers::DirectTransfers;
 use crate::directory_tree::TreeManifest;
 use std::time::{Duration, Instant};
 
@@ -1450,6 +1451,9 @@ pub struct IpcSummary {
     // v0.7.13: Error statistics
     pub total_errors: u64,
     pub error_rate: f64,
+
+    #[serde(default)]
+    pub direct_transfers: DirectTransfers,
 }
 
 impl IpcSummary {
@@ -1491,6 +1495,7 @@ impl IpcSummary {
             meta_hists_serialized: serialize_ophists(&s.meta_hists)?,
             total_errors: s.total_errors,
             error_rate: s.error_rate,
+            direct_transfers: s.direct_transfers,
         })
     }
 }
@@ -1539,6 +1544,9 @@ pub struct Summary {
 
     // v0.8.22: Multi-endpoint statistics (per-endpoint request/byte counts)
     pub endpoint_stats: Option<Vec<EndpointStatsSnapshot>>,
+
+    /// `direct://` transfers of the measured run, over all its processes
+    pub direct_transfers: DirectTransfers,
 }
 
 /// Snapshot of per-endpoint statistics (v0.8.22+)
@@ -2529,6 +2537,8 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
     let cfg = Arc::new(cfg.clone());
 
     let own_threads = workers_want_threads(&cfg) && room_for(cfg.concurrency, 0);
+    // The workers make the transfers of the measured run: what is counted from here to their end.
+    let direct_at_start = DirectTransfers::now();
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency {
         let op_sems = op_semaphores.clone();
@@ -3455,6 +3465,7 @@ pub async fn run(cfg: &Config, tree_manifest: Option<TreeManifest>) -> Result<Su
         total_errors: final_total_errors,
         error_rate: final_error_rate,
         endpoint_stats,
+        direct_transfers: DirectTransfers::now().since(direct_at_start),
     })
 }
 

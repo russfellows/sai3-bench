@@ -18,6 +18,7 @@ pub mod config_converter; // Legacy YAML to explicit stages converter (v0.8.61+)
 pub mod constants; // Central constants and defaults (v0.8.0+)
 pub mod cpu_monitor;
 pub mod data_gen_pool; // Thread-local data generator pool for 50+ GB/s performance (v0.8.20+)
+pub mod direct_transfers; // direct:// transfers that had to copy, one total for a run
 pub mod directory_tree; // Directory structure generation (width/depth model)
 pub mod engine_replay; // Engine replay: loads, engines, report (see docs/USAGE.md)
 pub mod job_gate; // Stops a distributed job for real: no operation starts any more, the last ones are waited for

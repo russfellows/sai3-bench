@@ -25,6 +25,7 @@ use s3dlio::object_store::store_for_uri;
 
 // v0.7.11: CPU utilization monitoring
 use sai3_bench::cpu_monitor::{CpuMonitor, CpuUtilization};
+use sai3_bench::direct_transfers::DirectTransfers;
 use sai3_bench::job_gate::gate;
 
 pub mod pb {
@@ -1818,6 +1819,7 @@ impl Agent for AgentSvc {
                     total_errors: 0,
                     error_rate: 0.0,
                     endpoint_stats: None,
+                    direct_transfers: Default::default(),
                 }
             } else {
                 // No tracker - return empty summary
@@ -1842,6 +1844,7 @@ impl Agent for AgentSvc {
                     total_errors: 0,
                     error_rate: 0.0,
                     endpoint_stats: None,
+                    direct_transfers: Default::default(),
                 }
             }
         } else {
@@ -3963,6 +3966,7 @@ async fn execute_stages_workflow(
         let mut stage_get_bins: Option<sai3_bench::workload::SizeBins> = None;
         let mut stage_put_bins: Option<sai3_bench::workload::SizeBins> = None;
         let mut stage_meta_bins: Option<sai3_bench::workload::SizeBins> = None;
+        let mut stage_direct = DirectTransfers::default();
 
         // Execute stage based on type. A stage with `timeout_secs` that runs longer fails (B-005); none by default.
         let stage_body = async {
@@ -4106,6 +4110,7 @@ async fn execute_stages_workflow(
                             stage_get_bins = Some(summary.get_bins.clone());
                             stage_put_bins = Some(summary.put_bins.clone());
                             stage_meta_bins = Some(summary.meta_bins.clone());
+                            stage_direct = summary.direct_transfers;
                         }
                         Err(e) => {
                             error!(
@@ -4203,7 +4208,8 @@ async fn execute_stages_workflow(
 
                     // Run workload
                     match sai3_bench::workload::run(&config, tree_manifest.clone()).await {
-                        Ok(_summary) => {
+                        Ok(summary) => {
+                            stage_direct = summary.direct_transfers;
                             info!("Hybrid stage complete");
                         }
                         Err(e) => {
@@ -4485,6 +4491,7 @@ async fn execute_stages_workflow(
             put_bins: proto_put_bins,
             meta_bins: proto_meta_bins,
             endpoint_stats: Vec::new(), // Not tracked - LiveStatsTracker has no per-endpoint data (future: add endpoint tracking)
+            direct_transfers: Some(direct_transfers_to_proto(stage_direct)),
         };
 
         info!(
@@ -4708,6 +4715,7 @@ async fn execute_stages_workflow(
         total_errors: 0,
         error_rate: 0.0,
         endpoint_stats: None,
+        direct_transfers: Default::default(),
     })
 }
 
@@ -4730,6 +4738,13 @@ fn endpoint_stats_to_proto(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn direct_transfers_to_proto(totals: DirectTransfers) -> pb::iobench::DirectTransfers {
+    pb::iobench::DirectTransfers {
+        transfers: totals.transfers,
+        copied_because_unaligned: totals.copied_because_unaligned,
+    }
 }
 
 /// Convert SizeBins to protobuf SizeBins message (v0.8.18)

@@ -3179,6 +3179,13 @@ fn run_workload(
     println!("{}", throughput_msg);
     results_dir.write_console(&throughput_msg)?;
 
+    if let Some(msg) = summary.direct_transfers.line() {
+        let msg = format!("  {msg}");
+        println!("{}", msg);
+        results_dir.write_console(&msg)?;
+        results_dir.set_direct_transfers(summary.direct_transfers);
+    }
+
     if summary.get.ops > 0 {
         let get_mib_s = (summary.get.bytes as f64 / 1_048_576.0) / summary.wall_seconds;
 

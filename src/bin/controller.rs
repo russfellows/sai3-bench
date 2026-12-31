@@ -22,6 +22,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tracing::{debug, error, info, warn};
 
 // Results directory for v0.6.4+
+use sai3_bench::direct_transfers::DirectTransfers;
 use sai3_bench::results_dir::ResultsDir;
 // Import BUCKET_LABELS and NUM_BUCKETS from constants module
 use sai3_bench::constants::{
@@ -5817,6 +5818,13 @@ async fn run_distributed_workload_inner(
     if let Some((_, f)) = &last_figures {
         println!("Stage elapsed: {:.2}s", f.seconds);
     }
+    // Unlike the figures above, one total for the whole run: all stages of all agents.
+    let direct = total_direct_transfers(stage_summaries.values().flatten().map(|(_, s)| s));
+    if let Some(msg) = direct.line() {
+        println!("{msg}");
+        results_dir.write_console(&msg)?;
+        results_dir.set_direct_transfers(direct);
+    }
     println!();
 
     // v0.7.5: Write per-agent results and create consolidated TSV with histogram aggregation
@@ -6508,6 +6516,17 @@ fn print_distributed_results(
     results_dir.write_console(&msg)?;
 
     Ok(())
+}
+
+/// The `direct://` transfers of all stages of all agents. An agent that does not send them counts as none.
+fn total_direct_transfers<'a>(stages: impl Iterator<Item = &'a StageSummary>) -> DirectTransfers {
+    stages
+        .filter_map(|s| s.direct_transfers.as_ref())
+        .map(|d| DirectTransfers {
+            transfers: d.transfers,
+            copied_because_unaligned: d.copied_because_unaligned,
+        })
+        .sum()
 }
 
 /// Write agent results to agents/{agent-id}/ subdirectory (v0.6.4)
@@ -7671,6 +7690,32 @@ async fn validate_workload_config(config: &sai3_bench::config::Config) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_transfers_of_all_stages_come_through_the_protocol_and_are_added() {
+        use prost::Message;
+        let stage = |totals: Option<(u64, u64)>| {
+            let sent = StageSummary {
+                direct_transfers: totals.map(|(transfers, copied_because_unaligned)| {
+                    pb::iobench::DirectTransfers {
+                        transfers,
+                        copied_because_unaligned,
+                    }
+                }),
+                ..Default::default()
+            };
+            StageSummary::decode(sent.encode_to_vec().as_slice()).unwrap()
+        };
+        // The second is from an older agent: it sends no such field.
+        let stages = [stage(Some((10, 1))), stage(None), stage(Some((5, 2)))];
+        assert_eq!(
+            total_direct_transfers(stages.iter()),
+            DirectTransfers {
+                transfers: 15,
+                copied_because_unaligned: 3
+            }
+        );
+    }
     use sai3_bench::config::Config;
 
     fn tracker_silent_for(id: &str, state: ControllerAgentState, secs: u64) -> AgentTracker {

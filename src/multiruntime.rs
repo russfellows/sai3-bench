@@ -3,6 +3,7 @@
 // Uses native Rust channels for zero-copy communication (no serialization)
 
 use crate::config::Config;
+use crate::direct_transfers::DirectTransfers;
 use crate::directory_tree::TreeManifest;
 use crate::workload::Summary;
 use anyhow::{Context, Result};
@@ -72,6 +73,10 @@ pub fn run_multiruntime(
     largest.concurrency = cfg.concurrency.div_ceil(num_workers);
     let _decided = crate::workload::workers_want_threads(&largest)
         .then(|| crate::thread_limits::decide_for_all(cfg.concurrency, num_workers));
+
+    // The runtimes share the process's counters: each one's difference holds the others' transfers too, so the run's
+    // total is taken here, around all of them.
+    let direct_at_start = DirectTransfers::now();
 
     // Spawn worker threads
     let mut handles = Vec::new();
@@ -170,7 +175,9 @@ pub fn run_multiruntime(
     info!("All workers completed successfully, merging results");
 
     // Merge all summaries
-    merge_summaries(summaries)
+    let mut merged = merge_summaries(summaries)?;
+    merged.direct_transfers = DirectTransfers::now().since(direct_at_start);
+    Ok(merged)
 }
 
 /// Merge multiple Summary results into one aggregate Summary
@@ -382,6 +389,7 @@ mod tests {
             total_errors: 0,
             error_rate: 0.0,
             endpoint_stats: None,
+            direct_transfers: Default::default(),
         };
 
         let sum2 = Summary {
@@ -405,6 +413,7 @@ mod tests {
             total_errors: 0,
             error_rate: 0.0,
             endpoint_stats: None,
+            direct_transfers: Default::default(),
         };
 
         // Add some data to histograms (bucket 0)
