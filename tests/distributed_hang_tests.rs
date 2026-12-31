@@ -4314,3 +4314,92 @@ fn a_panic_ends_the_run_as_crashed() {
         wait_until_free(&agent, B006_LIMIT);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// What the controller says about a run
+// ---------------------------------------------------------------------------------------
+
+/// Two execute stages of one operation on `target`, on one agent.
+fn two_stage_job(work: &Path, agent: &Agent, target: &str, workload: &str) -> PathBuf {
+    let path = work.join("job.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "target: \"{target}\"\nduration: 1s\nconcurrency: 2\nworkload:\n  - {workload}\n    weight: 1\n\
+             distributed:\n  agents:\n    - address: \"{}\"\n      id: \"{}\"\n  shared_filesystem: false\n  \
+             tree_creation_mode: isolated\n  path_selection: random\n  stages:\n{}{}",
+            agent.address(),
+            agent.id,
+            exec(1, 1),
+            exec(2, 1),
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// The line about direct writes counts all stages. Needs O_DIRECT below the target directory.
+#[test]
+fn the_controller_prints_the_direct_writes_of_all_stages() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let work = tmp.path();
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    std::fs::create_dir(work.join("data")).unwrap();
+    let target = format!("direct://{}/data/", work.display());
+    let put = "op: put\n    path: \"o/\"\n    object_size: 65536";
+    let cfg = two_stage_job(work, &agent, &target, put);
+    let out = run_job(&cfg, "direct", &[&agent]);
+    assert_job_ok(&out, &[&agent]);
+    let dir = results_dir(&out, &ctl_cwd(&agent, "direct"));
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("metadata.json")).unwrap()).unwrap();
+    let writes = metadata["direct_transfers"]["transfers"].as_u64().unwrap();
+    // Every stage has the files of the writes it made: together they are all the writes.
+    let line = format!(
+        "direct:// writes copied because memory was not page aligned: 0 of {writes} (all stages)"
+    );
+    let text = text_of(&out, &[&agent]);
+    assert!(writes > 0 && text.contains(&line), "{text}");
+    let console = std::fs::read_to_string(dir.join("console_log.txt")).unwrap();
+    assert!(console.contains(&line), "{console}");
+}
+
+#[test]
+fn a_stage_in_which_nothing_succeeded_fails_the_run() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let target = format!("file://{}/", work.display());
+    let cfg = two_stage_job(work, &agent, &target, "op: get\n    path: \"missing\"");
+    let out = run_job(&cfg, "fail", &[&agent]);
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(!text.contains("Test PASSED"), "{text}");
+    assert!(text.contains("No operation succeeded"), "{text}");
+}
+
+#[test]
+fn a_prepare_stage_in_which_nothing_succeeded_fails_the_run() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path();
+    let data = work.join("data");
+    // A folder where each object is to be: every write of the prepare fails.
+    for i in 0..6 {
+        std::fs::create_dir_all(data.join(format!("prepared-{i:08}.dat"))).unwrap();
+    }
+    let agent = Agent::start(&work.join("a1"), "agent-1");
+    let cfg = write_cfg(
+        &work.join("job.yaml"),
+        &[&agent],
+        &data,
+        Barrier::None,
+        PREP,
+    );
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("enable_metadata_cache: false\n{text}")).unwrap();
+    let out = run_job(&cfg, "noprep", &[&agent]);
+    let text = text_of(&out, &[&agent]);
+    assert!(!out.status.success(), "must fail:\n{text}");
+    assert!(!text.contains("Test PASSED"), "{text}");
+    assert!(text.contains("No object was prepared: 6 errors"), "{text}");
+}

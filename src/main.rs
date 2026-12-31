@@ -3,11 +3,6 @@
 // Licensed under the GNU General Public License v3.0 or later
 //
 
-// jemalloc as global allocator: eliminates glibc arena contention and fragmentation.
-// Profiling shows glibc malloc_consolidate at 3% + allocator frame at ~52% of CPU cycles.
-#[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
 // -----------------------------------------------------------------------------
 // sai3-bench - Multi-protocol I/O benchmarking suite built on s3dlio
 // -----------------------------------------------------------------------------
@@ -707,17 +702,28 @@ fn main() -> Result<()> {
             skip_prepare,
             no_cleanup,
             tsv_name,
-        } => run_workload(
-            &config,
-            dry_run,
-            prepare_only,
-            cleanup_only,
-            verify,
-            skip_prepare,
-            no_cleanup,
-            tsv_name.as_deref(),
-            cli.op_log.as_deref(),
-        )?,
+        } => {
+            let done = run_workload(
+                &config,
+                dry_run,
+                prepare_only,
+                cleanup_only,
+                verify,
+                skip_prepare,
+                no_cleanup,
+                tsv_name.as_deref(),
+                cli.op_log.as_deref(),
+            );
+            if let Err(e) = done {
+                // The op-log of a run that failed is as complete as any other.
+                if cli.op_log.is_some() {
+                    if let Err(e) = workload::finalize_operation_logger() {
+                        warn!("Failed to finalize operation logger: {:#}", e);
+                    }
+                }
+                return Err(e);
+            }
+        }
         Commands::Replay {
             op_log,
             target,
@@ -768,7 +774,7 @@ fn main() -> Result<()> {
 
             // Run the workload
             let rt = RtBuilder::new_multi_thread().enable_all().build()?;
-            let summary = rt.block_on(async { workload::run(&config, None).await })?;
+            let summary = rt.block_on(async { workload::run_unchecked(&config, None).await })?;
 
             // Finalize op-logger if enabled
             if op_log.is_some() {
@@ -2779,6 +2785,15 @@ fn run_workload(
                 std::thread::sleep(std::time::Duration::from_secs(delay_secs));
             }
 
+            // After the prepare's own results are written: nothing of them is lost.
+            if let Err(e) = prepare_metrics.check_some_success() {
+                let msg = format!("RUN FAILED: {e:#}");
+                println!("{}", msg);
+                results_dir.write_console(&msg)?;
+                results_dir.finalize(0.0)?;
+                return Err(e);
+            }
+
             (prepared, manifest)
         } else {
             (Vec::new(), None)
@@ -3081,7 +3096,10 @@ fn run_workload(
         };
 
         // Run workload with LiveStatsTracker
-        let summary = rt.block_on(workload::run(&config_with_tracker, tree_manifest.clone()))?;
+        let summary = rt.block_on(workload::run_unchecked(
+            &config_with_tracker,
+            tree_manifest.clone(),
+        ))?;
 
         // Stop perf_log writer and wait for completion
         if let Some(handle) = perf_log_task {
@@ -3096,15 +3114,22 @@ fn run_workload(
     if needs_oplog_merge {
         if let Some(op_log_base) = op_log_path {
             info!("Merging worker op-log files...");
-            let merged_path = sai3_bench::oplog_merge::merge_worker_oplogs(
+            match sai3_bench::oplog_merge::merge_worker_oplogs(
                 op_log_base,
                 num_processes,
                 false, // Delete worker files after merge
-            )?;
-
-            let merge_msg = format!("\nOp-log merged: {}", merged_path.display());
-            println!("{}", merge_msg);
-            info!("Op-log merge complete: {}", merged_path.display());
+            ) {
+                Ok(merged_path) => {
+                    let merge_msg = format!("\nOp-log merged: {}", merged_path.display());
+                    println!("{}", merge_msg);
+                    info!("Op-log merge complete: {}", merged_path.display());
+                }
+                // The workers' files stay, and the results are still to be saved.
+                Err(e) => warn!(
+                    "The workers' op-logs could not be merged, they are kept: {:#}",
+                    e
+                ),
+            }
         }
     }
 
@@ -3112,6 +3137,14 @@ fn run_workload(
     let results_header = "\n=== Results ===";
     println!("{}", results_header);
     results_dir.write_console(results_header)?;
+
+    // A run in which nothing succeeded fails, but only when everything has been saved and cleaned up.
+    let failed = summary.check_some_success().err();
+    let failed_msg = failed.as_ref().map(|e| format!("RUN FAILED: {e:#}"));
+    if let Some(ref msg) = failed_msg {
+        println!("{}", msg);
+        results_dir.write_console(msg)?;
+    }
 
     let config_header = "Configuration:";
     println!("{}", config_header);
@@ -3183,6 +3216,13 @@ fn run_workload(
     );
     println!("{}", throughput_msg);
     results_dir.write_console(&throughput_msg)?;
+
+    if let Some(msg) = summary.direct_transfers.line() {
+        let msg = format!("  {msg}");
+        println!("{}", msg);
+        results_dir.write_console(&msg)?;
+        results_dir.set_direct_transfers(summary.direct_transfers);
+    }
 
     if summary.get.ops > 0 {
         let get_mib_s = (summary.get.bytes as f64 / 1_048_576.0) / summary.wall_seconds;
@@ -3491,10 +3531,16 @@ fn run_workload(
         }
     }
 
+    if let Some(ref msg) = failed_msg {
+        println!("\n{}", msg);
+    }
     let final_msg = format!("\nResults saved to: {}", results_dir.path().display());
     println!("{}", final_msg);
 
-    Ok(())
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Whether replay keeps the order of operations on one object: `--no-object-order` turns it

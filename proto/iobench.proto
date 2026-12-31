@@ -191,6 +191,15 @@ message StageSummary {
   
   // Per-endpoint statistics
   repeated EndpointStatsSnapshot endpoint_stats = 20;
+
+  // direct:// transfers of the stage's measured run (execute and hybrid stages). Absent is the same as zero.
+  DirectTransfers direct_transfers = 21;
+}
+
+// How many direct:// transfers had to copy because the memory given to them did not start on a page.
+message DirectTransfers {
+  uint64 transfers = 1;
+  uint64 copied_because_unaligned = 2;
 }
 
 // v0.7.5: Live performance statistics for distributed execution

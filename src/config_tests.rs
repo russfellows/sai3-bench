@@ -861,6 +861,7 @@ workload:
     /// When YAML has 2 endpoints and S3_ENDPOINT_URIS has 4, the store must have 2.
     #[test]
     fn test_yaml_multi_endpoint_wins_over_s3_endpoint_uris() {
+        let _guard = env_lock().blocking_lock();
         // Simulate: S3_ENDPOINT_URIS would give 4 endpoints, but YAML specifies 2.
         // We test via create_multi_endpoint_store (YAML path) — it must ignore the env var.
         let saved = std::env::var("S3_ENDPOINT_URIS").ok();
@@ -918,6 +919,7 @@ workload:
     /// through to the YAML `target:` field (single-endpoint mode).
     #[test]
     fn test_s3_endpoint_uris_unset_falls_through_to_target() {
+        let _guard = env_lock().blocking_lock();
         let saved = std::env::var("S3_ENDPOINT_URIS").ok();
         #[allow(deprecated)]
         std::env::remove_var("S3_ENDPOINT_URIS");

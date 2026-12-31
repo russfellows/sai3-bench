@@ -18,7 +18,7 @@
 //! any folder does not qualify, nothing is deleted. At the end each folder is listed and checked
 //! against the list.
 
-use super::buffers::{free_memory, limit_generator_threads, Memory, WritePrep};
+use super::buffers::{free_memory, Memory, WritePrep};
 use super::cli::engine_setups;
 use super::direct::DirectCheck;
 use super::folder::{local_path, read_folder, FolderEntry};
@@ -387,7 +387,11 @@ pub async fn prefill(
         memory.check_fits(available)?;
     }
     let prep = WritePrep::for_memory(&memory);
-    let mut tasks: tokio::task::JoinSet<Result<u64>> = tokio::task::JoinSet::new();
+    // Beside the writes in flight, the data of as many again is made ahead, so that a write that ends is followed at once by
+    // one that is ready. The memory has room for both.
+    let slots = Arc::new(tokio::sync::Semaphore::new(args.writes_at_once));
+    let tasks_at_once = args.writes_at_once.saturating_mul(2);
+    let mut tasks: tokio::task::JoinSet<Result<Option<u64>>> = tokio::task::JoinSet::new();
     let mut failure: Option<anyhow::Error> = None;
     'engines: for (s, _, objects) in &wanted {
         let folder = engine_folder(&args.target, s.number);
@@ -402,14 +406,15 @@ pub async fn prefill(
             .await??;
         }
         for (name, bytes) in objects {
-            while tasks.len() >= args.writes_at_once {
+            while tasks.len() >= tasks_at_once {
                 if let Some(r) = tasks.join_next().await {
                     match r {
-                        Ok(Ok(b)) => {
+                        Ok(Ok(Some(b))) => {
                             summary.objects_written += 1;
                             summary.bytes_written += b;
                             summary.empty_objects += u64::from(b == 0);
                         }
+                        Ok(Ok(None)) => {}
                         Ok(Err(e)) => failure = Some(failure.take().unwrap_or(e)),
                         Err(e) => failure = Some(failure.take().unwrap_or_else(|| e.into())),
                     }
@@ -420,6 +425,7 @@ pub async fn prefill(
             }
             let uri = format!("{folder}/{name}");
             let store = Arc::clone(&store);
+            let slots = Arc::clone(&slots);
             let data = prep.request(*bytes as usize, 0); // in the order of asking
             let bytes = *bytes;
             tasks.spawn(async move {
@@ -433,9 +439,15 @@ pub async fn prefill(
                             "the data of {uri} was not made within {} s (data generation)",
                             limit.as_secs()
                         )
-                    })??;
-                match crate::job_gate::limit_outside_gate() {
-                    None => store.write(&uri, data).await?,
+                    })
+                    .and_then(|made| made)
+                    .inspect_err(|_| slots.close())?;
+                // Closed: another object has failed, and no new write starts.
+                let Ok(_slot) = slots.acquire().await else {
+                    return Ok(None);
+                };
+                let written = match crate::job_gate::limit_outside_gate() {
+                    None => store.write(&uri, data).await,
                     Some(limit) => tokio::time::timeout(limit, store.write(&uri, data))
                         .await
                         .map_err(|_| {
@@ -443,19 +455,25 @@ pub async fn prefill(
                                 "storage operation write on {uri} took longer than its time limit of {} s (op_timeout_secs)",
                                 limit.as_secs_f64()
                             )
-                        })??,
+                        })
+                        .and_then(|written| written),
+                };
+                if let Err(e) = written {
+                    slots.close(); // before the slot is free
+                    return Err(e);
                 }
-                Ok(bytes)
+                Ok(Some(bytes))
             });
         }
     }
     while let Some(r) = tasks.join_next().await {
         match r {
-            Ok(Ok(b)) => {
+            Ok(Ok(Some(b))) => {
                 summary.objects_written += 1;
                 summary.bytes_written += b;
                 summary.empty_objects += u64::from(b == 0);
             }
+            Ok(Ok(None)) => {}
             Ok(Err(e)) => failure = Some(failure.take().unwrap_or(e)),
             Err(e) => failure = Some(failure.take().unwrap_or_else(|| e.into())),
         }
@@ -527,7 +545,6 @@ pub async fn prefill(
 
 /// The `replay-prefill` command.
 pub fn run_cli(args: PrefillArgs) -> Result<()> {
-    limit_generator_threads();
     let rt = Threads::new(1, 0, args.writes_at_once).runtime()?;
     let store: Arc<dyn EngineStore> = Arc::new(S3dlioStore::new());
     let direct = DirectCheck::start(&args.target);

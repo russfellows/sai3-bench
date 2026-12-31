@@ -310,7 +310,7 @@ async fn fetch_metadata_for_uri(uri: &str) -> ObjectMetadata {
                 Some(meta.len())
             }
             Err(e) => {
-                warn!("Failed to fetch metadata for {}: {}", uri, e);
+                warn!("Failed to fetch metadata for {}: {:#}", uri, e);
                 None
             }
         }

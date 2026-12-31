@@ -25,6 +25,7 @@ use s3dlio::object_store::store_for_uri;
 
 // v0.7.11: CPU utilization monitoring
 use sai3_bench::cpu_monitor::{CpuMonitor, CpuUtilization};
+use sai3_bench::direct_transfers::DirectTransfers;
 use sai3_bench::job_gate::gate;
 
 pub mod pb {
@@ -1457,6 +1458,7 @@ impl Agent for AgentSvc {
         req: Request<RunWorkloadRequest>,
     ) -> Result<Response<WorkloadSummary>, Status> {
         info!("Received run_workload request");
+        let _give_back = sai3_bench::allocator::GiveBackAtEnd;
 
         let RunWorkloadRequest {
             config_yaml,
@@ -1598,8 +1600,8 @@ impl Agent for AgentSvc {
                         num_agents as usize,
                     )
                     .map_err(|e| {
-                        error!("Failed to generate cleanup objects: {}", e);
-                        Status::internal(format!("Failed to generate cleanup objects: {}", e))
+                        error!("Failed to generate cleanup objects: {:#}", e);
+                        Status::internal(format!("Failed to generate cleanup objects: {:#}", e))
                     })?;
                     info!("Generated {} objects for cleanup", objects.len());
                     (objects, None)
@@ -1661,8 +1663,8 @@ impl Agent for AgentSvc {
             )
             .await
             .map_err(|e| {
-                error!("Prepare phase failed: {}", e);
-                Status::internal(format!("Prepare phase failed: {}", e))
+                error!("Prepare phase failed: {:#}", e);
+                Status::internal(format!("Prepare phase failed: {:#}", e))
             })?;
             info!(
                 "Prepared {} objects ({} created, {} existed) in {:.2}s",
@@ -1724,6 +1726,10 @@ impl Agent for AgentSvc {
                     prepare_tsv_path.display()
                 );
             }
+            prepare_metrics.check_some_success().map_err(|e| {
+                error!("Prepare phase failed: {:#}", e);
+                Status::internal(format!("Prepare phase failed: {:#}", e))
+            })?;
 
             // Use configurable delay from YAML (only if objects were created)
             if prepared.iter().any(|p| p.created) && prepare_config.post_prepare_delay > 0 {
@@ -1780,8 +1786,8 @@ impl Agent for AgentSvc {
             )
             .await
             .map_err(|e| {
-                error!("Cleanup execution failed: {}", e);
-                Status::internal(format!("Cleanup execution failed: {}", e))
+                error!("Cleanup execution failed: {:#}", e);
+                Status::internal(format!("Cleanup execution failed: {:#}", e))
             })?;
 
             // Generate summary from tracker stats
@@ -1817,6 +1823,8 @@ impl Agent for AgentSvc {
                     total_errors: 0,
                     error_rate: 0.0,
                     endpoint_stats: None,
+                    direct_transfers: Default::default(),
+                    last_error: None,
                 }
             } else {
                 // No tracker - return empty summary
@@ -1841,6 +1849,8 @@ impl Agent for AgentSvc {
                     total_errors: 0,
                     error_rate: 0.0,
                     endpoint_stats: None,
+                    direct_transfers: Default::default(),
+                    last_error: None,
                 }
             }
         } else {
@@ -1853,8 +1863,8 @@ impl Agent for AgentSvc {
             sai3_bench::workload::run(&config, tree_manifest.clone())
                 .await
                 .map_err(|e| {
-                    error!("Workload execution failed: {}", e);
-                    Status::internal(format!("Workload execution failed: {}", e))
+                    error!("Workload execution failed: {:#}", e);
+                    Status::internal(format!("Workload execution failed: {:#}", e))
                 })?
         };
 
@@ -1890,7 +1900,7 @@ impl Agent for AgentSvc {
                     )
                     .await
                     {
-                        error!("Cleanup phase failed for agent {}: {}", agent_id, e);
+                        error!("Cleanup phase failed for agent {}: {:#}", agent_id, e);
                     } else {
                         info!("Cleanup phase completed for agent {}", agent_id);
                     }
@@ -2798,6 +2808,8 @@ impl Agent for AgentSvc {
 
                                                 // Every storage operation of this job has the job's time limit (B-005).
                                                 sai3_bench::job_gate::begin_job(config.op_limit_secs());
+                                                // The stages of a job share their buffers; the agent lives on without them.
+                                                let _give_back = sai3_bench::allocator::GiveBackAtEnd;
                                                 // Execute stage-driven workflow
                                                 let work = execute_stages_workflow(
                                                     stages,
@@ -3960,6 +3972,7 @@ async fn execute_stages_workflow(
         let mut stage_get_bins: Option<sai3_bench::workload::SizeBins> = None;
         let mut stage_put_bins: Option<sai3_bench::workload::SizeBins> = None;
         let mut stage_meta_bins: Option<sai3_bench::workload::SizeBins> = None;
+        let mut stage_direct = DirectTransfers::default();
 
         // Execute stage based on type. A stage with `timeout_secs` that runs longer fails (B-005); none by default.
         let stage_body = async {
@@ -4003,6 +4016,7 @@ async fn execute_stages_workflow(
                         .await
                         {
                             Ok((prepared, manifest, prepare_metrics)) => {
+                                let failed = prepare_metrics.check_some_success();
                                 info!("Prepare stage complete: {} objects", prepared.len());
                                 prepared_objects = prepared;
                                 tree_manifest = manifest;
@@ -4039,13 +4053,17 @@ async fn execute_stages_workflow(
 
                                 // Send prepare metrics via channel (for legacy flow compatibility)
                                 let _ = tx_prepare.send(prepare_metrics).await;
+                                // After the ledger and the metrics are out.
+                                failed.map_err(|e| {
+                                    format!("Prepare stage '{}' failed: {:#}", stage.name, e)
+                                })?;
                                 // NOTE: Do NOT reset tracker here - stats must persist until
                                 // stage summary is computed at barrier. reset_for_stage() at
                                 // the start of the NEXT stage will clear stats.
                             }
                             Err(e) => {
                                 return Err(format!(
-                                    "Prepare stage '{}' failed: {}",
+                                    "Prepare stage '{}' failed: {:#}",
                                     stage.name, e
                                 ));
                             }
@@ -4103,15 +4121,16 @@ async fn execute_stages_workflow(
                             stage_get_bins = Some(summary.get_bins.clone());
                             stage_put_bins = Some(summary.put_bins.clone());
                             stage_meta_bins = Some(summary.meta_bins.clone());
+                            stage_direct = summary.direct_transfers;
                         }
                         Err(e) => {
                             error!(
-                                "Execute stage '{}' failed after {:.1}s: {}",
+                                "Execute stage '{}' failed after {:.1}s: {:#}",
                                 stage.name,
                                 exec_start.elapsed().as_secs_f64(),
                                 e
                             );
-                            return Err(format!("Execute stage '{}' failed: {}", stage.name, e));
+                            return Err(format!("Execute stage '{}' failed: {:#}", stage.name, e));
                         }
                     }
                 }
@@ -4135,7 +4154,7 @@ async fn execute_stages_workflow(
                         )
                         .await
                         {
-                            return Err(format!("Cleanup stage '{}' failed: {}", stage.name, e));
+                            return Err(format!("Cleanup stage '{}' failed: {:#}", stage.name, e));
                         }
 
                         info!("Cleanup stage complete");
@@ -4200,11 +4219,12 @@ async fn execute_stages_workflow(
 
                     // Run workload
                     match sai3_bench::workload::run(&config, tree_manifest.clone()).await {
-                        Ok(_summary) => {
+                        Ok(summary) => {
+                            stage_direct = summary.direct_transfers;
                             info!("Hybrid stage complete");
                         }
                         Err(e) => {
-                            return Err(format!("Hybrid stage '{}' failed: {}", stage.name, e));
+                            return Err(format!("Hybrid stage '{}' failed: {:#}", stage.name, e));
                         }
                     }
                 }
@@ -4482,6 +4502,7 @@ async fn execute_stages_workflow(
             put_bins: proto_put_bins,
             meta_bins: proto_meta_bins,
             endpoint_stats: Vec::new(), // Not tracked - LiveStatsTracker has no per-endpoint data (future: add endpoint tracking)
+            direct_transfers: Some(direct_transfers_to_proto(stage_direct)),
         };
 
         info!(
@@ -4705,6 +4726,8 @@ async fn execute_stages_workflow(
         total_errors: 0,
         error_rate: 0.0,
         endpoint_stats: None,
+        direct_transfers: Default::default(),
+        last_error: None,
     })
 }
 
@@ -4727,6 +4750,13 @@ fn endpoint_stats_to_proto(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn direct_transfers_to_proto(totals: DirectTransfers) -> pb::iobench::DirectTransfers {
+    pb::iobench::DirectTransfers {
+        transfers: totals.transfers,
+        copied_because_unaligned: totals.copied_because_unaligned,
+    }
 }
 
 /// Convert SizeBins to protobuf SizeBins message (v0.8.18)
@@ -5466,6 +5496,15 @@ mod tests {
     // They are kept for historical reference but marked as #[ignore].
     // New state machine tests should use WorkloadState::AtStage instead.
     // ============================================================================
+
+    #[test]
+    fn direct_transfers_go_into_the_protocol_as_they_are() {
+        let sent = direct_transfers_to_proto(DirectTransfers {
+            transfers: 12,
+            copied_because_unaligned: 3,
+        });
+        assert_eq!((sent.transfers, sent.copied_because_unaligned), (12, 3));
+    }
 
     #[test]
     #[ignore = "Uses deprecated Ready/Running states removed in v0.8.29"]

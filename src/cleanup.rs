@@ -279,10 +279,10 @@ pub async fn cleanup_prepared_objects(
                             // Other error
                             match cleanup_mode {
                                 CleanupMode::Strict | CleanupMode::Tolerant => {
-                                    Err(anyhow!("Failed to delete {}: {}", obj.uri, e))
+                                    Err(anyhow!("Failed to delete {}: {:#}", obj.uri, e))
                                 }
                                 CleanupMode::BestEffort => {
-                                    warn!("Failed to delete {} (continuing): {}", obj.uri, e);
+                                    warn!("Failed to delete {} (continuing): {:#}", obj.uri, e);
                                     Ok(DeleteResult::Error)
                                 }
                             }
@@ -309,7 +309,7 @@ pub async fn cleanup_prepared_objects(
                 errors += 1;
                 // Note: error! macro removed to fix unused import
                 // Use eprintln! instead
-                eprintln!("Cleanup error: {}", e);
+                eprintln!("Cleanup error: {:#}", e);
                 if cleanup_mode == CleanupMode::Strict {
                     return Err(e);
                 }

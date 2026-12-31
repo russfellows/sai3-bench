@@ -10,6 +10,7 @@ use sai3_bench::engine_replay::trace::{load_trace, objects_present_at, Trace, Tr
 use sai3_bench::engine_replay::ClientLimited;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -602,4 +603,83 @@ fn a_starting_point_that_is_not_a_whole_minute_is_refused_by_replay_and_prefill(
         .unwrap_err()
         .to_string();
     assert!(e.contains("whole"), "{e}");
+}
+
+/// Counts the writes in flight; each takes a while.
+struct SlowWrites {
+    inner: S3dlioStore,
+    fail: bool,
+    started: AtomicUsize,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl EngineStore for SlowWrites {
+    async fn read_into(&self, uri: &str, dst: &mut [u8]) -> anyhow::Result<()> {
+        self.inner.read_into(uri, dst).await
+    }
+    async fn write(&self, uri: &str, data: bytes::Bytes) -> anyhow::Result<()> {
+        let now = self.now.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        self.started.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let result = match self.fail {
+            true => Err(anyhow::anyhow!("made-up failure")),
+            false => self.inner.write(uri, data).await,
+        };
+        self.now.fetch_sub(1, SeqCst);
+        result
+    }
+    async fn delete(&self, uri: &str) -> anyhow::Result<()> {
+        self.inner.delete(uri).await
+    }
+    async fn size_of(&self, uri: &str) -> anyhow::Result<Option<u64>> {
+        self.inner.size_of(uri).await
+    }
+    async fn names_in(&self, uri: &str) -> anyhow::Result<Vec<String>> {
+        self.inner.names_in(uri).await
+    }
+}
+
+/// Prefill 24 objects with 3 writes at once.
+fn prefill_24(fail: bool) -> (anyhow::Result<u64>, Arc<SlowWrites>) {
+    let dir = scratch();
+    let list = dir.path().join("many.present.tsv");
+    let mut text = String::from("minute\tfile\tbytes\n");
+    for i in 0..24 {
+        text.push_str(&format!("1\tobject{i}\t5000\n"));
+    }
+    std::fs::write(&list, text).unwrap();
+    let target = format!("file://{}/", dir.path().join("data").display());
+    let mut a = args(dir.path(), &list, &target, 1);
+    a.start_to = a.start_from;
+    a.writes_at_once = 3;
+    let store = Arc::new(SlowWrites {
+        inner: S3dlioStore::new(),
+        fail,
+        started: AtomicUsize::new(0),
+        now: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+    });
+    let result = rt().block_on(prefill(&a, store.clone(), &Plenty));
+    (result.map(|s| s.objects_written), store)
+}
+
+/// The data of further objects is made ahead, but no more writes than asked for are in flight, and never fewer while there
+/// are objects left.
+#[test]
+fn as_many_writes_as_asked_for_are_in_flight() {
+    let (written, store) = prefill_24(false);
+    assert_eq!(written.unwrap(), 24);
+    assert_eq!(store.most.load(SeqCst), 3);
+}
+
+/// Those under way end; those whose data is ready do not start.
+#[test]
+fn no_write_starts_after_one_has_failed() {
+    let (written, store) = prefill_24(true);
+    let error = format!("{:#}", written.unwrap_err());
+    assert!(error.contains("made-up failure"), "{error}");
+    assert_eq!(store.started.load(SeqCst), 3);
 }

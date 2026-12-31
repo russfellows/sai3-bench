@@ -105,6 +105,9 @@ pub(crate) async fn retry_failed_objects(
         };
     }
 
+    // Callers ask for a part of their concurrency, which can be none: nothing would ever be retried, or end.
+    let concurrency = concurrency.max(1);
+
     // v0.8.52: Adaptive retry based on failure rate
     let (should_retry, max_retries, strategy_desc) =
         determine_retry_strategy(failures.len(), total_attempted);
@@ -202,12 +205,7 @@ pub(crate) async fn retry_failed_objects(
                     let store_ref = store.clone();
                     let uri_ref = uri_for_retry.clone();
                     let data_ref = data.clone();
-                    async move {
-                        store_ref
-                            .put(&uri_ref, data_ref)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{}", e))
-                    }
+                    async move { store_ref.put(&uri_ref, data_ref).await }
                 })
                 .await;
 
@@ -229,7 +227,7 @@ pub(crate) async fn retry_failed_objects(
                         None,
                     )
                 }
-                RetryResult::Failed(e) => (None, Some((failure.uri, format!("{}", e)))),
+                RetryResult::Failed(e) => (None, Some((failure.uri, format!("{:#}", e)))),
             }
         }));
     }
@@ -248,7 +246,7 @@ pub(crate) async fn retry_failed_objects(
                 warn!("Unexpected retry result state");
             }
             Err(e) => {
-                warn!("Retry task panicked: {}", e);
+                warn!("Retry task panicked: {:#}", e);
             }
         }
     }
@@ -256,5 +254,108 @@ pub(crate) async fn retry_failed_objects(
     RetryResults {
         successes,
         permanent_failures,
+    }
+}
+
+#[cfg(test)]
+mod failure_text_tests {
+    use super::*;
+    use anyhow::{bail, Context, Result};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream::{self, Stream};
+    use s3dlio::object_store::{ObjectMetadata, ObjectStore, ObjectWriter};
+    use std::pin::Pin;
+
+    /// A store whose writes fail with a cause under the outer message.
+    struct FailingPut;
+
+    #[async_trait]
+    impl ObjectStore for FailingPut {
+        async fn get(&self, _: &str) -> Result<Bytes> {
+            bail!("not used")
+        }
+        async fn get_range(&self, _: &str, _: u64, _: Option<u64>) -> Result<Bytes> {
+            bail!("not used")
+        }
+        async fn put(&self, _: &str, _: Bytes) -> Result<()> {
+            Err(std::io::Error::other("the cause")).context("the write failed")
+        }
+        async fn put_multipart(&self, _: &str, _: Bytes, _: Option<usize>) -> Result<()> {
+            bail!("not used")
+        }
+        async fn list(&self, _: &str, _: bool) -> Result<Vec<String>> {
+            bail!("not used")
+        }
+        fn list_stream<'a>(
+            &'a self,
+            _: &'a str,
+            _: bool,
+        ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+            Box::pin(stream::empty())
+        }
+        async fn stat(&self, _: &str) -> Result<ObjectMetadata> {
+            bail!("not used")
+        }
+        async fn delete(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn delete_batch(&self, _: &[String]) -> Result<()> {
+            bail!("not used")
+        }
+        async fn delete_prefix(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn create_container(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn delete_container(&self, _: &str) -> Result<()> {
+            bail!("not used")
+        }
+        async fn get_writer(&self, _: &str) -> Result<Box<dyn ObjectWriter>> {
+            bail!("not used")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_permanent_failure_keeps_the_cause_of_the_error() {
+        let store: Box<dyn ObjectStore> = Box::new(FailingPut);
+        let stores = Arc::new(std::collections::HashMap::from([(
+            "x://a/".to_string(),
+            Arc::new(store),
+        )]));
+        let failure = PrepareFailure {
+            uri: "x://a/b".to_string(),
+            size: 16,
+            error: String::new(),
+            timestamp: Instant::now(),
+        };
+        // One of four: retried.
+        let results = retry_failed_objects(vec![failure], &stores, None, 1, 4).await;
+        assert_eq!(
+            results.permanent_failures[0].1,
+            "the write failed: the cause"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_workers_asked_for_still_ends() {
+        let store: Box<dyn ObjectStore> = Box::new(FailingPut);
+        let stores = Arc::new(std::collections::HashMap::from([(
+            "x://a/".to_string(),
+            Arc::new(store),
+        )]));
+        let failure = PrepareFailure {
+            uri: "x://a/b".to_string(),
+            size: 16,
+            error: String::new(),
+            timestamp: Instant::now(),
+        };
+        // A quarter of a concurrency below 4 is 0.
+        let retry = retry_failed_objects(vec![failure], &stores, None, 0, 4);
+        let results = tokio::time::timeout(Duration::from_secs(60), retry)
+            .await
+            .expect("the retry never ended");
+        assert_eq!(results.permanent_failures.len(), 1);
     }
 }

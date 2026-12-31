@@ -7,6 +7,65 @@ All notable changes to sai3-bench are documented in this file.
 - **v0.8.5 - v0.8.19**: See [archive/CHANGELOG_v0.8.5-v0.8.19.md](archive/CHANGELOG_v0.8.5-v0.8.19.md)
 - **v0.1.0 - v0.8.4**: See [archive/CHANGELOG_v0.1.0-v0.8.4.md](archive/CHANGELOG_v0.1.0-v0.8.4.md)
 
+## [0.10.4] - unreleased
+
+### Added
+
+- The run summary says how many `direct://` writes had to copy because sai3-bench's memory did not start on a page, one total
+  over all processes, stages and agents (the measured run, not prepare):
+  `direct:// writes copied because memory was not page aligned: 0 of 12345`. It is also in `metadata.json`. Reads are not
+  counted.
+
+### Changed
+
+- **Behaviour change:** a measured run with errors in which no operation succeeded now fails, with the number of errors and the
+  last one. Before, it ended with success and 0 operations, and a distributed run said `Test PASSED`. A prepare with errors
+  that neither created nor found any object fails in the same way. The results, op-log and cleanup of such a run are
+  done as for any other, unless it was stopped by an error limit (`max_total_errors`, `error_rate_threshold`, or a
+  prepare's own limit): then nothing is saved, merged or cleaned up. In a distributed run one agent on which nothing succeeded fails the job, also if others had
+  successes. Error messages also give the causes under them, such as the system's error.
+- s3dlio 0.11.0. A `direct://` transfer on a file system without O_DIRECT now fails with the reason; before, it was done through
+  the page cache and the run measured memory. Direct reads of large objects need fewer copies.
+- **Far less CPU for the same I/O, without any settings.** On a server with 576 CPUs, 64 workers and local NVMe drives:
+
+  | | before | now |
+  |---|---|---|
+  | write 4 MiB | 26 GB/s, 476 CPUs busy | 90 GB/s, 7.5 |
+  | write 16 MiB | 31 GB/s, 499 | 95 GB/s, 6.4 |
+  | read 4 MiB | 102 GB/s, 7 | 108 GB/s, 3.3 |
+  | read 16 MiB | 49 GB/s, 61 | 109 GB/s, 2.4 |
+
+  - *Workers on local files* (`file://`, `direct://`; up to 512) have a thread each with a small runtime of its own, so that data, buffer
+    and system calls stay near one core, and blocking calls do not all pass one queue (which allowed some 35,000 a second: 1 MiB
+    reads now run at 96 GB/s instead of 35). The system places the threads; nothing is pinned. Object storage uses the shared
+    runtime as before, and so do local files if the process may not start enough threads (`pids.max`, `ulimit -u`).
+  - *Small objects*: the data of a PUT of 4 KiB to 1 MiB lies on a page boundary, so direct I/O no longer copies it (1 MiB PUTs
+    into 64 folders: 59 to 80 GB/s). Many workers that create small files in *one* folder still wait for each other in the file
+    system; `prepare: key_prefix_shards` spreads them over folders.
+  - *Write data*: a PUT above 1 MiB makes its own data, on its own thread, in a page-aligned buffer that is used again
+    afterwards and never zeroed in between. Before, every PUT woke a pool with a thread for each CPU, which spent nearly all of
+    its time looking for work. `DGEN_THREADS` no longer has a part in this.
+  - *Memory*: the allocator keeps large buffers for the next operation. Before, it gave each back to the kernel, which mapped and
+    zeroed the next one anew. An agent gives them back at the end of a job. Memory of 2 MiB and more uses the kernel's large
+    pages where they are allowed. `_RJEM_MALLOC_CONF` still overrides the allocator's settings. The agent now has this allocator too.
+  - *Engine replay*: each preparation thread fills one buffer alone; there are at most 32 of them (`DGEN_THREADS` overrides
+    it). `replay-prefill` makes the data of the next objects during the writes.
+- Random data comes from dgen-data 0.4.2: 8 xoshiro256++ streams side by side. In dieharder it does as well as a cryptographic
+  generator. A given seed gives other bytes than before.
+- Buffers of the engine replay are at most a quarter larger than their object. (They were up to twice as large.)
+
+### Fixed
+
+- PUTs of up to 1 MiB with a `compress_factor` above 1 were all zeros or did not compress at all. Now each has its own share of
+  zeros.
+- Two replay hosts that started at nearly the same nanosecond could write the same data. Seeds are now random.
+- With several runtimes in one process (`processing_mode: multi_runtime`), the summary had the errors of only one of them.
+- A run with several processes and an op-log could not merge the per-process op-logs under most names
+  (`ops.tsv.zst`, `ops`, `ops.tsv`, `file:///...` and others): it ended with `Failed to open worker file` without its results. A merge that fails now only warns, and keeps the files.
+- An op-log merge (or `sort`) that could not write its last bytes, for example on a full disk, reported success, and the merge then
+  deleted the per-process op-logs. It is an error now; the per-process files stay, and a partial output file is removed.
+- A prepare with a `concurrency` below 4 never ended when a write failed.
+
 ## [0.10.2] - 2026-12-19
 
 ### Added

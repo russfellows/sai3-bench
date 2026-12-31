@@ -8,6 +8,7 @@
 //!
 //! Directory format: sai3-{YYYYMMDD}-{HHMM}-{test_name}/
 
+use crate::direct_transfers::DirectTransfers;
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,9 @@ pub struct RunMetadata {
     pub hostname: String,
     pub distributed: bool,
     pub agents: Option<Vec<String>>,
+    /// Left out if the run made no `direct://` transfers with memory of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_transfers: Option<DirectTransfers>,
 }
 
 impl RunMetadata {
@@ -51,6 +55,7 @@ impl RunMetadata {
             hostname,
             distributed: false,
             agents: None,
+            direct_transfers: None,
         }
     }
 
@@ -123,6 +128,11 @@ impl ResultsDir {
             metadata,
             console_log: Some(console_log),
         })
+    }
+
+    /// The run's `direct://` transfers, saved with the metadata when the run is finalized.
+    pub fn set_direct_transfers(&mut self, totals: DirectTransfers) {
+        self.metadata.direct_transfers = (totals.transfers > 0).then_some(totals);
     }
 
     /// Get the path to the results directory
@@ -219,7 +229,25 @@ impl ResultsDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use tempfile::TempDir;
+
+    #[test]
+    fn direct_transfers_are_saved_with_the_metadata_only_if_there_were_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("c.yaml");
+        fs::write(&config, "").unwrap();
+        for (name, transfers, saved) in [("some", 7, true), ("none", 0, false)] {
+            let mut results = ResultsDir::create(&config, Some(name), Some(dir.path())).unwrap();
+            results.set_direct_transfers(DirectTransfers {
+                transfers,
+                copied_because_unaligned: 0,
+            });
+            results.finalize(1.0).unwrap();
+            let text = fs::read_to_string(results.path().join("metadata.json")).unwrap();
+            assert_eq!(text.contains("direct_transfers"), saved, "{text}");
+        }
+    }
 
     #[test]
     fn test_results_dir_creation() {

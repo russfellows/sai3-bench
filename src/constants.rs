@@ -69,6 +69,9 @@ pub const DEFAULT_RETRY_JITTER_FACTOR: f64 = 0.25;
 /// Similar to workload error handling, but for object creation
 pub const DEFAULT_PREPARE_MAX_ERRORS: u64 = 100;
 
+/// How many objects whose write failed are looked up before a prepare is declared failed for want of any object
+pub const PREPARE_EXISTING_PROBE_LIMIT: usize = 10;
+
 /// Maximum consecutive errors during prepare before aborting
 /// Indicates backend is completely unreachable
 pub const DEFAULT_PREPARE_MAX_CONSECUTIVE_ERRORS: u64 = 10;
@@ -565,9 +568,6 @@ pub const DEFAULT_ENGINE_WRITES_AHEAD: usize = 64;
 /// memory
 pub const ENGINE_REFILL_SLOWDOWN: f64 = 2.0;
 
-/// Block in which the data generator works; one thread makes one block
-pub const ENGINE_GENERATOR_BLOCK_BYTES: usize = 1024 * 1024;
-
 /// Free memory that must remain beside the buffers
 pub const ENGINE_FREE_MEMORY_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -589,6 +589,35 @@ pub const EXIT_CLIENT_LIMITED: i32 = 4;
 
 /// One in this many CPUs generates write data, for all engines together
 pub const ENGINE_WRITE_PREP_CPU_DIVISOR: usize = 2;
+
+/// Never more threads than this generate write data: each makes gigabytes a second, and the memory is the limit by then
+pub const ENGINE_WRITE_PREP_MAX_THREADS: usize = 32;
+
+/// Up to this many workers on local files have a thread each; more share the runtime. (It is also the number of blocking calls
+/// that a tokio runtime makes at once.)
+pub const WORKER_THREADS_MAX: usize = 512;
+
+/// Threads that a worker with a thread of its own may need: itself, one for its blocking calls, and in an agent a second one for
+/// those, with some to spare for the rest of the program
+pub const THREADS_PER_WORKER: usize = 4;
+
+/// Threads that a process of this program may need beside its workers: for each CPU (the runtimes of the program and of the I/O library)
+/// and in all (blocking calls of a runtime). On 96 CPUs, up to some 1250 were seen.
+pub const THREADS_PER_PROCESS_AND_CPU: usize = 8;
+pub const THREADS_PER_PROCESS: usize = 512;
+
+/// The kernel's large pages, which memory of at least this size is aligned to
+pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The allocator remembers for this many large pages (32 GiB) that the kernel was asked for them
+pub const HUGE_PAGES_REMEMBERED: usize = 16 * 1024;
+
+/// Buffers have sizes in steps of one part in this many of the next power of two, so at most so much is unused
+pub const BUFFER_SIZE_STEPS: usize = 8;
+
+/// Idle write buffers that a workload keeps for its next PUTs; above it the allocator gets them, for any use. There are never
+/// more of them than were in use at once.
+pub const PUT_BUFFERS_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024 * 1024;
 
 /// Blocking threads of the runtime for what needs one now and then (deletes, the start-state check), besides
 /// one for every write that can be in flight

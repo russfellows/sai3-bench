@@ -13,20 +13,24 @@
 //  - No data copying for any object size ≤ POOL_BLOCK_SIZE
 //  - Each returned Bytes holds its own Arc reference into the 1 MB allocation; the
 //    allocation stays alive until the last in-flight PUT drops its Bytes handle
-//  - Objects larger than POOL_BLOCK_SIZE are generated individually (no pool; the
-//    PUT itself dominates, so generation overhead is negligible)
+//  - Objects larger than POOL_BLOCK_SIZE get a page-aligned buffer of their own, which the thread that writes the object
+//    overwrites with new random data and which is used again after the PUT. No other thread takes part: on fast storage,
+//    threads that share the work cost many times what the data costs.
 
 use bytes::Bytes;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 
 // Hardware detection from s3dlio (always available at runtime)
 use s3dlio::hardware;
 
 // dgen-data: high-performance data generation
 pub use dgen_data::constants::BLOCK_SIZE as POOL_BLOCK_SIZE;
-use dgen_data::generate_data_simple;
-use dgen_data::RollingPool;
+use dgen_data::{DataGenerator, GeneratorConfig, NumaMode, RollingPool};
+
+use crate::constants::PUT_BUFFERS_MAX_IDLE_BYTES;
+use crate::engine_replay::buffers::BufferPool;
 
 // ============================================================================
 // Global RNG Seed (Per-Agent, Per-Run Uniqueness)
@@ -46,6 +50,7 @@ pub fn set_global_rng_seed(agent_id: Option<&str>) {
 
     let mut hasher = DefaultHasher::new();
     std::process::id().hash(&mut hasher);
+    rand::random::<u64>().hash(&mut hasher); // hosts may have the same process number and time
     if let Some(id) = agent_id {
         id.hash(&mut hasher);
     }
@@ -97,16 +102,14 @@ thread_local! {
 ///   own Arc reference and keeps the allocation alive until dropped.
 ///
 /// For `size` > POOL_BLOCK_SIZE:
-///   Generates a fresh buffer of exactly `size` bytes.  No pool caching (the
-///   PUT itself far dominates the generation cost for large objects).
+///   Overwrites a reused, page-aligned buffer with new data, on the calling thread. The buffer goes back when the last
+///   `Bytes` of it is dropped. Aligned, so that direct I/O takes it as it is, without a copy.
 pub fn generate_data_cached(size: usize, dedup: usize, compress: usize) -> Bytes {
     let seed = get_rng_seed();
 
     // ── Large object fast path ────────────────────────────────────────────
     if size > POOL_BLOCK_SIZE {
-        let mut buf = generate_data_simple(size, dedup, compress);
-        buf.truncate(size);
-        return buf.into_bytes();
+        return generate_large(size, dedup, compress, seed);
     }
 
     // ── Small/medium object rolling pool path ─────────────────────────────
@@ -125,6 +128,36 @@ pub fn generate_data_cached(size: usize, dedup: usize, compress: usize) -> Bytes
         pool.reconfigure(dedup, compress);
         pool.next_slice(size)
     })
+}
+
+/// The buffers of all large PUTs of the process.
+static PUT_BUFFERS: LazyLock<BufferPool> =
+    LazyLock::new(|| BufferPool::new(PUT_BUFFERS_MAX_IDLE_BYTES));
+
+/// Free the buffers that no PUT is using.
+pub(crate) fn drop_idle_buffers() {
+    PUT_BUFFERS.drop_idle();
+}
+
+/// Large objects generated so far: each has a seed of its own.
+static LARGE_OBJECTS: AtomicU64 = AtomicU64::new(0);
+
+fn generate_large(size: usize, dedup: usize, compress: usize, seed: u64) -> Bytes {
+    let object = LARGE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    let mut buf = PUT_BUFFERS.acquire(size);
+    let written = DataGenerator::new(GeneratorConfig {
+        size,
+        dedup_factor: dedup.max(1),
+        compress_factor: compress.max(1),
+        numa_mode: NumaMode::Disabled,
+        max_threads: Some(1),
+        numa_node: None,
+        block_size: None,
+        seed: Some(seed.wrapping_add(object)),
+    })
+    .fill_chunk(buf.as_mut_slice());
+    assert_eq!(written, size, "the generator was made for this size");
+    Bytes::from_owner(buf)
 }
 
 /// Generate data with optimal settings.
@@ -321,6 +354,73 @@ mod tests {
         let size = 8 * POOL_BLOCK_SIZE; // 8 MB
         let data = generate_data_optimized(size, 1, 1);
         assert_eq!(data.len(), size);
+    }
+
+    /// Large objects reuse buffers, never content, and are aligned for direct I/O. No two blocks of 4 KiB are equal, within an
+    /// object or between objects.
+    #[test]
+    fn large_objects_are_aligned_and_never_repeat_a_block() {
+        let mut seen = std::collections::HashSet::new();
+        for size in [2 * POOL_BLOCK_SIZE, 3 * POOL_BLOCK_SIZE + 4097] {
+            for object in 0..12 {
+                let data = generate_data_optimized(size, 1, 1);
+                assert_eq!(data.len(), size);
+                assert_eq!(data.as_ptr() as usize % 4096, 0, "not aligned");
+                for block in data.as_chunks::<4096>().0 {
+                    let start: [u8; 16] = block[..16].try_into().unwrap();
+                    assert!(seen.insert(start), "a block of object {object} came twice");
+                }
+            }
+        }
+        assert!(PUT_BUFFERS.reused() > 0, "no buffer was reused");
+    }
+
+    /// Objects from a page to a block start on a page, and share no data with each other.
+    #[test]
+    fn small_objects_are_aligned_and_never_repeat_a_page() {
+        let mut seen = std::collections::HashSet::new();
+        for size in [4096, 5000, 128 << 10, 700_000, POOL_BLOCK_SIZE] {
+            for object in 0..40 {
+                let data = generate_data_optimized(size, 1, 1);
+                assert_eq!(data.len(), size);
+                assert_eq!(data.as_ptr() as usize % 4096, 0, "{size} bytes");
+                for page in data.as_chunks::<4096>().0 {
+                    let start: [u8; 16] = page[..16].try_into().unwrap();
+                    assert!(seen.insert(start), "{size} bytes, object {object}");
+                }
+            }
+        }
+        // Tiny ones follow each other without a gap.
+        let (a, b) = (
+            generate_data_optimized(100, 1, 1),
+            generate_data_optimized(100, 1, 1),
+        );
+        assert_ne!(a, b);
+    }
+
+    /// Each small object has the share of zeros that was asked, and is not all zeros or all random.
+    #[test]
+    fn small_objects_compress_one_by_one() {
+        for size in [4096, 64 << 10, 600_000] {
+            for _ in 0..8 {
+                let data = generate_data_optimized(size, 1, 4);
+                let zeros = data.iter().filter(|b| **b == 0).count() as f64 / size as f64;
+                assert!((zeros - 0.751).abs() < 0.03, "{size} bytes: {zeros:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_objects_have_the_compressible_and_repeated_share_that_was_asked() {
+        let size = 8 * POOL_BLOCK_SIZE;
+        // Buffers full of other data first, so that zeros must really be written.
+        drop(generate_data_optimized(size, 1, 1));
+        let half = generate_data_optimized(size, 1, 2);
+        let zeros = half.iter().filter(|b| **b == 0).count() as f64 / size as f64;
+        assert!((zeros - 0.502).abs() < 0.01, "{zeros:.3} zeros at 2:1");
+        let twice = generate_data_optimized(size, 2, 1);
+        let blocks: std::collections::HashSet<&[u8]> = twice.chunks(POOL_BLOCK_SIZE).collect();
+        assert_eq!(blocks.len(), 4, "different blocks of 8 at a ratio of 2");
     }
 
     // ── Performance smoke tests (run with --release --ignored) ───────────

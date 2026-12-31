@@ -215,6 +215,8 @@ pub(crate) async fn prepare_sequential(
                     (listing_result.file_count, listing_result.indices)
                 };
 
+            metrics.objects_found += existing_count;
+
             // v0.8.29: Only say "Found" when an actual LIST was done
             if did_list {
                 info!(
@@ -511,7 +513,6 @@ pub(crate) async fn prepare_sequential(
                                 let data_ref = data.clone();  // Cheap: Bytes is Arc-like
                                 async move {
                                     store_ref.put(&uri_ref, data_ref).await  // Zero-copy: Bytes passed directly
-                                        .map_err(|e| anyhow::anyhow!("{}", e))
                                 }
                             }
                         ).await;
@@ -546,7 +547,7 @@ pub(crate) async fn prepare_sequential(
                             }
                             RetryResult::Failed(e) => {
                                 // v0.8.13: All retries failed - record error and check thresholds
-                                let error_msg = format!("{}", e);
+                                let error_msg = format!("{:#}", e);
                                 let (should_abort, total_errors, consecutive_errors) =
                                     err_tracker.record_error(&uri_clone, size, &error_msg);
 
@@ -625,7 +626,7 @@ pub(crate) async fn prepare_sequential(
                             }
                         }
                         Err(e) => {
-                            warn!("Prepare task failed: {}", e);
+                            warn!("Prepare task failed: {:#}", e);
                         }
                     }
                 }
@@ -637,11 +638,18 @@ pub(crate) async fn prepare_sequential(
                 if let Some(e) = error_result {
                     let (total_errors, _) = error_tracker.get_stats();
                     warn!("Prepare phase failed with {} errors", total_errors);
+                    let failures = error_tracker.get_failures();
+                    metrics.add_failures(total_errors, &failures);
+                    let stores =
+                        std::collections::HashMap::from([(base_uri.clone(), shared_store.clone())]);
+                    metrics.find_existing(&stores, &failures).await;
+                    metrics.check_some_success()?;
                     return Err(e);
                 }
 
                 // Log any partial failures
                 let (total_errors, _) = error_tracker.get_stats();
+                metrics.add_failures(total_errors, &error_tracker.get_failures());
                 if total_errors > 0 {
                     warn!(
                         "⚠️ Pool {} completed with {} failed objects",
@@ -701,6 +709,9 @@ pub(crate) async fn prepare_sequential(
                             }
                         }
                     }
+                    metrics
+                        .find_existing(&store_cache, &error_tracker.get_failures())
+                        .await;
                 }
 
                 pb.finish_with_message(format!("created {} {} objects", actual_to_create, prefix));

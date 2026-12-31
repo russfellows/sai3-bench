@@ -32,24 +32,31 @@ pub use s3dlio_oplog::{OpLogEntry, OpLogStreamReader, OpType};
 
 /// Generate worker-specific op-log path
 ///
-/// Given a base path like "/tmp/test.tsv", generates:
-/// - Worker 0: "/tmp/test-worker-0.tsv"
-/// - Worker 1: "/tmp/test-worker-1.tsv"
-/// - etc.
+/// From "/tmp/test.tsv", "/tmp/test.tsv.zst" or "file:///tmp/test": "/tmp/test-worker-0.tsv.zst",
+/// "/tmp/test-worker-1.tsv.zst", and so on.
 pub fn worker_oplog_path(base_path: &Path, worker_id: usize) -> PathBuf {
-    let base_stem = base_path
+    // The logger writes zstd-compressed TSV whatever the name, and the reader takes both from the name.
+    let base = local_oplog_path(base_path);
+    let mut plain = base.clone();
+    if plain.extension().is_some_and(|e| e == "zst") {
+        plain.set_extension("");
+    }
+    let base_stem = plain
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("oplog");
 
-    let extension = base_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tsv");
+    let parent = base.parent().unwrap_or(Path::new("."));
 
-    let parent = base_path.parent().unwrap_or(Path::new("."));
+    parent.join(format!("{base_stem}-worker-{worker_id}.tsv.zst"))
+}
 
-    parent.join(format!("{}-worker-{}.{}", base_stem, worker_id, extension))
+/// The file the logger writes for `path`: it takes `file://` off.
+fn local_oplog_path(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix("file://")) {
+        Some(local) => PathBuf::from(local),
+        None => path.to_path_buf(),
+    }
 }
 
 /// Wrapper for OpLogEntry that tracks which worker it came from
@@ -153,47 +160,40 @@ pub fn merge_worker_oplogs_report(
     info!("Opened {} worker files for merging", streams.len());
 
     // Create output file
-    let output_path = base_path.to_path_buf();
-    let output_file = File::create(&output_path)
-        .with_context(|| format!("Failed to create merged op-log: {}", output_path.display()))?;
-    let buf_writer = BufWriter::new(output_file);
-    let mut encoder = zstd::stream::write::Encoder::new(buf_writer, 1)?.auto_finish();
-
-    // Write header
-    writeln!(encoder, "{}", OPLOG_HEADER)?;
-
-    // Initialize heap with first entry from each worker
-    let mut heap: BinaryHeap<MergeEntry> = BinaryHeap::new();
-    for (worker_id, stream) in streams.iter_mut() {
-        if let Some(record) = stream.next() {
-            heap.push(MergeEntry {
-                record: record?,
-                worker_id: *worker_id,
-            });
-        }
-    }
-
-    let mut output_count = 0u64;
-
-    // Merge loop: take smallest timestamp, write it, read next from that worker
-    while let Some(merge_entry) = heap.pop() {
-        write_entry(&mut encoder, &merge_entry.record, output_count)?;
-        output_count += 1;
-
-        // Read next entry from this worker's stream.  `streams` is indexed by position, and
-        // a worker file that does not exist is skipped, so look the stream up by worker id.
-        let worker_id = merge_entry.worker_id;
-        if let Some((_, stream)) = streams.iter_mut().find(|(id, _)| *id == worker_id) {
-            if let Some(next) = stream.next() {
+    let output_path = local_oplog_path(base_path);
+    let output_count = write_log(&output_path, true, |mut encoder| {
+        // Initialize heap with first entry from each worker
+        let mut heap: BinaryHeap<MergeEntry> = BinaryHeap::new();
+        for (worker_id, stream) in streams.iter_mut() {
+            if let Some(record) = stream.next() {
                 heap.push(MergeEntry {
-                    record: next?,
-                    worker_id,
+                    record: record?,
+                    worker_id: *worker_id,
                 });
             }
         }
-    }
 
-    drop(encoder); // Finish zstd encoding
+        let mut output_count = 0u64;
+
+        // Merge loop: take smallest timestamp, write it, read next from that worker
+        while let Some(merge_entry) = heap.pop() {
+            write_entry(&mut encoder, &merge_entry.record, output_count)?;
+            output_count += 1;
+
+            // Read next entry from this worker's stream.  `streams` is indexed by position, and
+            // a worker file that does not exist is skipped, so look the stream up by worker id.
+            let worker_id = merge_entry.worker_id;
+            if let Some((_, stream)) = streams.iter_mut().find(|(id, _)| *id == worker_id) {
+                if let Some(next) = stream.next() {
+                    heap.push(MergeEntry {
+                        record: next?,
+                        worker_id,
+                    });
+                }
+            }
+        }
+        Ok(output_count)
+    })?;
 
     info!(
         "Merged {} entries into {}",
@@ -221,6 +221,41 @@ pub fn merge_worker_oplogs_report(
             reduced,
         },
     ))
+}
+
+/// Write a new op-log: its header, then what `rows` writes. The last writes happen when the stream is finished, so
+/// an error there counts too. A log that could not be written in full is removed.
+fn write_log<T>(
+    path: &Path,
+    compress: bool,
+    rows: impl FnOnce(&mut dyn Write) -> Result<T>,
+) -> Result<T> {
+    let file = File::create(path)
+        .with_context(|| format!("Failed to create op-log: {}", path.display()))?;
+    let unfinished = || format!("Failed to finish op-log: {}", path.display());
+    let write = || -> Result<T> {
+        let mut plain = BufWriter::new(file);
+        if !compress {
+            writeln!(plain, "{}", OPLOG_HEADER)?;
+            let written = rows(&mut plain)?;
+            plain.flush().with_context(unfinished)?;
+            return Ok(written);
+        }
+        let mut packed = zstd::stream::write::Encoder::new(plain, 1)?;
+        writeln!(packed, "{}", OPLOG_HEADER)?;
+        let written = rows(&mut packed)?;
+        packed
+            .finish()
+            .and_then(|mut plain| plain.flush())
+            .with_context(unfinished)?;
+        Ok(written)
+    };
+    write().inspect_err(|_| {
+        // Not a device or a link that was given as the output.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(path);
+        }
+    })
 }
 
 /// What a sort or merge wrote.
@@ -513,46 +548,35 @@ pub fn sort_oplog_file(
     let reduced = stream.reduced_reason().map(str::to_owned);
 
     // Create output file, compressed if its name ends in .zst
-    let output_file = File::create(output_path)
-        .with_context(|| format!("Failed to create output file: {}", output_path.display()))?;
-    let buf_writer = BufWriter::new(output_file);
-    let mut encoder: Box<dyn Write> = if output_path.extension().is_some_and(|e| e == "zst") {
-        Box::new(zstd::stream::write::Encoder::new(buf_writer, 1)?.auto_finish())
-    } else {
-        Box::new(buf_writer)
-    };
+    let compress = output_path.extension().is_some_and(|e| e == "zst");
+    let output_count = write_log(output_path, compress, |mut encoder| {
+        // Sliding window buffer (kept sorted)
+        let mut window: Vec<OplogRecord> = Vec::with_capacity(window_size);
+        let mut output_count: u64 = 0;
 
-    // Write header
-    writeln!(encoder, "{}", OPLOG_HEADER)?;
+        for entry_result in stream {
+            let record = entry_result?;
 
-    // Sliding window buffer (kept sorted)
-    let mut window: Vec<OplogRecord> = Vec::with_capacity(window_size);
-    let mut output_count: u64 = 0;
+            // Insert into sorted position: after the entries with the same start, so that
+            // equal starts keep their input order
+            let insert_pos = window.partition_point(|e| e.start <= record.start);
+            window.insert(insert_pos, record);
 
-    for entry_result in stream {
-        let record = entry_result?;
+            // If window is full, output the earliest entry
+            while window.len() > window_size {
+                let oldest = window.remove(0);
+                write_entry(&mut encoder, &oldest, output_count)?;
+                output_count += 1;
+            }
+        }
 
-        // Insert into sorted position: after the entries with the same start, so that
-        // equal starts keep their input order
-        let insert_pos = window.partition_point(|e| e.start <= record.start);
-        window.insert(insert_pos, record);
-
-        // If window is full, output the earliest entry
-        while window.len() > window_size {
-            let oldest = window.remove(0);
-            write_entry(&mut encoder, &oldest, output_count)?;
+        // Output remaining entries in window (all sorted)
+        for entry in window {
+            write_entry(&mut encoder, &entry, output_count)?;
             output_count += 1;
         }
-    }
-
-    // Output remaining entries in window (all sorted)
-    for entry in window {
-        write_entry(&mut encoder, &entry, output_count)?;
-        output_count += 1;
-    }
-
-    encoder.flush()?;
-    drop(encoder); // Finish the zstd stream
+        Ok(output_count)
+    })?;
 
     info!(
         "Sorted {} entries to {}",
@@ -578,6 +602,13 @@ mod tests {
         tempfile::Builder::new().tempdir_in(root).unwrap()
     }
 
+    /// A worker's file is what the logger writes: zstd-compressed.
+    fn write_worker(path: &Path, rows: &[&str]) {
+        write_plain(path, rows);
+        let packed = zstd::encode_all(std::fs::File::open(path).unwrap(), 1).unwrap();
+        std::fs::write(path, packed).unwrap();
+    }
+
     fn write_plain(path: &Path, rows: &[&str]) {
         let mut text = String::from(HEADER);
         text.push('\n');
@@ -598,6 +629,30 @@ mod tests {
     const ROW_A: &str = "7\t3\tGET\tclient-a\t2\t4096\tfile://\tobj-a\t\t2030-01-01T00:00:02.000000123Z\t2030-01-01T00:00:02.000500000Z\t2030-01-01T00:00:02.001000000Z\t1000000";
     const ROW_B: &str =
         "8\t0\tPUT\t\t1\t100\tfile://\tobj-b\t\t2030-01-01T00:00:01.000000000Z\t\t\t5";
+
+    #[test]
+    fn worker_files_are_named_for_what_the_logger_writes() {
+        for (base, want) in [
+            ("/t/ops.tsv.zst", "/t/ops-worker-1.tsv.zst"),
+            ("ops.tsv.zst", "ops-worker-1.tsv.zst"),
+            ("/t/ops.tsv", "/t/ops-worker-1.tsv.zst"),
+            ("ops", "ops-worker-1.tsv.zst"),
+            ("ops.csv", "ops-worker-1.tsv.zst"),
+            ("ops.jsonl", "ops-worker-1.tsv.zst"),
+            ("ops.log", "ops-worker-1.tsv.zst"),
+            ("ops.log.zst", "ops-worker-1.tsv.zst"),
+            ("ops.jsonl.zst", "ops-worker-1.tsv.zst"),
+            ("ops.zst", "ops-worker-1.tsv.zst"),
+            ("/t/a.b.tsv.zst", "/t/a.b-worker-1.tsv.zst"),
+            ("file:///t/ops.tsv.zst", "/t/ops-worker-1.tsv.zst"),
+        ] {
+            assert_eq!(
+                worker_oplog_path(Path::new(base), 1),
+                PathBuf::from(want),
+                "{base}"
+            );
+        }
+    }
 
     #[test]
     fn sort_keeps_all_thirteen_columns_and_renumbers_idx() {
@@ -623,8 +678,8 @@ mod tests {
     fn merge_keeps_all_thirteen_columns() {
         let dir = scratch_dir();
         let base = dir.path().join("merged.tsv");
-        write_plain(&worker_oplog_path(&base, 0), &[ROW_A]);
-        write_plain(&worker_oplog_path(&base, 1), &[ROW_B]);
+        write_worker(&worker_oplog_path(&base, 0), &[ROW_A]);
+        write_worker(&worker_oplog_path(&base, 1), &[ROW_B]);
         let out = merge_worker_oplogs(&base, 2, true).unwrap();
         let lines = read_zst_lines(&out);
         assert_eq!(lines.len(), 3);
@@ -639,8 +694,8 @@ mod tests {
         // worker 0 has no file; worker 1 and 2 do. The next row of each must still be read.
         let dir = scratch_dir();
         let base = dir.path().join("merged.tsv");
-        write_plain(&worker_oplog_path(&base, 1), &[ROW_B, ROW_A]);
-        write_plain(&worker_oplog_path(&base, 2), &[ROW_A]);
+        write_worker(&worker_oplog_path(&base, 1), &[ROW_B, ROW_A]);
+        write_worker(&worker_oplog_path(&base, 2), &[ROW_A]);
         let out = merge_worker_oplogs(&base, 3, true).unwrap();
         assert_eq!(read_zst_lines(&out).len(), 1 + 3);
     }
@@ -761,11 +816,11 @@ mod tests {
         let dir = scratch_dir();
         let base = dir.path().join("merged.tsv");
         let rows = issue_rows();
-        write_plain(
+        write_worker(
             &worker_oplog_path(&base, 0),
             &[rows[1].as_str(), rows[3].as_str()],
         );
-        write_plain(
+        write_worker(
             &worker_oplog_path(&base, 1),
             &[rows[2].as_str(), rows[0].as_str(), rows[4].as_str()],
         );
@@ -866,5 +921,38 @@ mod tests {
             check_oplog_sorted(&input, None).unwrap(),
             (false, 2, Some(2))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_at_the_last_write_is_an_error_and_keeps_the_workers_files() {
+        // So small a log is written only when the stream is finished.
+        let dir = scratch_dir();
+        let base = dir.path().join("merged.tsv.zst");
+        std::os::unix::fs::symlink("/dev/full", &base).unwrap();
+        let workers = [worker_oplog_path(&base, 0), worker_oplog_path(&base, 1)];
+        write_worker(&workers[0], &[ROW_A]);
+        write_worker(&workers[1], &[ROW_B]);
+        let merged = merge_worker_oplogs(&base, 2, false);
+        assert!(workers.iter().all(|w| w.exists()), "{merged:?}");
+        let error = format!("{:#}", merged.unwrap_err());
+        assert!(error.contains("No space left"), "{error}");
+        assert!(sort_oplog_file(&workers[0], &base, 10).is_err());
+    }
+
+    #[test]
+    fn a_merge_or_sort_that_fails_leaves_no_partial_log() {
+        let dir = scratch_dir();
+        let base = dir.path().join("merged.tsv.zst");
+        let workers = [worker_oplog_path(&base, 0), worker_oplog_path(&base, 1)];
+        write_worker(&workers[0], &[ROW_B]);
+        write_worker(&workers[1], &[ROW_A, "not a row"]);
+        assert!(merge_worker_oplogs(&base, 2, false).is_err());
+        assert!(!base.exists());
+        assert!(workers.iter().all(|w| w.exists()));
+
+        let sorted = dir.path().join("sorted.tsv");
+        assert!(sort_oplog_file(&workers[1], &sorted, 1).is_err());
+        assert!(!sorted.exists());
     }
 }

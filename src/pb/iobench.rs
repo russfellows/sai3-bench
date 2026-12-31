@@ -314,6 +314,17 @@ pub struct StageSummary {
     /// Per-endpoint statistics
     #[prost(message, repeated, tag = "20")]
     pub endpoint_stats: ::prost::alloc::vec::Vec<EndpointStatsSnapshot>,
+    /// direct:// transfers of the stage's measured run (execute and hybrid stages). Absent is the same as zero.
+    #[prost(message, optional, tag = "21")]
+    pub direct_transfers: ::core::option::Option<DirectTransfers>,
+}
+/// How many direct:// transfers had to copy because the memory given to them did not start on a page.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DirectTransfers {
+    #[prost(uint64, tag = "1")]
+    pub transfers: u64,
+    #[prost(uint64, tag = "2")]
+    pub copied_because_unaligned: u64,
 }
 /// v0.7.5: Live performance statistics for distributed execution
 /// Sent every 1 second during workload execution for real-time visibility

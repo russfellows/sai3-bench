@@ -1523,7 +1523,7 @@ impl EndpointCache {
                         sleep(Duration::from_millis(delay_ms)).await;
                     } else {
                         return Err(anyhow!(
-                            "Failed to create KV cache checkpoint after {} attempts. Last error: {}",
+                            "Failed to create KV cache checkpoint after {} attempts. Last error: {:#}",
                             MAX_ATTEMPTS, e
                         ));
                     }
@@ -1932,13 +1932,13 @@ impl EndpointCache {
                     if attempt < MAX_ATTEMPTS {
                         let delay_ms = BASE_DELAY_MS * (1 << (attempt - 1));
                         warn!(
-                            "⚠️  Checkpoint attempt {}/{} failed (endpoint {}): {}. Retrying in {}ms...",
+                            "⚠️  Checkpoint attempt {}/{} failed (endpoint {}): {:#}. Retrying in {}ms...",
                             attempt, MAX_ATTEMPTS, endpoint_index, e, delay_ms
                         );
                         sleep(Duration::from_millis(delay_ms)).await;
                     } else {
                         return Err(anyhow!(
-                            "Failed to create checkpoint after {} attempts (endpoint {}). Last error: {}",
+                            "Failed to create checkpoint after {} attempts (endpoint {}). Last error: {:#}",
                             MAX_ATTEMPTS, endpoint_index, e
                         ));
                     }

@@ -252,6 +252,8 @@ pub(crate) async fn prepare_parallel(
                     (listing_result.file_count, listing_result.indices)
                 };
 
+            metrics.objects_found += existing_count;
+
             // v0.8.29: Only say "Found" when an actual LIST was done
             if did_list {
                 info!(
@@ -686,7 +688,6 @@ pub(crate) async fn prepare_parallel(
                                 let data_ref = data.clone();
                                 async move {
                                     store_ref.put(&uri_ref, data_ref).await
-                                        .map_err(|e| anyhow::anyhow!("{}", e))
                                 }
                             }
                         ).await;
@@ -716,7 +717,7 @@ pub(crate) async fn prepare_parallel(
                                 Ok::<Option<(String, u64, u64, u64)>, anyhow::Error>(Some((task.uri, task.size, latency_us, task.file_idx)))
                             }
                             RetryResult::Failed(e) => {
-                                let error_msg = format!("{}", e);
+                                let error_msg = format!("{:#}", e);
                                 let (should_abort, total_errors, consecutive_errors) =
                                     err_tracker.record_error(&task.uri, task.size, &error_msg);
 
@@ -788,7 +789,7 @@ pub(crate) async fn prepare_parallel(
                             }
                         }
                         Err(e) => {
-                            warn!("Prepare task failed: {}", e);
+                            warn!("Prepare task failed: {:#}", e);
                         }
                     }
                 }
@@ -850,7 +851,6 @@ pub(crate) async fn prepare_parallel(
                         let data_ref = data.clone();
                         async move {
                             store_ref.put(&uri_ref, data_ref).await
-                                .map_err(|e| anyhow::anyhow!("{}", e))
                         }
                     }
                 ).await;
@@ -880,7 +880,7 @@ pub(crate) async fn prepare_parallel(
                         Ok::<Option<(String, u64, u64, u64)>, anyhow::Error>(Some((task.uri, task.size, latency_us, task.file_idx)))
                     }
                     RetryResult::Failed(e) => {
-                        let error_msg = format!("{}", e);
+                        let error_msg = format!("{:#}", e);
                         let (should_abort, total_errors, consecutive_errors) =
                             err_tracker.record_error(&task.uri, task.size, &error_msg);
 
@@ -952,7 +952,7 @@ pub(crate) async fn prepare_parallel(
                     }
                 }
                 Err(e) => {
-                    warn!("Prepare task failed: {}", e);
+                    warn!("Prepare task failed: {:#}", e);
                 }
             }
         }
@@ -976,11 +976,15 @@ pub(crate) async fn prepare_parallel(
             }
         }
 
+        metrics.add_failures(total_errors, &failures);
+        metrics.find_existing(&store_cache, &failures).await;
+        metrics.check_some_success()?;
         return Err(e);
     }
 
     // Log any partial failures that didn't exceed threshold
     let (total_errors, _) = error_tracker.get_stats();
+    metrics.add_failures(total_errors, &error_tracker.get_failures());
     if total_errors > 0 {
         warn!(
             "⚠️ Prepare completed with {} failed objects (below threshold, continuing)",
@@ -1043,6 +1047,9 @@ pub(crate) async fn prepare_parallel(
                 }
             }
         }
+        metrics
+            .find_existing(&store_cache, &error_tracker.get_failures())
+            .await;
     }
 
     // Wait for monitoring task to complete cleanly

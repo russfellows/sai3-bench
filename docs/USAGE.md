@@ -352,7 +352,7 @@ it, so storage that finds equal or similar data gains nothing.
 
 **Writes come in bursts.** An engine stores what it has computed in one go: dozens of writes within milliseconds. So the data of the next
 64 writes of each engine (`--writes-ahead`) is kept ready. All of it is there before the clock starts, and it is made again between the
-bursts by one pool of threads for all engines (half the CPUs; `DGEN_THREADS` overrides it), which serves the write that is due first. The command times this
+bursts by one pool of threads for all engines (half the CPUs, at most 32; `DGEN_THREADS` overrides it), which serves the write that is due first. The command times this
 first filling, prints how many writes ahead the bursts of the trace need at half that rate (reads use the memory too), and warns if
 `--writes-ahead` is lower.
 
@@ -375,9 +375,9 @@ busy storage, the client is the limit.
 **Size of one request.** s3dlio reads a local object in pieces of 16 MiB, one after the other: an object of 32 MiB is two reads of the
 device. Compare with a device benchmark at both sizes.
 
-**Direct I/O.** On a `direct://` target s3dlio repeats an operation through the page cache when direct I/O fails, and reports
-success. Engine replay and `replay-prefill` compare s3dlio's counters before and after, print them, and exit with an error if any
-operation was not direct: the result would be about memory.
+**Direct I/O.** On a `direct://` target an operation whose direct I/O fails is an error; nothing is done again through the page
+cache. Engine replay and `replay-prefill` also compare s3dlio's counters before and after, print them, and exit with an error if
+fewer operations are counted as direct than succeeded.
 
 **Files and interrupts.** The replay log and the report file are opened after the start-state check and before the clock starts. After
 Ctrl-C or SIGTERM the replay stops, closes its log and writes the report of what was done, with a non-zero exit status; a second one ends
@@ -411,7 +411,7 @@ rank). With several engines it also names the worst engine for each measure: an 
 in the warm-up are in the total of failures. With `--duration`, "operations not started" is expected: they come after the set end.
 
 The report of a replay that was stopped, or in which anything failed, starts with `NOT A VALID RESULT` and the reason; its window ends where
-the replay stopped. In JSON: `complete` (true or false), `error`, and `direct_io` with the counts of direct and buffered operations. If the
+the replay stopped. In JSON: `complete` (true or false), `error`, and `direct_io` with the counts of direct operations (the counts of buffered ones are always 0). If the
 replay log cannot be written, for example on a full disk, the replay goes on, the report is given, and the exit status is non-zero.
 
 | Field | Meaning |
@@ -1678,6 +1678,16 @@ Stage elapsed: 35.00s
 The counters restart with every stage, so these totals and rates are those of the **last stage**, taken over that
 stage's own time (the same time as in its `NN_<stage>_results.tsv`). With several stages, read the per-stage files for
 the others. `metadata.json` records `duration_secs` as the wall-clock time of the run.
+
+A run that wrote to `direct://` with memory of its own also prints `direct:// writes copied because memory was not page
+aligned: 0 of 12345` among its results, and saves it in `metadata.json`; the controller adds all stages and agents and ends the
+line with `(all stages)`. Reads are not counted.
+
+A measured run with errors in which no operation succeeded ends with an error, and so does a prepare with errors that neither
+created nor found any object. Results, op-log and cleanup are done first, unless the run
+was stopped by an error limit (`error_handling.max_total_errors`, `error_handling.error_rate_threshold`) or the prepare by its
+own limit: then no results are saved, op-logs are not merged and nothing is cleaned up. In a distributed run one agent on which nothing
+succeeded fails the job, also if other agents had successes, as any other failure of an agent does.
 
 ## Startup Handshake Protocol (v0.7.12)
 
