@@ -5070,7 +5070,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "s3dlio"
 version = "0.11.0"
-source = "git+https://github.com/russfellows/s3dlio.git?rev=6a64bdc1826653dafa60dd57feaa5d5456fa159e#6a64bdc1826653dafa60dd57feaa5d5456fa159e"
+source = "git+https://github.com/russfellows/s3dlio.git?tag=v0.11.0#657e01789e93c0cc322c7ad9b8a05538fe7cf1ae"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -5148,7 +5148,7 @@ dependencies = [
 [[package]]
 name = "s3dlio-oplog"
 version = "0.11.0"
-source = "git+https://github.com/russfellows/s3dlio.git?rev=6a64bdc1826653dafa60dd57feaa5d5456fa159e#6a64bdc1826653dafa60dd57feaa5d5456fa159e"
+source = "git+https://github.com/russfellows/s3dlio.git?tag=v0.11.0#657e01789e93c0cc322c7ad9b8a05538fe7cf1ae"
 dependencies = [
  "anyhow",
  "async-trait",

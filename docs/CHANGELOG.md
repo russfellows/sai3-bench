@@ -56,6 +56,7 @@ All notable changes to sai3-bench are documented in this file.
 - PUTs of up to 1 MiB with a `compress_factor` above 1 were all zeros or did not compress at all. Now each has its own share of
   zeros.
 - Two replay hosts that started at nearly the same nanosecond could write the same data. Seeds are now random.
+- With several runtimes in one process (`processing_mode: multi_runtime`), the summary had the errors of only one of them.
 
 ## [0.10.2] - 2026-12-19
 
