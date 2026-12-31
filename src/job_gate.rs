@@ -27,7 +27,7 @@ use bytes::Bytes;
 use futures::Stream;
 use s3dlio::object_store::{
     CompressionConfig, HeadMetadata, ObjectMetadata, ObjectProperties, ObjectStore, ObjectWriter,
-    ReceiveProgress, WriterOptions,
+    ReceiveProgress, TransferReport, WriterOptions,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -1061,6 +1061,10 @@ impl ObjectStore for GatedStore {
         gated_call!(self, "put", [s, uri = uri.to_string()] s.put(&uri, data))
     }
 
+    async fn put_with_report(&self, uri: &str, data: Bytes) -> Result<TransferReport> {
+        gated_call!(self, "put", [s, uri = uri.to_string()] s.put_with_report(&uri, data))
+    }
+
     async fn put_multipart(&self, uri: &str, data: Bytes, part_size: Option<usize>) -> Result<()> {
         gated_call!(self, "put_multipart", [s, uri = uri.to_string()] s
             .put_multipart(&uri, data, part_size))
@@ -1722,6 +1726,7 @@ mod tests {
         get(uri: &str) -> Bytes;
         get_range(uri: &str, offset: u64, length: Option<u64>) -> Bytes;
         put(uri: &str, data: Bytes) -> ();
+        put_with_report(uri: &str, data: Bytes) -> TransferReport;
         put_multipart(uri: &str, data: Bytes, part_size: Option<usize>) -> ();
         list(uri: &str, recursive: bool) -> Vec<String>;
         stat(uri: &str) -> ObjectMetadata;
@@ -1777,6 +1782,7 @@ mod tests {
             get(u);
             get_range(u, 0, None);
             put(u, b.clone());
+            put_with_report(u, b.clone());
             put_multipart(u, b.clone(), None);
             list(u, true);
             stat(u);

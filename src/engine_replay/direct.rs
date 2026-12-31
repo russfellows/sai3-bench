@@ -1,8 +1,9 @@
 //! Was the I/O of a `direct://` target really direct?
 //!
-//! When O_DIRECT fails, s3dlio does the operation again through the page cache and reports success. The result of a
-//! replay would then be about memory and not about storage. s3dlio counts both kinds for the whole process
-//! (`direct_io_counters`); this compares the counts before and after.
+//! A replay through the page cache would give a result about memory and not about storage. When O_DIRECT fails,
+//! s3dlio returns the error. It also counts the direct operations of the whole process (`direct_io_counters`); this
+//! compares the counts before and after, so that an operation that succeeded in some other way does not pass. The
+//! counts of buffered operations are always 0 with s3dlio 0.11.0 and are kept for the form of the report.
 
 use anyhow::{bail, Result};
 use s3dlio::file_store_direct::{direct_io_counters, DirectIoCounters};
@@ -13,7 +14,7 @@ use serde::Serialize;
 pub struct DirectCounts {
     pub direct_reads: u64,
     pub direct_writes: u64,
-    /// Done through the page cache after O_DIRECT failed
+    /// Done through the page cache; always 0, s3dlio returns the error instead
     pub buffered_reads: u64,
     pub buffered_writes: u64,
 }
@@ -36,8 +37,8 @@ impl DirectCheck {
     pub fn finish(&self, reads: u64, writes: u64) -> (DirectCounts, Result<()>) {
         let d = difference(&self.before, &direct_io_counters());
         println!(
-            "Direct I/O: {} reads and {} writes were direct, {} reads and {} writes fell back to buffered I/O",
-            d.direct_gets, d.direct_puts, d.get_fallbacks, d.put_fallbacks
+            "Direct I/O: {} reads and {} writes were direct",
+            d.direct_gets, d.direct_puts
         );
         let counts = DirectCounts {
             direct_reads: d.direct_gets,
@@ -61,7 +62,7 @@ fn difference(a: &DirectIoCounters, b: &DirectIoCounters) -> DirectIoCounters {
 fn refuse_buffered(d: &DirectIoCounters, reads: u64, writes: u64) -> Result<()> {
     if d.get_fallbacks + d.put_fallbacks > 0 {
         bail!(
-            "{} reads and {} writes on a direct:// target were not direct I/O: s3dlio fell back to buffered I/O, so this is not a result about the storage",
+            "{} reads and {} writes on a direct:// target went through the page cache and were not direct I/O, so this is not a result about the storage",
             d.get_fallbacks,
             d.put_fallbacks
         );

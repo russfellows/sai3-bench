@@ -873,9 +873,7 @@ fn a_direct_replay_is_direct_and_says_so() {
     ]);
     assert!(ok, "{text}");
     assert!(
-        text.contains(
-            "Direct I/O: 3 reads and 2 writes were direct, 0 reads and 0 writes fell back"
-        ),
+        text.contains("Direct I/O: 3 reads and 2 writes were direct"),
         "{text}"
     );
     assert!(text.contains("most in flight:  "), "{text}");

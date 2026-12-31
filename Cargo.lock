@@ -1723,26 +1723,9 @@ dependencies = [
 
 [[package]]
 name = "dgen-data"
-version = "0.2.4"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d76c9a7c215727e1764b012f161b45356d0bd118dd3ec4cdfa0fef8ee9d4a57"
-dependencies = [
- "anyhow",
- "bytes",
- "num_cpus",
- "rand 0.9.5",
- "rand_xoshiro",
- "rayon",
- "thiserror 1.0.69",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "dgen-data"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3cafb7bac9caaabb05e04ae5e8b8cdb66781de025a021144af0df55d4009867"
+checksum = "41bac0637499d5493636dc89e5294b0b36ecdc213606e8028da91e2d59352d6f"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4617,7 +4600,7 @@ dependencies = [
  "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.5",
- "rand_pcg 0.10.3",
+ "rand_pcg",
  "ring",
  "rustc-hash",
  "rustls 0.23.49",
@@ -4731,29 +4714,11 @@ dependencies = [
 
 [[package]]
 name = "rand_pcg"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59cad018caf63deb318e5a4586d99a24424a364f40f1e5778c29aca23f4fc73e"
-dependencies = [
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_xoshiro"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
-dependencies = [
- "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -5104,8 +5069,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s3dlio"
-version = "0.10.4"
-source = "git+https://github.com/russfellows/s3dlio.git?tag=v0.10.4#ee318df79a21045ac842b88fc6b87501ee052e5a"
+version = "0.11.0"
+source = "git+https://github.com/russfellows/s3dlio.git?rev=6a64bdc1826653dafa60dd57feaa5d5456fa159e#6a64bdc1826653dafa60dd57feaa5d5456fa159e"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -5131,7 +5096,7 @@ dependencies = [
  "crc-fast",
  "crc32fast",
  "dashmap",
- "dgen-data 0.2.4",
+ "dgen-data",
  "dotenvy",
  "futures 0.3.34",
  "futures-core",
@@ -5157,8 +5122,6 @@ dependencies = [
  "parquet",
  "rand 0.9.5",
  "rand_chacha",
- "rand_pcg 0.3.1",
- "rand_xoshiro",
  "rayon",
  "regex",
  "reqwest",
@@ -5184,8 +5147,8 @@ dependencies = [
 
 [[package]]
 name = "s3dlio-oplog"
-version = "0.10.4"
-source = "git+https://github.com/russfellows/s3dlio.git?tag=v0.10.4#ee318df79a21045ac842b88fc6b87501ee052e5a"
+version = "0.11.0"
+source = "git+https://github.com/russfellows/s3dlio.git?rev=6a64bdc1826653dafa60dd57feaa5d5456fa159e#6a64bdc1826653dafa60dd57feaa5d5456fa159e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5217,7 +5180,7 @@ dependencies = [
  "chrono",
  "clap",
  "csv",
- "dgen-data 0.4.1",
+ "dgen-data",
  "dotenvy",
  "fjall",
  "fs2",

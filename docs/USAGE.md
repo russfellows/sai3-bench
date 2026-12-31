@@ -375,9 +375,9 @@ busy storage, the client is the limit.
 **Size of one request.** s3dlio reads a local object in pieces of 16 MiB, one after the other: an object of 32 MiB is two reads of the
 device. Compare with a device benchmark at both sizes.
 
-**Direct I/O.** On a `direct://` target s3dlio repeats an operation through the page cache when direct I/O fails, and reports
-success. Engine replay and `replay-prefill` compare s3dlio's counters before and after, print them, and exit with an error if any
-operation was not direct: the result would be about memory.
+**Direct I/O.** On a `direct://` target an operation whose direct I/O fails is an error; nothing is done again through the page
+cache. Engine replay and `replay-prefill` also compare s3dlio's counters before and after, print them, and exit with an error if
+fewer operations are counted as direct than succeeded.
 
 **Files and interrupts.** The replay log and the report file are opened after the start-state check and before the clock starts. After
 Ctrl-C or SIGTERM the replay stops, closes its log and writes the report of what was done, with a non-zero exit status; a second one ends
@@ -411,7 +411,7 @@ rank). With several engines it also names the worst engine for each measure: an 
 in the warm-up are in the total of failures. With `--duration`, "operations not started" is expected: they come after the set end.
 
 The report of a replay that was stopped, or in which anything failed, starts with `NOT A VALID RESULT` and the reason; its window ends where
-the replay stopped. In JSON: `complete` (true or false), `error`, and `direct_io` with the counts of direct and buffered operations. If the
+the replay stopped. In JSON: `complete` (true or false), `error`, and `direct_io` with the counts of direct operations (the counts of buffered ones are always 0). If the
 replay log cannot be written, for example on a full disk, the replay goes on, the report is given, and the exit status is non-zero.
 
 | Field | Meaning |
